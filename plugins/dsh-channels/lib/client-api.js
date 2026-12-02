@@ -752,6 +752,51 @@ export function createChannelsApiHandler(guards) {
       written: j.written === true,
     });
   }
+  /** POST /douyin/login → 打开可见浏览器让主人登录抖音号，登录完存 cookie 并绑定。 */
+  async function onDouyinLogin(req, res) {
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '登录抖音只支持 POST', hint: '' });
+      return;
+    }
+    const g = await qrGate(req, res);
+    if (!g) return;
+    const cfg = readChannels();
+    const script = path.join(HERE, 'douyin-send', 'login-account.mjs');
+    if (!fs.existsSync(script)) {
+      json(res, 500, { ok: false, code: 'NO_LOGIN_SCRIPT', error: '包内置登录脚本缺失', hint: '重新安装 dsh-channels 插件' });
+      return;
+    }
+    // 这个脚本要等人手动登录，最多等 5 分钟
+    const r = await runDouyinScript(script, resolveDouyinHome(cfg), 360000);
+    if (!r.ok) {
+      json(res, 200, {
+        ok: false,
+        code: 'LOGIN_FAILED',
+        error: douyinErrorText(r.json, r.error ? r.error : '登录脚本没有返回可解析的 JSON'),
+        hint: '确认浏览器窗口弹出来了；在窗口里登录抖音后等它自己结束',
+      });
+      return;
+    }
+    const j = r.json;
+    if (j.ok !== true) {
+      json(res, 200, {
+        ok: false,
+        code: 'LOGIN_NOT_DONE',
+        error: douyinErrorText(j, '没等到登录完成'),
+        hint: '在弹出的浏览器窗口里登录抖音；登录后脚本会自动存下来并绑定',
+      });
+      return;
+    }
+    json(res, 200, {
+      ok: true,
+      code: 'OK',
+      nick: String(j.nick ? j.nick : ''),
+      sec_uid: String(j.sec_uid ? j.sec_uid : ''),
+      uid: String(j.uid ? j.uid : ''),
+      written: j.written === true,
+      cookie_saved: j.cookie_saved === true,
+    });
+  }
   /** POST /douyin/claim → 把当前打开的抖音私信会话对端记为 owner.json。 */
   async function onDouyinClaim(req, res) {
     if (req.method !== 'POST') {
@@ -826,6 +871,7 @@ export function createChannelsApiHandler(guards) {
       if (pathname === '/bili/qr/cancel') { await onBiliQrCancel(req, res); return; }
       if (pathname === '/douyin/whoami') { await onDouyinWhoami(req, res); return; }
       if (pathname === '/douyin/bind-self') { await onDouyinBindSelf(req, res); return; }
+      if (pathname === '/douyin/login') { await onDouyinLogin(req, res); return; }
       if (pathname === '/douyin/claim') { await onDouyinClaim(req, res); return; }
       if (pathname === '/config') { await onConfig(req, res); return; }
       if (pathname === '/doctor') { await onDoctor(req, res); return; }
