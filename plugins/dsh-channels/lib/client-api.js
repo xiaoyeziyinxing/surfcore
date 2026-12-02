@@ -35,6 +35,10 @@
  *
  * 本文件不使用逻辑与/或运算符（&& / || / ??），一律 if 分支或三元。
  */
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { readChannels, writeChannels, publicView, voiceView } from './store.js';
 import { doctor, send } from './index.js';
 import { setup, formatSetup } from './setup.js';
@@ -44,6 +48,8 @@ import { envInstall, formatInstall } from './env-install.mjs';
 import { json, readBody } from './http-guard-lite.js';
 // B站 扫码：本包内独立模块（lib/ 零跨包 import），与 surfcore 共用同一份凭据文件。
 import { startQrLogin, pollQrLogin, cancelQrLogin, expectedAccount } from './bili-qr-login.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 /**
  * 创建 API handler（host.js 的 webServer.register 直接用）。
@@ -579,6 +585,181 @@ export function createChannelsApiHandler(guards) {
     json(res, 200, { ok: true, code: 'CANCELLED', id });
   }
 
+  /* ── 抖音：本号识别 / 认领主人（主人闸门；子进程跑本包内置脚本） ── */
+
+  function resolveDouyinHome(cfg) {
+    const configured = String(cfg.channels.douyin.homeDir ? cfg.channels.douyin.homeDir : '').trim();
+    if (configured) return path.resolve(configured);
+    const dshHome = process.env.DSH_HOME ? process.env.DSH_HOME : path.join(process.env.USERPROFILE ? process.env.USERPROFILE : '', '.dsh');
+    return path.join(dshHome, 'douyin-duty');
+  }
+
+  function runDouyinScript(script, homeDir, timeoutMs) {
+    return new Promise((resolve) => {
+      const env = {};
+      const keys = Object.keys(process.env);
+      for (let i = 0; i < keys.length; i += 1) env[keys[i]] = process.env[keys[i]];
+      env.DOUYIN_HOME = homeDir;
+      let child = null;
+      try {
+        child = spawn(process.execPath, [script], {
+          cwd: HERE,
+          env,
+          windowsHide: true,
+        });
+      } catch (error) {
+        resolve({ ok: false, code: 'SPAWN_FAILED', error: String(error ? error.message : error) });
+        return;
+      }
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { child.kill(); } catch { /* 忽略 */ }
+        resolve({
+          ok: false,
+          code: 'TIMEOUT',
+          error: `脚本超过 ${Math.round((timeoutMs ? timeoutMs : 60000) / 1000)} 秒没返回`,
+          stdout: stdout.slice(0, 600),
+          stderr: stderr.slice(0, 600),
+        });
+      }, timeoutMs ? timeoutMs : 60000);
+      child.stdout.on('data', (chunk) => { stdout += String(chunk); });
+      child.stderr.on('data', (chunk) => { stderr += String(chunk); });
+      child.on('error', (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ ok: false, code: 'SPAWN_FAILED', error: String(error ? error.message : error) });
+      });
+      child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const first = stdout.indexOf('{');
+        const last = stdout.lastIndexOf('}');
+        let parsed = null;
+        if (first >= 0) {
+          if (last > first) {
+            try { parsed = JSON.parse(stdout.slice(first, last + 1)); } catch { parsed = null; }
+          }
+        }
+        resolve({
+          ok: parsed !== null,
+          code: parsed !== null ? 'PARSED' : 'NO_JSON',
+          exitCode: code,
+          json: parsed,
+          stdout: stdout.slice(0, 800),
+          stderr: stderr.slice(0, 800),
+        });
+      });
+    });
+  }
+
+  function douyinErrorText(raw, fallback) {
+    if (raw) {
+      if (raw.why) return String(raw.why);
+      if (raw.error) return String(raw.error);
+    }
+    return String(fallback ? fallback : '抖音操作失败');
+  }
+
+  /** GET /douyin/whoami → 当前 Chrome profile 里登录的抖音号（昵称 + sec_uid）。 */
+  async function onDouyinWhoami(req, res) {
+    if (req.method !== 'GET') {
+      json(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '本号识别只支持 GET', hint: '' });
+      return;
+    }
+    const g = await qrGate(req, res);
+    if (!g) return;
+    const cfg = readChannels();
+    const script = path.join(HERE, 'douyin-send', 'whoami-self.mjs');
+    if (!fs.existsSync(script)) {
+      json(res, 500, { ok: false, code: 'NO_WHOAMI_SCRIPT', error: '包内置识别脚本缺失', hint: '重新安装 dsh-channels 插件' });
+      return;
+    }
+    const r = await runDouyinScript(script, resolveDouyinHome(cfg), 90000);
+    if (!r.ok) {
+      json(res, 200, {
+        ok: false,
+        code: 'WHOAMI_FAILED',
+        error: douyinErrorText(r.json, r.error ? r.error : '识别脚本没有返回可解析的 JSON'),
+        hint: '在抖音设置里确认 profile 已登录；浏览器起不来就先浏览器检查；仍失败重启 DSH 再试',
+      });
+      return;
+    }
+    const j = r.json;
+    if (j.ok !== true) {
+      json(res, 200, {
+        ok: false,
+        code: 'NOT_LOGGED_IN',
+        error: douyinErrorText(j, '没识别到登录号'),
+        hint: '在当前 Chrome profile 里登录抖音，再点「检测当前登录号」',
+      });
+      return;
+    }
+    json(res, 200, {
+      ok: true,
+      code: 'OK',
+      nick: String(j.nick ? j.nick : ''),
+      sec_uid: String(j.sec_uid ? j.sec_uid : ''),
+      uid: String(j.uid ? j.uid : ''),
+    });
+  }
+
+  /** POST /douyin/claim → 把当前打开的抖音私信会话对端记为 owner.json。 */
+  async function onDouyinClaim(req, res) {
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '认领主人只支持 POST', hint: '' });
+      return;
+    }
+    const g = await qrGate(req, res);
+    if (!g) return;
+    const body = readJsonBody(await readBody(req));
+    if (body.dry === true) {
+      json(res, 400, { ok: false, code: 'BAD_ARGUMENT', error: '认领是写操作，不支持 dry 参数', hint: '去掉 dry 再点认领' });
+      return;
+    }
+    const cfg = readChannels();
+    const script = path.join(HERE, 'douyin-send', 'claim-owner.mjs');
+    if (!fs.existsSync(script)) {
+      json(res, 500, { ok: false, code: 'NO_CLAIM_SCRIPT', error: '包内置认领脚本缺失', hint: '重新安装 dsh-channels 插件' });
+      return;
+    }
+    const r = await runDouyinScript(script, resolveDouyinHome(cfg), 90000);
+    if (!r.ok) {
+      json(res, 200, {
+        ok: false,
+        code: 'CLAIM_FAILED',
+        error: douyinErrorText(r.json, r.error ? r.error : '认领脚本没有返回可解析的 JSON'),
+        hint: '先在抖音里点开对方的私信会话，再点「认领当前会话为主人」',
+      });
+      return;
+    }
+    const j = r.json;
+    if (j.ok !== true) {
+      json(res, 200, {
+        ok: false,
+        code: 'CLAIM_REJECTED',
+        error: douyinErrorText(j, '认领失败'),
+        hint: '打开要认领的那个人的私信聊天，停在会话页再点一次；认错人会写 owner.json',
+      });
+      return;
+    }
+    const ownerFile = path.join(resolveDouyinHome(cfg), 'owner.json');
+    let saved = null;
+    try { saved = JSON.parse(fs.readFileSync(ownerFile, 'utf8')); } catch { saved = null; }
+    json(res, 200, {
+      ok: true,
+      code: 'CLAIMED',
+      nick: String(j.nick ? j.nick : ''),
+      sec_uid: String(j.sec_uid ? j.sec_uid : ''),
+      savedAt: saved ? String(saved.verified_at ? saved.verified_at : (saved.claimed_at ? saved.claimed_at : '')) : '',
+    });
+  }
+
   /* ── 总路由 ─────────────────────────────────────────────────── */
   return async function handler(req, res) {
     let url;
@@ -600,6 +781,8 @@ export function createChannelsApiHandler(guards) {
       if (pathname === '/bili/qr/start') { await onBiliQrStart(req, res); return; }
       if (pathname === '/bili/qr/poll') { await onBiliQrPoll(req, res); return; }
       if (pathname === '/bili/qr/cancel') { await onBiliQrCancel(req, res); return; }
+      if (pathname === '/douyin/whoami') { await onDouyinWhoami(req, res); return; }
+      if (pathname === '/douyin/claim') { await onDouyinClaim(req, res); return; }
       if (pathname === '/config') { await onConfig(req, res); return; }
       if (pathname === '/doctor') { await onDoctor(req, res); return; }
       if (pathname === '/setup') { await onSetup(req, res); return; }

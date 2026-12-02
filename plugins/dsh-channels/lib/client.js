@@ -90,8 +90,8 @@ window.__ModuleLoader__.load({
       }, []);
     }
 
-    async function apiGet(path) {
-      const res = await fetch(`${API}${path}`, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(30000) });
+    async function apiGet(path, timeoutMs) {
+      const res = await fetch(`${API}${path}`, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(timeoutMs ? timeoutMs : 30000) });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) return { ok: false, code: `HTTP_${res.status}`, error: data.error ? data.error : `HTTP ${res.status}`, hint: data.hint ? data.hint : "刷新页面重试" };
       return data;
@@ -273,6 +273,8 @@ window.__ModuleLoader__.load({
       const [envReport, setEnvReport] = useState(null); // { items, summary }
       const [envLog, setEnvLog] = useState("");
       const [qrOpen, setQrOpen] = useState(""); // B站 扫码绑定弹窗：owner / fish
+      const [dySelf, setDySelf] = useState(null); // 抖音当前登录号（whoami）
+      const [dyClaim, setDyClaim] = useState(null); // 抖音认领结果
 
       // 表单态（config GET 一次，编辑全在本地，保存一次性 PUT）
       const [form, setForm] = useState(null);
@@ -331,6 +333,35 @@ window.__ModuleLoader__.load({
       }, []);
 
       useEffect(() => { load(); }, [load]);
+
+      const runDyWhoami = useCallback(async () => {
+        setBusy("dy-whoami");
+        setDySelf(null);
+        const r = await apiGet("/douyin/whoami", 120000);
+        setBusy("");
+        if (r.ok === true) {
+          setDySelf({ ok: true, nick: r.nick ? String(r.nick) : "", sec_uid: r.sec_uid ? String(r.sec_uid) : "", uid: r.uid ? String(r.uid) : "" });
+          setMsg({ kind: "ok", text: `当前登录号：${r.nick ? r.nick : "（没取到昵称）"}` });
+        } else {
+          setDySelf({ ok: false, error: r.error ? String(r.error) : "检测失败", hint: r.hint ? String(r.hint) : "" });
+          setMsg({ kind: "err", text: `检测失败：${r.error ? r.error : ""}\n→ ${r.hint ? r.hint : ""}` });
+        }
+      }, []);
+
+      const runDyClaim = useCallback(async () => {
+        setBusy("dy-claim");
+        setDyClaim(null);
+        const r = await apiPost("/douyin/claim", {}, 120000);
+        setBusy("");
+        if (r.ok === true) {
+          setDyClaim({ ok: true, nick: r.nick ? String(r.nick) : "", sec_uid: r.sec_uid ? String(r.sec_uid) : "", savedAt: r.savedAt ? String(r.savedAt) : "" });
+          setMsg({ kind: "ok", text: `已认领「${r.nick ? r.nick : "?"}」为主人（写 owner.json）；正在刷新状态…` });
+          load();
+        } else {
+          setDyClaim({ ok: false, error: r.error ? String(r.error) : "认领失败", hint: r.hint ? String(r.hint) : "" });
+          setMsg({ kind: "err", text: `认领失败：${r.error ? r.error : ""}\n→ ${r.hint ? r.hint : ""}` });
+        }
+      }, [load]);
 
       const save = useCallback(async () => {
         if (!form) return;
@@ -601,6 +632,23 @@ window.__ModuleLoader__.load({
             globalMsg)) : h("p", null, "配置读取中…");
       } else if (tab === "douyin") {
         body = form ? h("div", null,
+          h("div", { className: "cqw-card" },
+            h("h4", null, "抖音账号绑定"),
+            h("p", null, "抖音靠已登录的 Chrome profile 认号，不扫码。只读识别当前登录号；认领是把你点开的私信对端记为主人（写 owner.json），只在点按钮时执行。"),
+            cfg ? h("div", null,
+              h("div", { className: "cqw-kv" }, h("span", null, "已认领主人（昵称）"), h("span", { className: "cqw-mono" }, cfg.channels.douyin.ownerName ? String(cfg.channels.douyin.ownerName) : "（未认领）")),
+              h("div", { className: "cqw-kv" }, h("span", null, "已认领主人（sec_uid）"), h("span", { className: "cqw-mono" }, cfg.channels.douyin.ownerSecUid ? String(cfg.channels.douyin.ownerSecUid) : "（未认领）"))) : null,
+            dySelf ? h("div", { className: "cqw-msg " + (dySelf.ok === true ? "cqw-ok" : "cqw-err") },
+              dySelf.ok === true
+                ? `当前登录号：${dySelf.nick ? dySelf.nick : "（没取到昵称）"}（sec_uid ${dySelf.sec_uid ? dySelf.sec_uid : "?"}）`
+                : `✗ ${dySelf.error ? dySelf.error : "检测失败"}\n→ ${dySelf.hint ? dySelf.hint : ""}`) : null,
+            dyClaim ? h("div", { className: "cqw-msg " + (dyClaim.ok === true ? "cqw-ok" : "cqw-err") },
+              dyClaim.ok === true
+                ? `✓ 已认领「${dyClaim.nick ? dyClaim.nick : "?"}」为主人`
+                : `✗ ${dyClaim.error ? dyClaim.error : "认领失败"}\n→ ${dyClaim.hint ? dyClaim.hint : ""}`) : null,
+            h("div", { className: "cqw-actions" },
+              h(Btn, { onClick: runDyWhoami, disabled: busy === "dy-whoami" }, busy === "dy-whoami" ? "检测中…" : "检测当前登录号"),
+              h(Btn, { kind: "primary", onClick: runDyClaim, disabled: busy === "dy-claim" }, busy === "dy-claim" ? "认领中…" : "认领当前会话为主人"))),
           h("div", { className: "cqw-card" },
             h("h4", null, "抖音（浏览器自动化）"),
             h("p", null, "home 目录带 chrome-profile 与登录痕迹；认领人/浏览器由向导探测，可手动改。"),

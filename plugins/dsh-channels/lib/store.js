@@ -44,8 +44,21 @@ export const CHANNELS_FILE = process.env.SURFCORE_CHANNELS
 /** 默认主人 QQ：需求里写死的那个。配置文件里可以改，改了就以后者为准。 */
 export const DEFAULT_OWNER_QQ = '1427162657';
 
-/** 通道名。加通道只改这里 + adapters 注册表。 */
+/** 通道名。加通道只改这里 + adapters 注册表。voice 是能力（不是独立社交通道），单独存。 */
 export const CHANNELS = ['qq', 'bili', 'douyin'];
+
+/** 语音通道（第二步新增）的默认值。协议与桥接 src/voice-tts.js 对齐：
+ *  POST {baseUrl}/v1/speak/file → wav 字节（X-Duration-Ms 头）；QQ 发送走 OneBot record 段。 */
+export const VOICE_DEFAULTS = {
+  enabled: true,
+  localUrl: 'http://127.0.0.1:8765',
+  cloudUrl: '',
+  route: 'local',
+  timeoutMs: 60000,
+  maxChars: 120,
+  character: '',
+  outDir: '',
+};
 
 /** 是不是「普通对象」（非数组、非 null）。替代 b && typeof b === 'object' 的写法。 */
 function isPlainObject(v) {
@@ -92,10 +105,34 @@ function emptyConfig() {
         homeDir: path.join(DSH_HOME, 'douyin-duty'),
         imSend: '',
         browser: '',
+        ownerName: '',
+        ownerSecUid: '',
         source: '',
       },
     },
+    // 语音通道（第二步）：配置仍在同一份文件里，只是独立成段。
+    voice: { ...VOICE_DEFAULTS },
   };
+}
+
+/** 语音段合并（确保新字段补齐，旧文件升级安全）。 */
+function readVoice(rawVoice) {
+  const out = {};
+  const keys = Object.keys(VOICE_DEFAULTS);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    const d = VOICE_DEFAULTS[k];
+    const v = rawVoice ? rawVoice[k] : undefined;
+    if (v === undefined) {
+      out[k] = d;
+    } else {
+      out[k] = v;
+    }
+  }
+  if (out.route !== 'local') {
+    if (out.route !== 'cloud') out.route = 'local';
+  }
+  return out;
 }
 
 function readJson(file, fallback) {
@@ -144,6 +181,8 @@ export function readChannels() {
   const merged = mergeDeep(emptyConfig(), raw);
   if (!isPlainObject(merged.owner)) merged.owner = { qq: DEFAULT_OWNER_QQ };
   if (!merged.owner.qq) merged.owner.qq = DEFAULT_OWNER_QQ;
+  // 语音段单独归一（补默认值；route 只认 local/cloud）。
+  merged.voice = readVoice(isPlainObject(merged.voice) ? merged.voice : {});
   return merged;
 }
 
@@ -199,6 +238,29 @@ export function patchChannel(name, patch) {
   return writeChannels(current);
 }
 
+/** 只更新语音段（设置页「语音」tab 的 PUT 通道）。值整体替换 + 归一化。 */
+export function patchVoice(patch) {
+  const current = readChannels();
+  current.voice = readVoice(isPlainObject(patch) ? patch : {});
+  return writeChannels(current);
+}
+
+/** 语音段的安全视图（语音段没有凭据，但路径仍脱敏）。 */
+export function voiceView(cfg) {
+  const c = cfg ? cfg : readChannels();
+  const v = readVoice(isPlainObject(c.voice) ? c.voice : {});
+  return {
+    enabled: v.enabled === true,
+    localUrl: v.localUrl,
+    cloudUrl: v.cloudUrl,
+    route: v.route,
+    timeoutMs: Number(v.timeoutMs) > 0 ? Number(v.timeoutMs) : VOICE_DEFAULTS.timeoutMs,
+    maxChars: Number(v.maxChars) > 0 ? Number(v.maxChars) : VOICE_DEFAULTS.maxChars,
+    character: v.character,
+    outDir: v.outDir ? maskPathIn(v.outDir) : '',
+  };
+}
+
 /** 脱敏：任何要打印/返回给模型的内容都先过这里。 */
 export function maskSecret(value) {
   const s = String(value === undefined ? '' : (value === null ? '' : value));
@@ -251,6 +313,8 @@ export function publicView(config) {
         homeDir: maskPathIn(douyin.homeDir),
         imSend: maskPathIn(douyin.imSend),
         browser: maskPathIn(douyin.browser),
+        ownerName: String(douyin.ownerName ? douyin.ownerName : ''),
+        ownerSecUid: String(douyin.ownerSecUid ? douyin.ownerSecUid : ''),
         source: douyin.source,
       },
     },
