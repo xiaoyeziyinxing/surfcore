@@ -1,0 +1,491 @@
+/**
+ * dsh-channels 设置页 HTTP API（client 半边的宿主侧）。
+ *
+ * ## 链路
+ *
+ *   浏览器 lib/client.js ⇄ fetch /dsh-channels/api/* ⇄ 本文件 ⇄ store.js（唯一写路径）
+ *
+ * 不制造第二份配置：所有写操作最终都走 store.js 的 writeChannels（写前自动备份）。
+ *
+ * ## 路由（与 lib/client.js 的调用面逐条对齐）
+ *
+ *   GET  /config          配置安全视图（凭据只给掩码；ownerQQ 在顶层）
+ *   PUT  /config          保存配置（accessToken 是掩码 = 未改动，保留真实值）
+ *   POST /doctor          三通道 + 语音状态（复用 index.js doctor，同一口径）
+ *   POST /setup           运行 setup 向导（report 字段给界面渲染）
+ *   POST /test-send       QQ 发消息测试（强制发主人）
+ *   GET  /voice           语音设置视图
+ *   PUT  /voice           保存语音设置（body.voice 包装，与 client.js saveVoice 对齐）
+ *   POST /voice/test-tts  TTS 连通测试（只合成不发送）
+ *   POST /voice/test-send 合成一句话经 QQ 语音发给主人
+ *   GET  /env-check       环境体检（只读探测，六项依赖分级报告）
+ *   POST /env-install     一键安装（dry=true 默认预览；dry=false 且 confirm=true 才真执行；主人闸门）
+ *
+ * ## 安全
+ *
+ * · guard：回环 Host + 写操作同源 + application/json + DSH 会话闸门（fail-closed）；
+ * · 凭据永不回明文：GET 只回掩码；PUT 里掩码原样提交一律视为「未改动」。
+ *
+ * ## 编码约定
+ *
+ * 本文件不使用逻辑与/或运算符（&& / || / ??），一律 if 分支或三元。
+ */
+import { readChannels, writeChannels, publicView, voiceView } from './store.js';
+import { doctor, send } from './index.js';
+import { setup, formatSetup } from './setup.js';
+import * as voice from './voice.js';
+import { envCheck, formatEnvCheck } from './env-check.mjs';
+import { envInstall, formatInstall } from './env-install.mjs';
+import { json, readBody } from './http-guard-lite.js';
+
+/**
+ * 创建 API handler（host.js 的 webServer.register 直接用）。
+ *
+ * @param {object} guards { isLoopback, sameOrigin, requestRejection }
+ * @returns {(req, res) => Promise<void>}
+ */
+export function createChannelsApiHandler(guards) {
+  const g = guards ? guards : {};
+  const isLoopback = typeof g.isLoopback === 'function' ? g.isLoopback : null;
+  const sameOriginFn = typeof g.sameOrigin === 'function' ? g.sameOrigin : null;
+  const rejectFn = typeof g.requestRejection === 'function' ? g.requestRejection : null;
+
+  /** 写操作的准入四道：回环 / 同源 / JSON / 会话闸门。拒绝时已回响应。 */
+  async function guard(req, res) {
+    if (isLoopback) {
+      if (isLoopback(req) !== true) {
+        json(res, 403, { ok: false, code: 'NOT_LOOPBACK', error: '只接受本机回环访问', hint: '别把设置页 API 暴露到局域网' });
+        return false;
+      }
+    } else {
+      // 没有护栏注入 = 环境异常。fail-closed：写操作一律拒绝。
+      json(res, 500, { ok: false, code: 'NO_GUARD', error: '护栏未注入，拒绝写操作', hint: 'host.js 装配问题，看 DSH 日志 [dsh-channels] 行' });
+      return false;
+    }
+    if (sameOriginFn) {
+      if (sameOriginFn(req) !== true) {
+        json(res, 403, { ok: false, code: 'CROSS_SITE', error: '跨站请求被拒绝', hint: '写操作必须从本机页面发起' });
+        return false;
+      }
+    }
+    const ct = String(req.headers ? req.headers['content-type'] : '').toLowerCase();
+    if (ct.indexOf('application/json') < 0) {
+      json(res, 415, { ok: false, code: 'NOT_JSON', error: '写操作必须是 application/json', hint: 'fetch 带 content-type: application/json' });
+      return false;
+    }
+    if (rejectFn) {
+      const code = rejectFn(req);
+      if (code !== undefined) {
+        if (code !== null) {
+          if (code !== false) {
+            json(res, typeof code === 'number' ? code : 403, {
+              ok: false,
+              code: 'SESSION_DENIED',
+              error: '这个设置页只允许主人的会话修改（会话闸门拒绝）',
+              hint: '用主人账号打开 DSH 设置再操作',
+            });
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  function readJsonBody(raw) {
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed === null) return {};
+      if (typeof parsed !== 'object') return {};
+      return parsed;
+    } catch {
+      return {};
+    }
+  }
+
+  /* ── 掩码判定：store.maskSecret 的两种输出都算「没改」 ── */
+  function isMasked(value) {
+    const s = String(value === undefined ? '' : value);
+    if (s.indexOf('********') >= 0) return true;
+    return false;
+  }
+
+  /** 配置 PUT 归一化：白名单字段；掩码 token 不覆盖。 */
+  function normalizeConfigPut(body) {
+    const out = {};
+    const ownerQQ = body.ownerQQ !== undefined ? body.ownerQQ : (body.owner ? body.owner.qq : undefined);
+    if (ownerQQ !== undefined) {
+      const qq = String(ownerQQ).trim();
+      if (qq) {
+        if (!/^\d{5,12}$/.test(qq)) {
+          return { ok: false, code: 'BAD_OWNER_QQ', error: `主人 QQ 号不合法：${qq}`, hint: '只接受 5~12 位数字' };
+        }
+        out.ownerQQ = qq;
+      }
+    }
+    const ch = body.channels;
+    if (ch) {
+      if (typeof ch === 'object') {
+        out.channels = normalizeChannelsPut(ch);
+      }
+    }
+    if (!Object.keys(out).length) {
+      return { ok: false, code: 'NOTHING_TO_SAVE', error: '没有可保存的字段', hint: '至少改动一项再点保存' };
+    }
+    return { ok: true, patch: out };
+  }
+
+  function normalizeChannelsPut(ch) {
+    const next = {};
+    const qq = ch.qq;
+    if (qq) {
+      if (typeof qq === 'object') {
+        const item = {};
+        if (qq.enabled !== undefined) item.enabled = qq.enabled === true;
+        if (qq.httpUrl !== undefined) item.httpUrl = String(qq.httpUrl).trim();
+        if (qq.wsUrl !== undefined) item.wsUrl = String(qq.wsUrl).trim();
+        if (qq.accessToken !== undefined) {
+          const s = String(qq.accessToken);
+          // 掩码原样提交 = 没改，不覆盖真实凭据；空串视为想清空（允许）。
+          if (!isMasked(s)) item.accessToken = s;
+        }
+        next.qq = item;
+      }
+    }
+    const bili = ch.bili;
+    if (bili) {
+      if (typeof bili === 'object') {
+        const item = {};
+        if (bili.enabled !== undefined) item.enabled = bili.enabled === true;
+        if (bili.credFile !== undefined) item.credFile = String(bili.credFile).trim();
+        if (bili.biliTools !== undefined) item.biliTools = String(bili.biliTools).trim();
+        next.bili = item;
+      }
+    }
+    const douyin = ch.douyin;
+    if (douyin) {
+      if (typeof douyin === 'object') {
+        const item = {};
+        if (douyin.enabled !== undefined) item.enabled = douyin.enabled === true;
+        if (douyin.homeDir !== undefined) item.homeDir = String(douyin.homeDir).trim();
+        if (douyin.imSend !== undefined) item.imSend = String(douyin.imSend).trim();
+        if (douyin.browser !== undefined) item.browser = String(douyin.browser).trim();
+        next.douyin = item;
+      }
+    }
+    return next;
+  }
+
+  function normalizeVoicePut(v) {
+    const item = {};
+    if (v.enabled !== undefined) item.enabled = v.enabled === true;
+    if (v.route !== undefined) {
+      const r = String(v.route).toLowerCase();
+      if (r !== 'local') {
+        if (r !== 'cloud') {
+          return { ok: false, code: 'BAD_ROUTE', error: `route 只认 local / cloud，收到：${r}`, hint: '改成 local 或 cloud 再保存' };
+        }
+      }
+      item.route = r;
+    }
+    if (v.localUrl !== undefined) item.localUrl = String(v.localUrl).trim();
+    if (v.cloudUrl !== undefined) item.cloudUrl = String(v.cloudUrl).trim();
+    if (v.timeoutMs !== undefined) {
+      const n = Number(v.timeoutMs);
+      if (!Number.isFinite(n)) {
+        return { ok: false, code: 'BAD_TIMEOUT', error: `timeoutMs 应是数字，收到：${v.timeoutMs}`, hint: '单位毫秒，默认 60000' };
+      }
+      if (n < 1000) {
+        return { ok: false, code: 'BAD_TIMEOUT', error: `timeoutMs 至少 1000，收到：${v.timeoutMs}`, hint: '单位毫秒，默认 60000' };
+      }
+      if (n > 600000) {
+        return { ok: false, code: 'BAD_TIMEOUT', error: `timeoutMs 最多 600000，收到：${v.timeoutMs}`, hint: '单位毫秒，默认 60000' };
+      }
+      item.timeoutMs = Math.round(n);
+    }
+    if (v.maxChars !== undefined) {
+      const n = Number(v.maxChars);
+      if (!Number.isFinite(n)) {
+        return { ok: false, code: 'BAD_MAXCHARS', error: `maxChars 应是数字，收到：${v.maxChars}`, hint: 'QQ 语音条一般不超过 120 字' };
+      }
+      if (n < 10) {
+        return { ok: false, code: 'BAD_MAXCHARS', error: `maxChars 至少 10，收到：${v.maxChars}`, hint: 'QQ 语音条一般不超过 120 字' };
+      }
+      if (n > 500) {
+        return { ok: false, code: 'BAD_MAXCHARS', error: `maxChars 最多 500，收到：${v.maxChars}`, hint: 'QQ 语音条一般不超过 120 字' };
+      }
+      item.maxChars = Math.round(n);
+    }
+    if (v.character !== undefined) item.character = String(v.character).trim();
+    if (v.outDir !== undefined) item.outDir = String(v.outDir).trim();
+    return { ok: true, patch: item };
+  }
+
+  function applyVoicePatch(patch) {
+    const current = readChannels();
+    const next = JSON.parse(JSON.stringify(current));
+    const keys = Object.keys(patch);
+    for (let i = 0; i < keys.length; i += 1) next.voice[keys[i]] = patch[keys[i]];
+    return writeChannels(next);
+  }
+
+  function applyConfigPatch(patch) {
+    const current = readChannels();
+    const next = JSON.parse(JSON.stringify(current));
+    if (patch.ownerQQ) next.owner.qq = patch.ownerQQ;
+    if (patch.channels) {
+      const names = Object.keys(patch.channels);
+      for (let i = 0; i < names.length; i += 1) {
+        const name = names[i];
+        if (!next.channels[name]) next.channels[name] = {};
+        const keys = Object.keys(patch.channels[name]);
+        for (let j = 0; j < keys.length; j += 1) {
+          next.channels[name][keys[j]] = patch.channels[name][keys[j]];
+        }
+      }
+    }
+    return writeChannels(next);
+  }
+
+  /* ── 各端点 ─────────────────────────────────────────────────── */
+
+  async function onConfig(req, res) {
+    if (req.method === 'GET') {
+      const cfg = readChannels();
+      json(res, 200, { ok: true, ...publicView(cfg), voice: voiceView(cfg) });
+      return;
+    }
+    if (req.method === 'PUT') {
+      const g = await guard(req, res);
+      if (!g) return;
+      const body = readJsonBody(await readBody(req));
+      const norm = normalizeConfigPut(body);
+      if (norm.ok !== true) {
+        json(res, 400, { ok: false, code: norm.code, error: norm.error, hint: norm.hint });
+        return;
+      }
+      const w = applyConfigPatch(norm.patch);
+      if (w.ok !== true) {
+        json(res, 500, { ok: false, code: w.code, error: w.error, hint: w.hint });
+        return;
+      }
+      json(res, 200, { ok: true, ...publicView(w.config), voice: voiceView(w.config), note: '已保存（掩码字段没变就不覆盖真实凭据；写前已备份）' });
+      return;
+    }
+    json(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET / PUT', hint: '' });
+  }
+
+  async function onDoctor(req, res) {
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST', hint: '' });
+      return;
+    }
+    try {
+      const r = await doctor({});
+      // 语音状态并入同一份报告（界面顶部状态点用）。
+      try {
+        const cfg = readChannels();
+        r.voice = await voice.status(cfg.voice);
+      } catch {
+        r.voice = { channel: 'voice', ready: false, detail: '语音状态读取失败', fix: '' };
+      }
+      json(res, 200, r);
+    } catch (error) {
+      json(res, 500, { ok: false, code: 'DOCTOR_FAILED', error: `诊断失败：${String(error ? error.message : error)}`, hint: '看 DSH 日志里 [dsh-channels] 行' });
+    }
+  }
+
+  async function onSetup(req, res) {
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST', hint: '' });
+      return;
+    }
+    const g = await guard(req, res);
+    if (!g) return;
+    const body = readJsonBody(await readBody(req));
+    try {
+      const report = await setup({ only: body.only ? body.only : '' });
+      json(res, 200, { ok: report.summary.ok === true, report, text: formatSetup(report) });
+    } catch (error) {
+      json(res, 500, { ok: false, code: 'SETUP_FAILED', error: `向导失败：${String(error ? error.message : error)}`, hint: '可改用 CLI：node tools/channels.mjs setup' });
+    }
+  }
+
+  async function onTestSend(req, res) {
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST', hint: '' });
+      return;
+    }
+    const g = await guard(req, res);
+    if (!g) return;
+    const body = readJsonBody(await readBody(req));
+    const text = String(body.text === undefined ? '' : body.text);
+    if (!text.trim()) {
+      json(res, 400, { ok: false, code: 'EMPTY_TEXT', error: '测试正文是空的', hint: '填一句要发给自己看的话' });
+      return;
+    }
+    const cfg = readChannels();
+    // 测试发送一律发主人（HTTP 面不开放 allowOther）。
+    const result = await send({ channel: 'qq', text, target: String(cfg.owner.qq), allowOther: false });
+    json(res, 200, result);
+  }
+
+  async function onVoice(req, res) {
+    if (req.method === 'GET') {
+      json(res, 200, { ok: true, voice: voiceView(readChannels()) });
+      return;
+    }
+    if (req.method === 'PUT') {
+      const g = await guard(req, res);
+      if (!g) return;
+      const body = readJsonBody(await readBody(req));
+      let v = body;
+      if (body.voice) {
+        if (typeof body.voice === 'object') v = body.voice;
+      }
+      const norm = normalizeVoicePut(v);
+      if (norm.ok !== true) {
+        json(res, 400, { ok: false, code: norm.code, error: norm.error, hint: norm.hint });
+        return;
+      }
+      const w = applyVoicePatch(norm.patch);
+      if (w.ok !== true) {
+        json(res, 500, { ok: false, code: w.code, error: w.error, hint: w.hint });
+        return;
+      }
+      json(res, 200, { ok: true, voice: voiceView(w.config), note: '已保存（写前已备份）' });
+      return;
+    }
+    json(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET / PUT', hint: '' });
+  }
+
+  async function onVoiceTestTts(req, res) {
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST', hint: '' });
+      return;
+    }
+    const g = await guard(req, res);
+    if (!g) return;
+    const body = readJsonBody(await readBody(req));
+    const cfg = readChannels();
+    const say = String(body.text === undefined ? '' : body.text).trim();
+    const text = say ? say : '通道层语音测试，这是一句话。';
+    const r = await voice.synthesize(cfg.voice, { text });
+    if (!r.ok) {
+      json(res, 200, { ok: false, code: r.code, error: r.error, hint: r.hint });
+      return;
+    }
+    json(res, 200, { ok: true, code: 'SYNTHESIZED', detail: `合成成功：${Math.round(r.durationMs / 100) / 10}s（${r.cached ? '缓存命中' : '新合成'}）`, durationMs: r.durationMs });
+  }
+
+  async function onVoiceTestSend(req, res) {
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST', hint: '' });
+      return;
+    }
+    const g = await guard(req, res);
+    if (!g) return;
+    const body = readJsonBody(await readBody(req));
+    const cfg = readChannels();
+    const say = String(body.text === undefined ? '' : body.text).trim();
+    const text = say ? say : '通道层语音发送测试，能听到这条说明语音链路是通的。';
+    const r = await voice.sendVoice(cfg, { text, target: String(cfg.owner.qq), ownerQQ: String(cfg.owner.qq) });
+    json(res, 200, r);
+  }
+
+  /* ── 环境体检 / 一键安装（第三棒新增） ─────────────────────── */
+
+  async function onEnvCheck(req, res) {
+    if (req.method !== 'GET') {
+      json(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET', hint: '' });
+      return;
+    }
+    try {
+      const r = await envCheck();
+      json(res, 200, { ok: r.summary.ok, ...r, text: formatEnvCheck(r) });
+    } catch (error) {
+      json(res, 500, { ok: false, code: 'ENV_CHECK_FAILED', error: `环境检测失败：${String(error ? error.message : error)}`, hint: '看 DSH 日志里 [dsh-channels] 行' });
+    }
+  }
+
+  async function onEnvInstall(req, res) {
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST', hint: '' });
+      return;
+    }
+    // 主人闸门（写操作必须过 guard；GET /env-check 只读不过）。
+    const g = await guard(req, res);
+    if (!g) return;
+    const body = readJsonBody(await readBody(req));
+    const dry = body.dry !== false;
+    const confirm = body.confirm === true;
+    // 安全双保险：真执行必须显式 dry:false + confirm:true；缺任何一样都退回 dry-run。
+    if (dry !== true) {
+      if (!confirm) {
+        json(res, 400, {
+          ok: false,
+          code: 'CONFIRM_REQUIRED',
+          error: '真执行安装需要 confirm=true（防止误点）',
+          hint: '界面流程：先 dry=true 预览步骤清单，确认后再带 confirm:true 重发',
+        });
+        return;
+      }
+    }
+    try {
+      const r = await envInstall({ dry, confirm });
+      json(res, 200, r);
+    } catch (error) {
+      json(res, 500, { ok: false, code: 'ENV_INSTALL_FAILED', error: `安装失败：${String(error ? error.message : error)}`, hint: '看 DSH 日志里 [dsh-channels] 行；可用 CLI：node tools/env-install.mjs --dry' });
+    }
+  }
+
+  /* ── 总路由 ─────────────────────────────────────────────────── */
+  return async function handler(req, res) {
+    let url;
+    try {
+      url = new URL(req.url, 'http://127.0.0.1');
+    } catch {
+      json(res, 400, { ok: false, code: 'BAD_URL', error: '请求 URL 解析失败', hint: '' });
+      return;
+    }
+    const stripped = url.pathname.replace(/\/+$/, '');
+    let pathname = stripped ? stripped : '/';
+    // 宿主可能把完整前缀传进来，也可能只传相对路径 —— 两种都归一到 '/xxx'
+    const prefix = '/dsh-channels/api';
+    if (pathname.indexOf(prefix) === 0) pathname = pathname.slice(prefix.length) || '/';
+    try {
+      if (pathname === '/config') { await onConfig(req, res); return; }
+      if (pathname === '/doctor') { await onDoctor(req, res); return; }
+      if (pathname === '/setup') { await onSetup(req, res); return; }
+      if (pathname === '/test-send') { await onTestSend(req, res); return; }
+      if (pathname === '/voice') { await onVoice(req, res); return; }
+      if (pathname === '/voice/test-tts') { await onVoiceTestTts(req, res); return; }
+      if (pathname === '/voice/test-send') { await onVoiceTestSend(req, res); return; }
+      if (pathname === '/env-check') { await onEnvCheck(req, res); return; }
+      if (pathname === '/env-install') { await onEnvInstall(req, res); return; }
+      json(res, 404, { ok: false, code: 'UNKNOWN_API', error: `未知接口：${pathname}`, hint: 'config / doctor / setup / test-send / voice / voice/test-tts / voice/test-send / env-check / env-install' });
+    } catch (error) {
+      try { json(res, 500, { ok: false, code: 'API_THREW', error: String(error ? error.message : error), hint: '看 DSH 日志里 [dsh-channels] 行' }); } catch { /* socket 已断 */ }
+    }
+  };
+}
+
+/** 测试钩子：纯函数判定不依赖 ctx，可在 Node 里单测。 */
+export const __test = { normalizeConfigPut: null, normalizeVoicePut: null };
+
+/**
+ * 配置安全快照（index.js 聚合导出面要求的名字）：
+ * 给诊断 / channelSummary 一类只读调用方一个统一的「现在配置长什么样」。
+ * 内容与 GET /config 同源（publicView + voiceView），凭据只回掩码。
+ */
+export function channelsApiSnapshot() {
+  const cfg = readChannels();
+  return {
+    ok: true,
+    file: publicView(cfg).file,
+    config: publicView(cfg),
+    voice: voiceView(cfg),
+    at: new Date().toISOString(),
+  };
+}

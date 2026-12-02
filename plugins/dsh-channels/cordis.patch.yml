@@ -6,7 +6,10 @@
 #    nearestPackage 校验不过 → 工具不出现、设置页没入口、且往往没有明确报错。
 # ⚠️ 这里的 config 留空：通道层没有可开开关，凭据只走 channels.json
 #    （~/.dsh/surfcore/channels.json），设置项与旧版 surfcore 内嵌版完全一致。
+# client 半边（设置页）由 package.json 的 dsh.client 段声明（platform: web），
+# 宿主加载 ./lib/client.js 挂到 settings.section；host 半边在 apply 里挂
+# /dsh-channels/api 数据面。两半都不需要 patch 额外条目。
 - insert:
-    - id: channels
+    - id: dsh-channels
       name: dsh-channels
       config: {}

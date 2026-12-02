@@ -1,0 +1,571 @@
+/**
+ * dsh-channels —— 客户端半边：DSH 设置里的「Channels」设置页。
+ *
+ * 与 surfcore 的设置窗口同款风格（qbw 卡片 / 状态点 / tab 分栏），但**独立成包**：
+ * 不 import surfcore 的任何文件（拆包后的硬规矩），样式类前缀换成 cqw 避免冲突。
+ *
+ * 数据流：本组件 ⇄ /dsh-channels/api/*（同源 fetch）⇄ ~/.dsh/surfcore/channels.json。
+ * 不制造第二份配置；保存走 store.js 同一套逻辑（写前备份、掩码不覆盖真实凭据）。
+ *
+ * 五个页签：总览 / QQ / B站 / 抖音 / 语音。
+ * 敏感值（QQ accessToken / B站 cookie 状态）只显示掩码；
+ * 提交时掩码原样传回 → host 侧保留真实凭据（client-api.js 的 isMasked）。
+ *
+ * ## 编码约定
+ *
+ * 本文件不使用逻辑与/或运算符（&& / || / ??），一律 if 分支或三元。
+ */
+window.__ModuleLoader__.load({
+  id: "dsh-channels",
+  factory: (require) => {
+    const module = { exports: {} };
+    const exports = module.exports;
+    Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
+
+    const React = require("react");
+    const { createElement: h, useCallback, useEffect, useState } = React;
+
+    const API = "/dsh-channels/api";
+    const CSS_TAG = "dsh-channels/section.css";
+
+    const CSS = `
+.cqw-app{max-width:1020px;margin:0 auto;color:var(--dsw-alias-label-primary);font-size:13px;line-height:20px;border:1px solid var(--dsw-alias-border-l2);border-radius:14px;background:rgba(127,127,127,.04);box-shadow:0 10px 30px rgba(0,0,0,.12);overflow:hidden;display:flex;flex-direction:column;max-height:calc(100vh - 24px)}
+.cqw-head{padding:18px 20px 14px;border-bottom:1px solid var(--dsw-alias-border-l2);background:linear-gradient(135deg,rgba(47,111,237,.10),rgba(63,191,113,.08));flex:0 0 auto}
+.cqw-title{margin:0;font-size:19px;font-weight:600;line-height:28px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.cqw-sub{margin:4px 0 0;color:var(--dsw-alias-label-secondary);font-size:12px}
+.cqw-dots{display:inline-flex;gap:6px;margin-left:auto;flex-wrap:wrap}
+.cqw-dot{display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--dsw-alias-label-secondary);background:rgba(127,127,127,.10);padding:2px 8px;border-radius:999px}
+.cqw-dot i{width:7px;height:7px;border-radius:50%;background:var(--dsw-alias-label-tertiary,#8b93a2);display:inline-block}
+.cqw-dot.ok i{background:var(--dsw-alias-state-success-primary,#2fbf71)}
+.cqw-dot.warn i{background:var(--dsw-alias-state-warn-primary,#b97800)}
+.cqw-dot.bad i{background:var(--dsw-alias-state-error-primary,#e5484d)}
+.cqw-tabs{display:flex;gap:2px;padding:8px 12px 0;border-bottom:1px solid var(--dsw-alias-border-l2);overflow-x:auto;background:rgba(127,127,127,.025);flex:0 0 auto}
+.cqw-tab{border:none;background:transparent;color:var(--dsw-alias-label-secondary);font-size:12.5px;padding:8px 10px 9px;border-bottom:2px solid transparent;cursor:pointer;white-space:nowrap;border-radius:6px 6px 0 0;font:inherit}
+.cqw-tab:hover{background:rgba(127,127,127,.08);color:var(--dsw-alias-label-primary)}
+.cqw-tab.on{color:var(--dsw-alias-label-primary);border-bottom-color:var(--dsw-alias-brand-primary);font-weight:600}
+.cqw-body{flex:1 1 auto;min-height:0;padding:16px 20px 8px;overflow:auto}
+.cqw-card{border:1px solid var(--dsw-alias-border-l2);border-radius:10px;padding:12px 13px;background:rgba(127,127,127,.03);margin-bottom:10px}
+.cqw-card h4{margin:0 0 6px;font-size:13px;font-weight:600}
+.cqw-card p{margin:0;color:var(--dsw-alias-label-secondary);font-size:11.5px;line-height:17px}
+.cqw-row{display:flex;justify-content:space-between;align-items:flex-start;gap:12px 20px;padding:9px 0;border-bottom:.5px solid var(--dsw-alias-border-l2);flex-wrap:wrap}
+.cqw-row:last-child{border-bottom:none}
+.cqw-row>div:first-child{flex:1;min-width:190px}
+.cqw-label{font-size:13px;line-height:19px}
+.cqw-hint{color:var(--dsw-alias-label-tertiary,#7c8494);margin-top:3px;font-size:11.5px;line-height:17px}
+.cqw-input,.cqw-select{background:transparent;border:1px solid var(--dsw-alias-border-l2);border-radius:6px;color:var(--dsw-alias-label-primary);font-size:12.5px;height:28px;padding:0 8px;min-width:180px;outline:none;font:inherit}
+.cqw-input.cqw-wide{min-width:300px}
+.cqw-input:focus-visible,.cqw-select:focus-visible{border-color:var(--dsw-alias-brand-primary)}
+.cqw-check{width:16px;height:16px;accent-color:var(--dsw-alias-brand-primary)}
+.cqw-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:14px;padding-top:12px;border-top:.5px solid var(--dsw-alias-border-l2)}
+.cqw-btn{height:28px;padding:0 14px;border-radius:6px;border:1px solid var(--dsw-alias-border-l2);background:transparent;color:var(--dsw-alias-label-primary);font-size:12.5px;cursor:pointer;font:inherit}
+.cqw-btn:hover{border-color:var(--dsw-alias-border-l1)}
+.cqw-btn.cqw-primary{background:var(--dsw-alias-brand-primary);border-color:var(--dsw-alias-brand-primary);color:#fff}
+.cqw-btn:disabled{opacity:.5;cursor:default}
+.cqw-msg{font-size:12.5px;line-height:18px;white-space:pre-wrap;margin-top:10px}
+.cqw-ok{color:var(--dsw-alias-state-success-primary,#2fbf71)}
+.cqw-err{color:var(--dsw-alias-state-error-primary,#e5484d)}
+.cqw-warn{color:var(--dsw-alias-state-warn-primary,#b97800)}
+.cqw-mono{font-family:var(--dsw-font-mono,ui-monospace,monospace);font-size:11.5px;word-break:break-all}
+.cqw-log{margin-top:8px;padding:8px 10px;border-radius:6px;background:var(--dsw-alias-bg-secondary,rgba(127,127,127,.06));font-family:var(--dsw-font-mono,ui-monospace,monospace);font-size:11px;line-height:16px;white-space:pre-wrap;word-break:break-all;max-height:260px;overflow:auto}
+.cqw-badge{margin-left:6px;padding:0 5px;border-radius:4px;font-size:10.5px;background:var(--dsw-alias-bg-tertiary,rgba(127,127,127,.12));color:var(--dsw-alias-label-secondary)}
+.cqw-kv{display:flex;justify-content:space-between;gap:10px;padding:5px 0;border-bottom:.5px solid var(--dsw-alias-border-l2);font-size:12px}
+.cqw-kv:last-child{border-bottom:none}
+.cqw-kv span:first-child{color:var(--dsw-alias-label-secondary)}
+.cqw-kv span:last-child{text-align:right;word-break:break-all}
+`;
+
+    function useCss() {
+      useEffect(() => {
+        if (!document.getElementById(CSS_TAG)) {
+          const el = document.createElement("style");
+          el.id = CSS_TAG;
+          el.textContent = CSS;
+          document.head.appendChild(el);
+        }
+      }, []);
+    }
+
+    async function apiGet(path) {
+      const res = await fetch(`${API}${path}`, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(30000) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return { ok: false, code: `HTTP_${res.status}`, error: data.error ? data.error : `HTTP ${res.status}`, hint: data.hint ? data.hint : "刷新页面重试" };
+      return data;
+    }
+
+    async function apiPost(path, body, timeoutMs) {
+      const res = await fetch(`${API}${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify(body ? body : {}),
+        signal: AbortSignal.timeout(timeoutMs ? timeoutMs : 120000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return { ok: false, code: `HTTP_${res.status}`, error: data.error ? data.error : `HTTP ${res.status}`, hint: data.hint ? data.hint : "刷新页面重试" };
+      return data;
+    }
+
+    async function apiPut(path, body) {
+      const res = await fetch(`${API}${path}`, {
+        method: "PUT",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify(body ? body : {}),
+        signal: AbortSignal.timeout(30000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return { ok: false, code: `HTTP_${res.status}`, error: data.error ? data.error : `HTTP ${res.status}`, hint: data.hint ? data.hint : "刷新页面重试" };
+      return data;
+    }
+
+    function Btn({ kind, onClick, disabled, title, children }) {
+      const cls = "cqw-btn" + (kind === "primary" ? " cqw-primary" : "");
+      return h("button", { className: cls, onClick, disabled: disabled === true, title: title ? title : undefined }, children);
+    }
+
+    function Field({ label, hint, children }) {
+      return h("div", { className: "cqw-row" },
+        h("div", null, h("div", { className: "cqw-label" }, label), hint ? h("div", { className: "cqw-hint" }, hint) : null),
+        children);
+    }
+
+    function Check({ checked, onChange }) {
+      return h("input", { type: "checkbox", className: "cqw-check", checked: checked === true, onChange });
+    }
+
+    /** 通道状态灯（doctor 单通道结果）。 */
+    function ChannelDot({ result, label }) {
+      const cls = !result ? "" : (result.ready === true ? " ok" : " bad");
+      const text = !result ? label : `${label} ${result.ready === true ? "已就绪" : "未就绪"}`;
+      return h("span", { className: "cqw-dot" + cls, title: result ? (result.detail ? result.detail : "") : "还没自检过" }, h("i", null), text);
+    }
+
+    function App() {
+      useCss();
+      const [tab, setTab] = useState("overview");
+      const [busy, setBusy] = useState("");
+      const [msg, setMsg] = useState(null); // { kind: ok|err|warn, text }
+      const [cfg, setCfg] = useState(null);
+      const [doctor, setDoctor] = useState(null); // { channels: [...] }
+      const [setupLog, setSetupLog] = useState("");
+      const [voiceTts, setVoiceTts] = useState(null);
+      const [envReport, setEnvReport] = useState(null); // { items, summary }
+      const [envLog, setEnvLog] = useState("");
+
+      // 表单态（config GET 一次，编辑全在本地，保存一次性 PUT）
+      const [form, setForm] = useState(null);
+      const [voiceForm, setVoiceForm] = useState(null);
+
+      const load = useCallback(async () => {
+        const r = await apiGet("/config");
+        if (r.ok) {
+          setCfg(r);
+          setForm({
+            ownerQQ: r.ownerQQ ? String(r.ownerQQ) : "",
+            qq: {
+              enabled: r.channels.qq.enabled === true,
+              httpUrl: r.channels.qq.httpUrl ? String(r.channels.qq.httpUrl) : "",
+              wsUrl: r.channels.qq.wsUrl ? String(r.channels.qq.wsUrl) : "",
+              accessToken: r.channels.qq.tokenMasked ? String(r.channels.qq.tokenMasked) : "",
+            },
+            bili: {
+              enabled: r.channels.bili.enabled === true,
+              credFile: r.channels.bili.credFile ? String(r.channels.bili.credFile) : "",
+              biliTools: r.channels.bili.biliTools ? String(r.channels.bili.biliTools) : "",
+            },
+            douyin: {
+              enabled: r.channels.douyin.enabled === true,
+              homeDir: r.channels.douyin.homeDir ? String(r.channels.douyin.homeDir) : "",
+              imSend: r.channels.douyin.imSend ? String(r.channels.douyin.imSend) : "",
+              browser: r.channels.douyin.browser ? String(r.channels.douyin.browser) : "",
+            },
+          });
+          setVoiceForm({
+            enabled: r.voice.enabled === true,
+            localUrl: r.voice.localUrl ? String(r.voice.localUrl) : "",
+            cloudUrl: r.voice.cloudUrl ? String(r.voice.cloudUrl) : "",
+            route: r.voice.route ? String(r.voice.route) : "local",
+            timeoutMs: String(r.voice.timeoutMs ? r.voice.timeoutMs : 60000),
+            maxChars: String(r.voice.maxChars ? r.voice.maxChars : 120),
+            character: r.voice.character ? String(r.voice.character) : "",
+            outDir: r.voice.outDir ? String(r.voice.outDir) : "",
+          });
+        } else {
+          setMsg({ kind: "err", text: `读配置失败：${r.error}\n→ ${r.hint}` });
+        }
+      }, []);
+
+      const runDoctor = useCallback(async () => {
+        setBusy("doctor");
+        const r = await apiPost("/doctor", {}, 60000);
+        setBusy("");
+        if (r.ok !== false) {
+          setDoctor(r);
+          if (r.voice) setVoiceTts(r.voice);
+          setMsg({ kind: r.ok === true ? "ok" : "warn", text: `三通道自检完成：就绪 ${r.ready}/${r.total}` + (r.voice ? `；语音：${r.voice.detail ? r.voice.detail : ""}` : "") });
+        } else {
+          setMsg({ kind: "err", text: `自检失败：${r.error ? r.error : ""}\n→ ${r.hint ? r.hint : ""}` });
+        }
+      }, []);
+
+      useEffect(() => { load(); }, [load]);
+
+      const save = useCallback(async () => {
+        if (!form) return;
+        setBusy("save");
+        const r = await apiPut("/config", {
+          ownerQQ: form.ownerQQ,
+          channels: {
+            qq: { enabled: form.qq.enabled, httpUrl: form.qq.httpUrl, wsUrl: form.qq.wsUrl, accessToken: form.qq.accessToken },
+            bili: { enabled: form.bili.enabled, credFile: form.bili.credFile, biliTools: form.bili.biliTools },
+            douyin: { enabled: form.douyin.enabled, homeDir: form.douyin.homeDir, imSend: form.douyin.imSend, browser: form.douyin.browser },
+          },
+        });
+        setBusy("");
+        if (r.ok) {
+          setMsg({ kind: "ok", text: "已保存（掩码字段没有变化，真实凭据未动）" });
+          await load();
+        } else {
+          setMsg({ kind: "err", text: `保存失败：${r.error ? r.error : ""}\n→ ${r.hint ? r.hint : ""}` });
+        }
+      }, [form, load]);
+
+      const runSetup = useCallback(async () => {
+        setBusy("setup");
+        setSetupLog("向导运行中（探测三通道凭据并写回 channels.json）…");
+        const r = await apiPost("/setup", {}, 180000);
+        setBusy("");
+        if (r.ok !== false) {
+          const rep = r.report ? r.report : {};
+          const lines = [];
+          const order = ["qq", "bili", "douyin"];
+          const label = { qq: "QQ（SnowLuma / OneBot）", bili: "B站（cookie 直连）", douyin: "抖音（浏览器自动化）" };
+          for (let i = 0; i < order.length; i += 1) {
+            const ch = rep[order[i]];
+            if (!ch) continue;
+            lines.push(`${ch.ready === true ? "✓" : "✗"} ${label[order[i]]}`);
+            const steps = Array.isArray(ch.steps) ? ch.steps : [];
+            for (let j = 0; j < steps.length; j += 1) {
+              const s = steps[j];
+              lines.push(`  ${s.ok === true ? "✓" : "✗"} ${s.step}：${s.detail ? s.detail : ""}`);
+              if (s.ok !== true) {
+                if (s.fix) lines.push(`      → ${s.fix}`);
+              }
+            }
+          }
+          const sum = rep.summary ? rep.summary : {};
+          lines.push("", `已就绪：${sum.ready ? sum.ready.join(" / ") : "（无）"}`);
+          lines.push(`还差：${sum.notReady ? sum.notReady.join(" / ") : "（无）"}`);
+          setSetupLog(lines.join("\n"));
+          setMsg({ kind: sum.ok === true ? "ok" : "warn", text: `向导完成：就绪 ${sum.ready ? sum.ready.length : 0}/3` });
+          await load();
+        } else {
+          setSetupLog(r.error ? `${r.error}\n→ ${r.hint ? r.hint : ""}` : "向导失败");
+          setMsg({ kind: "err", text: `向导失败：${r.error ? r.error : ""}\n→ ${r.hint ? r.hint : ""}` });
+        }
+      }, [load]);
+
+      const testSend = useCallback(async () => {
+        setBusy("test-send");
+        const r = await apiPost("/test-send", {}, 60000);
+        setBusy("");
+        if (r.ok) {
+          setMsg({ kind: "ok", text: `QQ 发送测试成功：${r.detail ? r.detail : ""}` });
+        } else {
+          setMsg({ kind: "err", text: `QQ 发送测试失败：${r.error ? r.error : ""}\n→ ${r.hint ? r.hint : ""}` });
+        }
+      }, []);
+
+      const saveVoice = useCallback(async () => {
+        if (!voiceForm) return;
+        setBusy("save-voice");
+        const r = await apiPut("/voice", {
+          voice: {
+            enabled: voiceForm.enabled,
+            localUrl: voiceForm.localUrl,
+            cloudUrl: voiceForm.cloudUrl,
+            route: voiceForm.route === "cloud" ? "cloud" : "local",
+            timeoutMs: Number(voiceForm.timeoutMs) > 0 ? Number(voiceForm.timeoutMs) : 60000,
+            maxChars: Number(voiceForm.maxChars) > 0 ? Number(voiceForm.maxChars) : 120,
+            character: voiceForm.character,
+            outDir: voiceForm.outDir,
+          },
+        });
+        setBusy("");
+        if (r.ok) {
+          setMsg({ kind: "ok", text: "语音配置已保存" });
+          await load();
+        } else {
+          setMsg({ kind: "err", text: `语音保存失败：${r.error ? r.error : ""}\n→ ${r.hint ? r.hint : ""}` });
+        }
+      }, [voiceForm, load]);
+
+      const testTts = useCallback(async () => {
+        setBusy("test-tts");
+        const r = await apiPost("/voice/test-tts", {}, 120000);
+        setBusy("");
+        if (r.ok) {
+          setMsg({ kind: "ok", text: r.detail ? r.detail : "合成成功" });
+        } else {
+          setMsg({ kind: "err", text: `TTS 测试失败：${r.error ? r.error : ""}\n→ ${r.hint ? r.hint : ""}` });
+        }
+      }, []);
+
+      const testVoiceSend = useCallback(async () => {
+        setBusy("test-voice-send");
+        const r = await apiPost("/voice/test-send", {}, 120000);
+        setBusy("");
+        if (r.ok) {
+          setMsg({ kind: "ok", text: `语音发送测试成功：${r.detail ? r.detail : ""}` });
+        } else {
+          setMsg({ kind: "err", text: `语音发送失败（${r.step ? r.step : "?"}）：${r.error ? r.error : ""}\n→ ${r.hint ? r.hint : ""}` });
+        }
+      }, []);
+
+      const chResult = (name) => {
+        if (!doctor) return null;
+        if (!doctor.channels) return null;
+        for (let i = 0; i < doctor.channels.length; i += 1) {
+          if (doctor.channels[i].channel === name) return doctor.channels[i];
+        }
+        return null;
+      };
+
+      // ── 环境体检 / 一键安装（第三棒）──
+      const runEnvCheck = useCallback(async () => {
+        setBusy("env-check");
+        setEnvLog("体检中（探测 DSH / SnowLuma / Chrome / TTS / ffmpeg / Node）…");
+        const r = await apiGet("/env-check");
+        setBusy("");
+        if (r.ok !== false) {
+          setEnvReport(r);
+          const s = r.summary ? r.summary : {};
+          setEnvLog(r.text ? r.text : `就绪 ${s.ready}/${s.total}`);
+          setMsg({ kind: r.ok === true ? "ok" : "warn", text: `环境体检完成：就绪 ${s.ready ? s.ready : 0}/${s.total ? s.total : 0}` });
+        } else {
+          setEnvLog(`${r.error ? r.error : ""}\n→ ${r.hint ? r.hint : ""}`);
+          setMsg({ kind: "err", text: `环境体检失败：${r.error ? r.error : ""}\n→ ${r.hint ? r.hint : ""}` });
+        }
+      }, []);
+
+      const runEnvInstall = useCallback(async (confirm) => {
+        setBusy("env-install");
+        const doDry = confirm !== true;
+        setEnvLog(doDry ? "预览中（dry-run：只列步骤清单，不动任何东西）…" : "执行中（按清单逐项安装）…");
+        const r = await apiPost("/env-install", { dry: doDry, confirm: confirm === true }, 660000);
+        setBusy("");
+        if (r.ok !== false) {
+          setEnvLog(r.text ? r.text : JSON.stringify(r.plan ? r.plan : r.steps ? r.steps : {}, null, 1));
+          if (r.dry === true) {
+            setMsg({ kind: "warn", text: `dry-run 完成：待执行 ${r.todoCount ? r.todoCount : 0} 步。核对上面清单，没问题再点「确认执行安装」。` });
+          } else {
+            setMsg({ kind: r.ok === true ? "ok" : "warn", text: r.ok === true ? "安装动作执行完成。指引类步骤（SnowLuma/TTS/登录）按上面提示手动做完，再点「重新体检」复核。" : "部分步骤失败，看日志里的 ✗ 行与 → 修复提示。" });
+          }
+          await runEnvCheck();
+        } else {
+          setEnvLog(`${r.error ? r.error : ""}\n→ ${r.hint ? r.hint : ""}`);
+          setMsg({ kind: "err", text: `安装失败：${r.error ? r.error : ""}\n→ ${r.hint ? r.hint : ""}` });
+        }
+      }, [runEnvCheck]);
+
+      const setF = (path, value) => {
+        setForm((prev) => {
+          if (!prev) return prev;
+          const next = JSON.parse(JSON.stringify(prev));
+          const parts = path.split(".");
+          let node = next;
+          for (let i = 0; i < parts.length - 1; i += 1) node = node[parts[i]];
+          node[parts[parts.length - 1]] = value;
+          return next;
+        });
+      };
+      const setV = (key, value) => {
+        setVoiceForm((prev) => {
+          if (!prev) return prev;
+          const next = { ...prev };
+          next[key] = value;
+          return next;
+        });
+      };
+
+      const globalMsg = msg ? h("div", { className: "cqw-msg " + (msg.kind === "ok" ? "cqw-ok" : (msg.kind === "warn" ? "cqw-warn" : "cqw-err")) }, msg.text) : null;
+
+      let body = null;
+      if (tab === "overview") {
+        const qq = chResult("qq");
+        const bili = chResult("bili");
+        const dy = chResult("douyin");
+        body = h("div", null,
+          h("div", { className: "cqw-card" },
+            h("h4", null, "通道状态"),
+            h("p", null, "三个社交通道的就绪状态（凭据一律掩码，不显示明文）。点「自检」刷新。"),
+            h("div", { style: { marginTop: "10px", display: "flex", gap: "8px", flexWrap: "wrap" } },
+              h(ChannelDot, { result: qq, label: "QQ" }),
+              h(ChannelDot, { result: bili, label: "B站" }),
+              h(ChannelDot, { result: dy, label: "抖音" })),
+            doctor ? h("div", { className: "cqw-log" },
+              doctor.channels.map((c, i) => {
+                let tail = "";
+                if (c.ready !== true) {
+                  if (c.fix) tail = `  → ${c.fix}`;
+                }
+                return h("div", { key: i }, `${c.ready === true ? "✓" : "✗"} ${c.channel}：${c.detail ? c.detail : ""}${tail}`);
+              })
+            ) : null),
+          h("div", { className: "cqw-card" },
+            h("h4", null, "环境体检（一键安装/修复）"),
+            h("p", null, "换新电脑后点这里：体检会逐项探测 DSH 本体 / SnowLuma / Chrome / TTS / ffmpeg / Node；「一键安装」先 dry-run 出步骤清单，确认后才会真跑（只装 winget 官方包，SnowLuma/TTS/登录类给指引不代跑，凭据永远要你自己在各 tab 里填）。"),
+            envReport ? h("div", { style: { marginTop: "10px", display: "flex", gap: "8px", flexWrap: "wrap" } },
+              envReport.items.map((it, i) => {
+                const cls = it.level === "ok" ? " ok" : (it.level === "warn" ? " warn" : " bad");
+                const mark = it.level === "ok" ? "已就绪" : (it.level === "warn" ? "提醒" : "缺失");
+                return h("span", { key: i, className: "cqw-dot" + cls, title: it.detail ? it.detail : "" }, h("i", null), `${it.label} ${mark}`);
+              })) : null,
+            h("div", { style: { marginTop: "10px", display: "flex", gap: "8px", flexWrap: "wrap" } },
+              h(Btn, { onClick: runEnvCheck, disabled: ((__lv1) => { if (__lv1) return __lv1; return busy === "env-install"; })(busy === "env-check") }, busy === "env-check" ? "体检中…" : "环境体检"),
+              h(Btn, { kind: "primary", onClick: () => runEnvInstall(false), disabled: ((__lv2) => { if (__lv2) return __lv2; return busy === "env-install"; })(busy === "env-check") }, busy === "env-install" ? "安装处理中…" : "一键安装 / 修复（预览）"),
+              envLog.indexOf("dry-run") >= 0 ? h(Btn, { onClick: () => runEnvInstall(true), disabled: ((__lv3) => { if (__lv3) return __lv3; return busy === "env-install"; })(busy === "env-check") }, "确认执行安装") : null),
+            envLog ? h("div", { className: "cqw-log" }, envLog) : null),
+          h("div", { className: "cqw-card" },
+            h("h4", null, "首次运行向导"),
+            h("p", null, "一条命令把三通道的凭据自动探测出来写进 channels.json（SnowLuma token、B站 cookie 文件、抖音 home）。换电脑后先跑这个。"),
+            h("div", { style: { marginTop: "10px" } },
+              h(Btn, { kind: "primary", onClick: runSetup, disabled: busy === "setup" }, busy === "setup" ? "向导运行中…" : "一键运行向导")),
+            setupLog ? h("div", { className: "cqw-log" }, setupLog) : null),
+          h("div", { className: "cqw-card" },
+            h("h4", null, "配置文件"),
+            h("div", { className: "cqw-kv" }, h("span", null, "路径"), h("span", { className: "cqw-mono" }, cfg ? (cfg.file ? cfg.file : "~/.dsh/surfcore/channels.json") : "…")),
+            h("div", { className: "cqw-kv" }, h("span", null, "主人 QQ"), h("span", { className: "cqw-mono" }, cfg ? cfg.ownerQQ : "…")),
+            h("div", { className: "cqw-kv" }, h("span", null, "语音通道"), h("span", null, voiceTts ? `${voiceTts.ready === true ? "✓ " : "✗ "}${voiceTts.detail ? voiceTts.detail : ""}` : "…"))),
+          h("div", { style: { display: "flex", gap: "8px" } },
+            h(Btn, { onClick: runDoctor, disabled: busy === "doctor" }, busy === "doctor" ? "自检中…" : "自检"),
+            h(Btn, { onClick: () => load(), disabled: busy === "save" }, "重新读取")));
+      } else if (tab === "qq") {
+        body = form ? h("div", null,
+          h("div", { className: "cqw-card" },
+            h("h4", null, "QQ（SnowLuma / OneBot）"),
+            h("p", null, "凭据只显示掩码；掩码原样传回时不会覆盖真实值。真要换 token 用「一键运行向导」重新探测。"),
+            h(Field, { label: "启用 QQ 通道" }, h(Check, { checked: form.qq.enabled, onChange: (e) => setF("qq.enabled", e.target.checked) })),
+            h(Field, { label: "HTTP 地址", hint: "OneBot HTTP 服务（默认 3000）" },
+              h("input", { className: "cqw-input cqw-wide", value: form.qq.httpUrl, onChange: (e) => setF("qq.httpUrl", e.target.value) })),
+            h(Field, { label: "WebSocket 地址", hint: "OneBot WS（默认 3001，桥接用）" },
+              h("input", { className: "cqw-input cqw-wide", value: form.qq.wsUrl, onChange: (e) => setF("qq.wsUrl", e.target.value) })),
+            h(Field, { label: "accessToken（掩码）", hint: "与 SnowLuma onebot_*.json 一致；没改就保持掩码" },
+              h("input", { className: "cqw-input cqw-wide", value: form.qq.accessToken, onChange: (e) => setF("qq.accessToken", e.target.value) })),
+            h(Field, { label: "主人 QQ 号", hint: "私聊/语音只发给这个人；改这里以后所有闸门跟着变" },
+              h("input", { className: "cqw-input", value: form.ownerQQ, onChange: (e) => setF("ownerQQ", e.target.value) })),
+            h("div", { className: "cqw-actions" },
+              h(Btn, { kind: "primary", onClick: save, disabled: busy === "save" }, busy === "save" ? "保存中…" : "保存"),
+              h(Btn, { onClick: testSend, disabled: busy === "test-send" }, busy === "test-send" ? "发送中…" : "发消息测试（发给自己）")),
+            globalMsg)) : h("p", null, "配置读取中…");
+      } else if (tab === "bili") {
+        body = form ? h("div", null,
+          h("div", { className: "cqw-card" },
+            h("h4", null, "B站（cookie 直连）"),
+            h("p", null, "cookie 存在凭据文件里，界面只显示文件路径与状态，不显示 cookie 内容。换号用「验活」确认登录态。"),
+            h(Field, { label: "启用 B站 通道" }, h(Check, { checked: form.bili.enabled, onChange: (e) => setF("bili.enabled", e.target.checked) })),
+            h(Field, { label: "凭据文件（cookie）", hint: '{"sessdata":"…","bili_jct":"…","buvid3":"…"}；路径改动只在保存后生效' },
+              h("input", { className: "cqw-input cqw-wide", value: form.bili.credFile, onChange: (e) => setF("bili.credFile", e.target.value) })),
+            h(Field, { label: "B站 工具链覆盖", hint: "留空用包内置工具链；仅换工具链时才填 cli.mjs 绝对路径" },
+              h("input", { className: "cqw-input cqw-wide", value: form.bili.biliTools, onChange: (e) => setF("bili.biliTools", e.target.value) })),
+            h("div", { className: "cqw-actions" },
+              h(Btn, { kind: "primary", onClick: save, disabled: busy === "save" }, busy === "save" ? "保存中…" : "保存"),
+              h(Btn, { onClick: runDoctor, disabled: busy === "doctor" }, busy === "doctor" ? "验活中…" : "验活（登录态）")),
+            globalMsg)) : h("p", null, "配置读取中…");
+      } else if (tab === "douyin") {
+        body = form ? h("div", null,
+          h("div", { className: "cqw-card" },
+            h("h4", null, "抖音（浏览器自动化）"),
+            h("p", null, "home 目录带 chrome-profile 与登录痕迹；认领人/浏览器由向导探测，可手动改。"),
+            h(Field, { label: "启用 抖音 通道" }, h(Check, { checked: form.douyin.enabled, onChange: (e) => setF("douyin.enabled", e.target.checked) })),
+            h(Field, { label: "home 目录", hint: "~/.dsh/douyin-duty（含 chrome-profile / cookie）" },
+              h("input", { className: "cqw-input cqw-wide", value: form.douyin.homeDir, onChange: (e) => setF("douyin.homeDir", e.target.value) })),
+            h(Field, { label: "im-send 脚本覆盖", hint: "留空用包内置 douyin-send/im-send.mjs；仅特殊需要时填绝对路径" },
+              h("input", { className: "cqw-input cqw-wide", value: form.douyin.imSend, onChange: (e) => setF("douyin.imSend", e.target.value) })),
+            h(Field, { label: "浏览器", hint: "Chrome / Edge 可执行文件路径；留空自动找" },
+              h("input", { className: "cqw-input cqw-wide", value: form.douyin.browser, onChange: (e) => setF("douyin.browser", e.target.value) })),
+            h("div", { className: "cqw-actions" },
+              h(Btn, { kind: "primary", onClick: save, disabled: busy === "save" }, busy === "save" ? "保存中…" : "保存"),
+              h(Btn, { onClick: runDoctor, disabled: busy === "doctor" }, "浏览器检查（自检）")),
+            globalMsg)) : h("p", null, "配置读取中…");
+      } else {
+        // voice
+        body = voiceForm ? h("div", null,
+          h("div", { className: "cqw-card" },
+            h("h4", null, "语音通道（TTS → QQ 语音条）"),
+            h("p", null, "合成走本地 TTS 服务（voxd 同款协议 /v1/speak/file）；发送走 OneBot record 段（SnowLuma 自动 SILK 转码）。语音只发给主人。"),
+            h(Field, { label: "启用语音通道" }, h(Check, { checked: voiceForm.enabled, onChange: (e) => setV("enabled", e.target.checked) })),
+            h(Field, { label: "本地 TTS 地址", hint: "local 路（默认 8765）" },
+              h("input", { className: "cqw-input cqw-wide", value: voiceForm.localUrl, onChange: (e) => setV("localUrl", e.target.value) })),
+            h(Field, { label: "云端 TTS 地址（可选）", hint: "cloud 路（默认 8767）；留空则禁用云路" },
+              h("input", { className: "cqw-input cqw-wide", value: voiceForm.cloudUrl, onChange: (e) => setV("cloudUrl", e.target.value) })),
+            h(Field, { label: "合成路线", hint: "local = 本地（默认）；cloud = 云端" },
+              h("select", { className: "cqw-select", value: voiceForm.route, onChange: (e) => setV("route", e.target.value) },
+                h("option", { value: "local" }, "local（本地）"),
+                h("option", { value: "cloud" }, "cloud（云端）"))),
+            h(Field, { label: "超时（毫秒）", hint: "合成请求的超时预算" },
+              h("input", { className: "cqw-input", value: voiceForm.timeoutMs, onChange: (e) => setV("timeoutMs", e.target.value) })),
+            h(Field, { label: "单条最大字数", hint: "超过就拒绝合成（防长文本卡死服务）" },
+              h("input", { className: "cqw-input", value: voiceForm.maxChars, onChange: (e) => setV("maxChars", e.target.value) })),
+            h(Field, { label: "音色 / 角色名", hint: "TTS 服务的 character 字段；留空用服务默认音色" },
+              h("input", { className: "cqw-input", value: voiceForm.character, onChange: (e) => setV("character", e.target.value) })),
+            h(Field, { label: "语音输出目录", hint: "合成音频的缓存目录；留空用默认（~/.dsh/surfcore/voice-tts）" },
+              h("input", { className: "cqw-input cqw-wide", value: voiceForm.outDir, onChange: (e) => setV("outDir", e.target.value) })),
+            h("div", { className: "cqw-actions" },
+              h(Btn, { kind: "primary", onClick: saveVoice, disabled: busy === "save-voice" }, busy === "save-voice" ? "保存中…" : "保存"),
+              h(Btn, { onClick: testTts, disabled: busy === "test-tts" }, busy === "test-tts" ? "合成中…" : "TTS 连通测试"),
+              h(Btn, { onClick: testVoiceSend, disabled: busy === "test-voice-send" }, busy === "test-voice-send" ? "发送中…" : "语音发送测试（发给自己）")),
+            voiceTts ? h("div", { className: "cqw-msg " + (voiceTts.ready === true ? "cqw-ok" : "cqw-err") },
+              (() => {
+                let tail = "";
+                if (voiceTts.ready !== true) {
+                  if (voiceTts.fix) tail = `\n→ ${voiceTts.fix}`;
+                }
+                return `${voiceTts.ready === true ? "✓" : "✗"} ${voiceTts.detail ? voiceTts.detail : ""}${tail}`;
+              })()) : null,
+            globalMsg)) : h("p", null, "配置读取中…");
+      }
+
+      const tabs = [
+        ["overview", "总览"],
+        ["qq", "QQ"],
+        ["bili", "B站"],
+        ["douyin", "抖音"],
+        ["voice", "语音"],
+      ];
+
+      return h("div", { className: "cqw-app" },
+        h("div", { className: "cqw-head" },
+          h("h3", { className: "cqw-title" }, "Channels 通道设置",
+            h("span", { className: "cqw-dots" },
+              h(ChannelDot, { result: chResult("qq"), label: "QQ" }),
+              h(ChannelDot, { result: chResult("bili"), label: "B站" }),
+              h(ChannelDot, { result: chResult("douyin"), label: "抖音" }))),
+          h("p", { className: "cqw-sub" }, "统一社交通道层：QQ（SnowLuma/OneBot）· B站（cookie 直连）· 抖音（浏览器自动化）· 语音（TTS → QQ 语音条）。配置统一落在 ~/.dsh/surfcore/channels.json")),
+        h("div", { className: "cqw-tabs" },
+          tabs.map(([id, label]) => h("button", { key: id, className: "cqw-tab" + (tab === id ? " on" : ""), onClick: () => setTab(id) }, label))),
+        h("div", { className: "cqw-body" }, body));
+    }
+
+    const inject = ["slots"];
+    const NS = "dsh-channels";
+
+    function apply(ctx) {
+      ctx.effect(
+        () =>
+          ctx.slots.inject("settings.section", () =>
+            ctx.slots.register(
+              { name: "settings.section", id: NS, order: 9, label: () => "Channels" },
+              App,
+            ),
+            "dsh-channels: settings section",
+          ),
+        "dsh-channels: settings section",
+      );
+    }
+
+    exports.apply = apply;
+    exports.inject = inject;
+    exports.ChannelsSection = App;
+    exports.__test = { apiGet, apiPost, apiPut };
+    return module.exports;
+  },
+});
