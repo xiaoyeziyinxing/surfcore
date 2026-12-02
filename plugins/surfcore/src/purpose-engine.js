@@ -52,6 +52,10 @@ export const DEFAULT_PURPOSE_CONFIG = Object.freeze({
   //   cooldownMs = 同类事件两次踢醒之间的最小间隔（防止评论连发导致连环主动）
   eventKicks: { ownerBack: true, newComment: true },
   eventKickCooldownMs: 45 * 60 * 1000,
+  // 2026-12-03 主动搭话投递平台（可视化界面可选）：
+  //   qq   = 已实现（私聊 ownerQQ）
+  //   bili / douyin = 预留（配置先存，投递通道接入后即用）
+  platforms: { qq: true, bili: false, douyin: false },
 });
 
 const MINUTE = 60 * 1000;
@@ -153,6 +157,13 @@ export function normalizePurposeConfig(input = {}, { ownerQQ = '' } = {}) {
   const rawOwner = String(src.ownerUin ?? '').replace(/[^\d]/g, '').slice(0, 12);
   const gapMinMs = clampInt(src.gapMinMs, DEFAULT_PURPOSE_CONFIG.gapMinMs, 5 * MINUTE, 24 * HOUR);
   const gapMaxMs = clampInt(src.gapMaxMs, Math.max(gapMinMs, DEFAULT_PURPOSE_CONFIG.gapMaxMs), gapMinMs, 24 * HOUR);
+  // 2026-12-03 投递平台归一化：三个布尔，缺省按 DEFAULT。
+  const rawPlatforms = (src.platforms && typeof src.platforms === 'object') ? src.platforms : {};
+  const defaultsPlatforms = DEFAULT_PURPOSE_CONFIG.platforms;
+  const platforms = {};
+  for (const key of Object.keys(defaultsPlatforms)) {
+    platforms[key] = rawPlatforms[key] === undefined ? defaultsPlatforms[key] : Boolean(rawPlatforms[key]);
+  }
   return {
     enabled: src.enabled !== false,
     ownerUin: rawOwner || fallbackOwner,
@@ -161,6 +172,8 @@ export function normalizePurposeConfig(input = {}, { ownerQQ = '' } = {}) {
     initialDelayMinMs: clampInt(src.initialDelayMinMs, DEFAULT_PURPOSE_CONFIG.initialDelayMinMs, MINUTE, 12 * HOUR),
     // 0 = 不限次数（仍受 token 额度与安静时段约束）。
     dailyMax: clampInt(src.dailyMax, DEFAULT_PURPOSE_CONFIG.dailyMax, 0, 24),
+    platforms: { ...platforms },
+
     quietStart: parseClock(src.quietStart, DEFAULT_PURPOSE_CONFIG.quietStart).text,
     quietEnd: parseClock(src.quietEnd, DEFAULT_PURPOSE_CONFIG.quietEnd).text,
     idleThresholdMs: clampInt(src.idleThresholdMs, DEFAULT_PURPOSE_CONFIG.idleThresholdMs, 0, 12 * HOUR),
