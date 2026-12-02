@@ -1,0 +1,50 @@
+{
+  "name": "dsh-channels",
+  "version": "0.1.0",
+  "private": false,
+  "description": "DSH 统一社交通道层：一条入口发 QQ（SnowLuma/OneBot）/ B站（cookie 直连）/ 抖音（浏览器自动化），一次配置、统一主人闸门、统一错误口径（code/hint）。",
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/host.js",
+  "exports": {
+    ".": "./lib/host.js",
+    "./channels": "./lib/index.js",
+    "./channels/*": "./lib/*",
+    "./host": "./lib/host.js",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "test": "node tools/channels-selftest.mjs --no-write",
+    "setup": "node tools/channels.mjs setup",
+    "doctor": "node tools/channels.mjs doctor"
+  },
+  "files": [
+    "lib",
+    "tools",
+    "locale",
+    "docs",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "social",
+    "qq",
+    "onebot",
+    "snowluma",
+    "bilibili",
+    "douyin",
+    "channels",
+    "send"
+  ]
+}

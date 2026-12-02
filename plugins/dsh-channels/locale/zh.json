@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "统一社交通道层",
+    "description": "一条入口发 QQ（SnowLuma/OneBot）、B站（cookie 直连）、抖音（浏览器自动化）：channel_send / channel_status / channel_setup 三个工具，统一主人闸门，凭据只落 channels.json。",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Unified social channels",
+    "description": "One entry to send QQ (SnowLuma/OneBot), Bilibili (cookie), Douyin (browser automation): channel_send / channel_status / channel_setup tools, one owner gate, credentials only in channels.json.",
+    "detail": "docs/DETAIL.md"
+  }
+}

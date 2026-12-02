@@ -1,0 +1,12 @@
+# ============================================================================
+# dsh-channels —— DSH bundle patch（插件自带挂载声明）
+# ============================================================================
+# 一个 entry，id 与本插件在 patch 里的命名空间一致（agent-soul / restart 同款约束：
+# ⚠️ name 必须与 package.json 的 "name" 完全一致（dsh-channels），否则
+#    nearestPackage 校验不过 → 工具不出现、设置页没入口、且往往没有明确报错。
+# ⚠️ 这里的 config 留空：通道层没有可开开关，凭据只走 channels.json
+#    （~/.dsh/surfcore/channels.json），设置项与旧版 surfcore 内嵌版完全一致。
+- insert:
+    - id: channels
+      name: dsh-channels
+      config: {}

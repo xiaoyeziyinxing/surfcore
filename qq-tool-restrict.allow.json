@@ -1,0 +1,71 @@
+{
+  "_comment": "QQ bridge tool guard runtime allowlist. Edits take effect immediately (no DSH restart). 2026-11-17: added prefix douyin_ so QQ side can call douyin watch/chat/browser tools. 2026-11-18: 主人要求「把权限都开了」→ 补齐全局注册但之前被 guard 拒掉的工具（语音合成族、视频生成），避免「看得见却调不动 → 连试 3 次 → turnGuard 熔断」。本地执行类（pwsh/read/write/subagent/plugin_manager）仍按 L7 不进 QQ schema。 2026-11-23: 主人买MiniMax Explore套餐，要求放行mcp__minimax__（套餐视频/图片/语音模型），连带mcp__workbuddy__一并放行。 2026-11-28: 主人要把正经活外包给紫轩工作区的会话（他原话「任务分给那几个会话、你监督」），放行 task_board_create/task_board_run/task_board_get（建卡+派活+查结果=监督），管理面(task_board_update/manage/schedule/set_parent 等)仍禁。配合 agent.cordis.yml 的工作外包规则使用。 2026-12-01: 主人授权 A 方案，加 session_event_read/session_trace（跨工作区读会话全文与血缘）。 2026-12-01: 主人看对话后授权放行被拦的 7 个工具（任务卡查询/管理、会话读取、记忆统计、win_bash）。 2026-12-02: 放行 modlens_read_image（看图，无害只读）。",
+  "_schema": {
+    "exact": [
+      "tool name"
+    ],
+    "prefixes": [
+      "tool name prefix"
+    ]
+  },
+  "exact": [
+    "cg",
+    "stg",
+    "memory_write",
+    "memory_search",
+    "memory_attend",
+    "memory_forget",
+    "memory_stats",
+    "soul_memory",
+    "soul_note",
+    "soul_goal",
+    "soul_diary",
+    "delegate",
+    "task_board_create",
+    "task_board_run",
+    "task_board_get",
+    "task_board_list",
+    "session_search",
+    "session_event_search",
+    "list_agents",
+    "send_message",
+    "plugin_manager",
+    "read",
+    "write",
+    "edit",
+    "glob",
+    "grep",
+    "douyin_studio_status",
+    "douyin_studio_activity",
+    "douyin_studio_make",
+    "douyin_studio_job",
+    "douyin_studio_config",
+    "chief_board",
+    "chief_memory",
+    "chief_boundaries",
+    "chief_handoff",
+    "workbuddy_draw_image",
+    "workbuddy_draw_video",
+    "voice_say",
+    "voice_preview",
+    "voice_direct",
+    "voice_styles",
+    "voice_list",
+    "voice_add",
+    "voice_asr",
+    "voice_bridge",
+    "voice_delete",
+    "session_event_read",
+    "session_trace",
+    "task_board_manage",
+    "task_board_update",
+    "v2_stats",
+    "win_bash",
+    "modlens_read_image"
+  ],
+  "prefixes": [
+    "douyin_",
+    "mcp__minimax__",
+    "mcp__workbuddy__"
+  ]
+}
