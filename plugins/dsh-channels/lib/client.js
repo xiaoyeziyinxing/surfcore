@@ -176,9 +176,7 @@ window.__ModuleLoader__.load({
 
       useEffect(() => {
         const id = state.id;
-        if (!id) return undefined;
-        if (state.phase !== "waiting") return undefined;
-        if (state.phase !== "scanned") return undefined;
+        if (!id || (state.phase !== "waiting" && state.phase !== "scanned")) return undefined;
         let stopped = false;
         const timer = setInterval(async () => {
           try {
