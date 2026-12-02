@@ -23,7 +23,7 @@ window.__ModuleLoader__.load({
     Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
 
     const React = require("react");
-    const { createElement: h, useCallback, useEffect, useState } = React;
+    const { createElement: h, useCallback, useEffect, useRef, useState } = React;
 
     const API = "/dsh-channels/api";
     const CSS_TAG = "dsh-channels/section.css";
@@ -72,6 +72,11 @@ window.__ModuleLoader__.load({
 .cqw-kv:last-child{border-bottom:none}
 .cqw-kv span:first-child{color:var(--dsw-alias-label-secondary)}
 .cqw-kv span:last-child{text-align:right;word-break:break-all}
+.cqw-modal-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;z-index:9999;padding:16px}
+.cqw-modal{background:var(--dsw-alias-bg-primary,#fff);border:1px solid var(--dsw-alias-border-l2);border-radius:12px;padding:18px 20px;max-width:430px;width:100%;max-height:90vh;overflow:auto;box-shadow:0 20px 60px rgba(0,0,0,.35)}
+.cqw-modal h3{margin:0 0 10px;font-size:15px}
+.cqw-modal p{margin:6px 0;font-size:12.5px;color:var(--dsw-alias-label-secondary)}
+.cqw-qr-img{display:block;margin:12px auto;width:220px;height:220px;background:#ffffff;padding:10px;border-radius:10px;image-rendering:pixelated}
 `;
 
     function useCss() {
@@ -138,6 +143,126 @@ window.__ModuleLoader__.load({
       return h("span", { className: "cqw-dot" + cls, title: result ? (result.detail ? result.detail : "") : "还没自检过" }, h("i", null), text);
     }
 
+    /**
+     * B站 扫码绑定弹窗（照搬 SurfCore BiliQrModal 交互）。
+     * 显示二维码 → 轮询 → 已扫码提示 → 成功刷新 → 取消/重新生成。
+     * 二维码 img 固定白底（background #ffffff），否则扫不出来。
+     */
+    function BiliQrModal({ onClose, onConfirmed }) {
+      const [state, setState] = useState({ phase: "starting" });
+      const [allowSameAsOwner, setAllowSameAsOwner] = useState(false);
+      const idRef = useRef("");
+      const confirmedRef = useRef(onConfirmed);
+      useEffect(() => { confirmedRef.current = onConfirmed; }, [onConfirmed]);
+
+      const start = useCallback(async () => {
+        idRef.current = "";
+        setState({ phase: "starting" });
+        try {
+          const result = await apiPost("/bili/qr/start", { target: "owner", allowSameAsOwner: allowSameAsOwner }, 120000);
+          if (!result.ok) throw new Error(result.error ? result.error : "扫码失败");
+          if (!result.id) throw new Error("没拿到会话 id");
+          if (!result.image) throw new Error("没拿到二维码");
+          idRef.current = result.id;
+          setState({ phase: "waiting", id: result.id, image: result.image, expected: result.expected ? result.expected : {} });
+        } catch (e) {
+          const message = String(e ? (e.message ? e.message : e) : "错误");
+          const hint = message.indexOf("未知接口") >= 0 ? "（插件还是旧代码：重启 DSH 后这个接口才注册）" : "";
+          setState({ phase: "error", error: message + hint });
+        }
+      }, [allowSameAsOwner]);
+
+      useEffect(() => { start(); }, [start]);
+
+      useEffect(() => {
+        const id = state.id;
+        if (!id) return undefined;
+        if (state.phase !== "waiting") return undefined;
+        if (state.phase !== "scanned") return undefined;
+        let stopped = false;
+        const timer = setInterval(async () => {
+          try {
+            const result = await apiGet(`/bili/qr/poll?id=${encodeURIComponent(id)}`);
+            if (stopped) return;
+            const status = result.status ? result.status : "";
+            if (status === "confirmed") {
+              stopped = true; clearInterval(timer); idRef.current = "";
+              setState({ phase: "confirmed", account: result.account ? result.account : {} });
+              if (confirmedRef.current) confirmedRef.current(result.account ? result.account : {});
+              return;
+            }
+            if (status === "scanned") {
+              setState((s) => ({ ...s, phase: "scanned" }));
+              return;
+            }
+            if (status === "expired") {
+              stopped = true; clearInterval(timer); idRef.current = "";
+              setState({ phase: "expired" });
+              return;
+            }
+            if (status === "wrong-account") {
+              stopped = true; clearInterval(timer); idRef.current = "";
+              setState({ phase: "error", error: result.error ? result.error : "扫错账号" });
+              return;
+            }
+            if (status === "failed") {
+              stopped = true; clearInterval(timer); idRef.current = "";
+              setState({ phase: "error", error: result.error ? result.error : "扫码失败" });
+              return;
+            }
+          } catch {
+            /* 网络抖动继续轮询；过期由宿主判 expired */
+          }
+        }, 1500);
+        return () => { stopped = true; clearInterval(timer); };
+      }, [state.id, state.phase]);
+
+      useEffect(() => () => {
+        const id = idRef.current;
+        idRef.current = "";
+        if (id) apiPost("/bili/qr/cancel", { id }).catch(() => {});
+      }, []);
+
+      const close = async () => {
+        const id = idRef.current;
+        idRef.current = "";
+        if (id) await apiPost("/bili/qr/cancel", { id }).catch(() => {});
+        if (onClose) onClose();
+      };
+
+      let live = false;
+      if (state.phase === "waiting") live = true;
+      if (state.phase === "scanned") live = true;
+      return h("div", { className: "cqw-modal-backdrop", onClick: (e) => { if (e.target === e.currentTarget) close(); } },
+        h("div", { className: "cqw-modal" },
+          h("h3", null, "扫码绑定主人的 B站 账号"),
+          state.phase === "starting" ? h("p", { className: "cqw-hint" }, "正在打开 B站 登录页并取二维码…（约 5~10 秒）") : null,
+          live ? h("div", null,
+            h("img", { src: state.image, alt: "B站登录二维码", className: "cqw-qr-img" }),
+            h("p", { className: "cqw-hint", style: { textAlign: "center" } },
+              state.phase === "scanned" ? "已扫码，请在手机上确认登录" : "打开 B站 App → 扫一扫 → 确认登录"),
+            h("p", { className: "cqw-hint", style: { textAlign: "center" } }, "只保存 cookie 用来读取登录态；SESSDATA 不回显、不外发。"),
+            state.expected ? (state.expected.mid ? h("p", { className: "cqw-hint", style: { textAlign: "center" } }, `期望账号：${state.expected.name ? state.expected.name : "主人"}（${state.expected.mid}）；扫错号会被拒绝。`) : null) : null
+          ) : null,
+          state.phase === "confirmed" ? h("div", null,
+            h("p", { style: { textAlign: "center", color: "var(--dsw-alias-state-success-primary,#2fbf71)", fontWeight: 600 } }, "✅ 登录成功"),
+            h("p", { style: { textAlign: "center" } }, `${state.account.name ? state.account.name : "（未取到昵称）"}（${state.account.mid ? state.account.mid : "?"}）`),
+            h("p", { className: "cqw-hint", style: { textAlign: "center" } }, "已写入本地凭据文件。两个设置页（Channels / SurfCore）共用这份凭据，不用重复扫。")
+          ) : null,
+          state.phase === "expired" ? h("div", null,
+            h("p", { className: "cqw-err" }, "二维码已过期。"),
+            h("p", { className: "cqw-hint" }, "点下面「重新生成」再试一次。")) : null,
+          state.phase === "error" ? h("div", null,
+            h("p", { className: "cqw-err" }, `✗ ${state.error ? state.error : "扫码失败"}`),
+            h("p", { className: "cqw-hint" }, "点「重新生成」再试；仍失败确认本机有 Edge，并重启 DSH 后重试。")) : null,
+          h("div", { className: "cqw-actions", style: { justifyContent: "center" } },
+            state.phase === "confirmed" ? h(Btn, { onClick: close }, "完成") : null,
+            live ? null : (state.phase === "confirmed" ? null : h(Btn, { onClick: start }, "重新生成")),
+            h(Btn, { onClick: close }, "取消"))
+        )
+      );
+    }
+
     function App() {
       useCss();
       const [tab, setTab] = useState("overview");
@@ -149,6 +274,7 @@ window.__ModuleLoader__.load({
       const [voiceTts, setVoiceTts] = useState(null);
       const [envReport, setEnvReport] = useState(null); // { items, summary }
       const [envLog, setEnvLog] = useState("");
+      const [qrOpen, setQrOpen] = useState(false); // B站 扫码绑定弹窗
 
       // 表单态（config GET 一次，编辑全在本地，保存一次性 PUT）
       const [form, setForm] = useState(null);
@@ -459,16 +585,21 @@ window.__ModuleLoader__.load({
       } else if (tab === "bili") {
         body = form ? h("div", null,
           h("div", { className: "cqw-card" },
-            h("h4", null, "B站（cookie 直连）"),
-            h("p", null, "cookie 存在凭据文件里，界面只显示文件路径与状态，不显示 cookie 内容。换号用「验活」确认登录态。"),
+            h("h4", null, "扫码绑定账号（推荐）"),
+            h("p", null, "用 B站 App 扫二维码绑定主人账号，和 SurfCore 设置页同一套。扫码只写本地凭据文件，SESSDATA 不回显、不外发；与 SurfCore 共用同一份凭据，扫一次两边都可用（会校验 mid 防串号）。"),
+            h("div", { className: "cqw-actions" },
+              h(Btn, { kind: "primary", onClick: () => setQrOpen(true) }, "扫码绑定账号"),
+              h(Btn, { onClick: runDoctor, disabled: busy === "doctor" }, busy === "doctor" ? "验活中…" : "验活（登录态）"))),
+          h("div", { className: "cqw-card" },
+            h("h4", null, "手动填 cookie（备选）"),
+            h("p", null, "Edge 不可用 / 扫码失败时才用。cookie 存在凭据文件里，界面只显示路径与状态，不显示 cookie 内容。"),
             h(Field, { label: "启用 B站 通道" }, h(Check, { checked: form.bili.enabled, onChange: (e) => setF("bili.enabled", e.target.checked) })),
             h(Field, { label: "凭据文件（cookie）", hint: '{"sessdata":"…","bili_jct":"…","buvid3":"…"}；路径改动只在保存后生效' },
               h("input", { className: "cqw-input cqw-wide", value: form.bili.credFile, onChange: (e) => setF("bili.credFile", e.target.value) })),
             h(Field, { label: "B站 工具链覆盖", hint: "留空用包内置工具链；仅换工具链时才填 cli.mjs 绝对路径" },
               h("input", { className: "cqw-input cqw-wide", value: form.bili.biliTools, onChange: (e) => setF("bili.biliTools", e.target.value) })),
             h("div", { className: "cqw-actions" },
-              h(Btn, { kind: "primary", onClick: save, disabled: busy === "save" }, busy === "save" ? "保存中…" : "保存"),
-              h(Btn, { onClick: runDoctor, disabled: busy === "doctor" }, busy === "doctor" ? "验活中…" : "验活（登录态）")),
+              h(Btn, { kind: "primary", onClick: save, disabled: busy === "save" }, busy === "save" ? "保存中…" : "保存")),
             globalMsg)) : h("p", null, "配置读取中…");
       } else if (tab === "douyin") {
         body = form ? h("div", null,
@@ -532,7 +663,14 @@ window.__ModuleLoader__.load({
         ["voice", "语音"],
       ];
 
-      return h("div", { className: "cqw-app" },
+      const onQrConfirmed = useCallback(() => {
+        setMsg({ kind: "ok", text: "B站 账号已扫码绑定，凭据已写本地；正在刷新状态…" });
+        load();
+      }, [load]);
+
+      return h("div", null,
+        qrOpen ? h(BiliQrModal, { onClose: () => setQrOpen(false), onConfirmed: onQrConfirmed }) : null,
+        h("div", { className: "cqw-app" },
         h("div", { className: "cqw-head" },
           h("h3", { className: "cqw-title" }, "Channels 通道设置",
             h("span", { className: "cqw-dots" },
@@ -542,7 +680,7 @@ window.__ModuleLoader__.load({
           h("p", { className: "cqw-sub" }, "统一社交通道层：QQ（SnowLuma/OneBot）· B站（cookie 直连）· 抖音（浏览器自动化）· 语音（TTS → QQ 语音条）。配置统一落在 ~/.dsh/surfcore/channels.json")),
         h("div", { className: "cqw-tabs" },
           tabs.map(([id, label]) => h("button", { key: id, className: "cqw-tab" + (tab === id ? " on" : ""), onClick: () => setTab(id) }, label))),
-        h("div", { className: "cqw-body" }, body));
+          h("div", { className: "cqw-body" }, body)));
     }
 
     const inject = ["slots"];

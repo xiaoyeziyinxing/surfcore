@@ -20,11 +20,16 @@
  *   POST /voice/test-send 合成一句话经 QQ 语音发给主人
  *   GET  /env-check       环境体检（只读探测，六项依赖分级报告）
  *   POST /env-install     一键安装（dry=true 默认预览；dry=false 且 confirm=true 才真执行；主人闸门）
+ *   POST /bili/qr/start   开 B站 扫码会话 → {id, image(base64 png)}（主人闸门）
+ *   GET  /bili/qr/poll?id=xxx  轮询扫码状态 pending/scanned/expired/success（主人闸门）
+ *   POST /bili/qr/cancel  取消扫码会话（主人闸门）
  *
  * ## 安全
  *
  * · guard：回环 Host + 写操作同源 + application/json + DSH 会话闸门（fail-closed）；
- * · 凭据永不回明文：GET 只回掩码；PUT 里掩码原样提交一律视为「未改动」。
+ * · qrGate：扫码三端点专用主人闸门（回环 + 同源 + 会话闸门，不要求 content-type，便于 GET poll）；
+ * · 凭据永不回明文：GET 只回掩码；PUT 里掩码原样提交一律视为「未改动」；
+ * · 扫码只回 mid/昵称/时间，SESSDATA 只写本地凭据文件（mode 0o600），绝不回显。
  *
  * ## 编码约定
  *
@@ -37,6 +42,8 @@ import * as voice from './voice.js';
 import { envCheck, formatEnvCheck } from './env-check.mjs';
 import { envInstall, formatInstall } from './env-install.mjs';
 import { json, readBody } from './http-guard-lite.js';
+// B站 扫码：本包内独立模块（lib/ 零跨包 import），与 surfcore 共用同一份凭据文件。
+import { startQrLogin, pollQrLogin, cancelQrLogin, expectedAccount } from './bili-qr-login.mjs';
 
 /**
  * 创建 API handler（host.js 的 webServer.register 直接用）。
@@ -83,6 +90,46 @@ export function createChannelsApiHandler(guards) {
               code: 'SESSION_DENIED',
               error: '这个设置页只允许主人的会话修改（会话闸门拒绝）',
               hint: '用主人账号打开 DSH 设置再操作',
+            });
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  /**
+   * 扫码三端点专用主人闸门：回环 + 同源 + DSH 会话闸门。
+   * 与 guard 的差别：不要求 content-type application/json —— GET /bili/qr/poll 没有 body。
+   * 拒绝时已回响应，返回 false。
+   */
+  async function qrGate(req, res) {
+    if (isLoopback) {
+      if (isLoopback(req) !== true) {
+        json(res, 403, { ok: false, code: 'NOT_LOOPBACK', error: '只接受本机回环访问', hint: '扫码只能在主人本机设置页操作' });
+        return false;
+      }
+    } else {
+      json(res, 500, { ok: false, code: 'NO_GUARD', error: '护栏未注入，拒绝扫码', hint: 'host.js 装配问题，看 DSH 日志 [dsh-channels] 行' });
+      return false;
+    }
+    if (sameOriginFn) {
+      if (sameOriginFn(req) !== true) {
+        json(res, 403, { ok: false, code: 'CROSS_SITE', error: '跨站请求被拒绝', hint: '扫码必须从本机设置页发起' });
+        return false;
+      }
+    }
+    if (rejectFn) {
+      const code = rejectFn(req);
+      if (code !== undefined) {
+        if (code !== null) {
+          if (code !== false) {
+            json(res, typeof code === 'number' ? code : 403, {
+              ok: false,
+              code: 'SESSION_DENIED',
+              error: '扫码绑定只允许主人的会话操作（会话闸门拒绝）',
+              hint: '用主人账号打开 DSH 设置再扫码',
             });
             return false;
           }
@@ -440,6 +487,98 @@ export function createChannelsApiHandler(guards) {
     }
   }
 
+  /* ── B站 扫码绑定（三端点，主人闸门） ────────────────────────── */
+
+  /** POST /bili/qr/start → {id, image(base64 png), expected}；只回 mid/昵称，不回 cookie。 */
+  async function onBiliQrStart(req, res) {
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '扫码开始只支持 POST', hint: '' });
+      return;
+    }
+    const g = await qrGate(req, res);
+    if (!g) return;
+    const body = readJsonBody(await readBody(req));
+    const target = body.target === 'fish' ? 'fish' : 'owner';
+    const expected = expectedAccount(target);
+    try {
+      const result = await startQrLogin({
+        target,
+        expectedMid: expected.mid,
+        expectedName: expected.name,
+        allowSameAsOwner: body.allowSameAsOwner === true,
+      });
+      // image 是 B站 登录页里的 data:image/png，白底二维码；不回显任何 cookie。
+      json(res, 200, {
+        ok: true,
+        id: result.id,
+        image: result.image,
+        expiresAt: result.expiresAt,
+        target: result.target,
+        expected: result.expected,
+      });
+    } catch (error) {
+      json(res, 503, {
+        ok: false,
+        code: 'bili.qr-start-failed',
+        error: String(error ? error.message : error),
+        hint: '确认本机有 Edge（扫码用 headless Edge 打开 B站 登录页）；再试一次或重启 DSH 后重试',
+      });
+    }
+  }
+
+  /** GET /bili/qr/poll?id=xxx → 扫码状态。坏 id 400；状态用 200 让前端按 status 分支。 */
+  async function onBiliQrPoll(req, res) {
+    if (req.method !== 'GET') {
+      json(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '扫码轮询只支持 GET', hint: '' });
+      return;
+    }
+    const g = await qrGate(req, res);
+    if (!g) return;
+    let url;
+    try {
+      url = new URL(req.url, 'http://127.0.0.1');
+    } catch {
+      json(res, 400, { ok: false, code: 'BAD_URL', error: '请求 URL 解析失败', hint: '' });
+      return;
+    }
+    let id = '';
+    try {
+      id = String(url.searchParams.get('id') ? url.searchParams.get('id') : '').trim();
+    } catch {
+      id = '';
+    }
+    if (!/^qr_[0-9a-f-]{36}$/i.test(id)) {
+      json(res, 400, {
+        ok: false,
+        code: 'BAD_QR_ID',
+        error: `id 不合法：${id}`,
+        hint: 'id 必须是 qr_ 开头的会话号；重新点「扫码绑定」生成新的二维码',
+      });
+      return;
+    }
+    try {
+      const result = await pollQrLogin(id);
+      // ok:false 也是有效状态（wrong-account/failed），用 200 让前端按 status 处理。
+      json(res, 200, result);
+    } catch (error) {
+      json(res, 200, { ok: false, status: 'failed', error: String(error ? error.message : error) });
+    }
+  }
+
+  /** POST /bili/qr/cancel → 取消会话；坏 id 也回 ok:true（幂等）。 */
+  async function onBiliQrCancel(req, res) {
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '扫码取消只支持 POST', hint: '' });
+      return;
+    }
+    const g = await qrGate(req, res);
+    if (!g) return;
+    const body = readJsonBody(await readBody(req));
+    const id = String(body.id ? body.id : '').trim();
+    if (/^qr_[0-9a-f-]{36}$/i.test(id)) cancelQrLogin(id);
+    json(res, 200, { ok: true, code: 'CANCELLED', id });
+  }
+
   /* ── 总路由 ─────────────────────────────────────────────────── */
   return async function handler(req, res) {
     let url;
@@ -453,8 +592,14 @@ export function createChannelsApiHandler(guards) {
     let pathname = stripped ? stripped : '/';
     // 宿主可能把完整前缀传进来，也可能只传相对路径 —— 两种都归一到 '/xxx'
     const prefix = '/dsh-channels/api';
-    if (pathname.indexOf(prefix) === 0) pathname = pathname.slice(prefix.length) || '/';
+    if (pathname.indexOf(prefix) === 0) {
+      const rest = pathname.slice(prefix.length);
+      pathname = rest ? rest : '/';
+    }
     try {
+      if (pathname === '/bili/qr/start') { await onBiliQrStart(req, res); return; }
+      if (pathname === '/bili/qr/poll') { await onBiliQrPoll(req, res); return; }
+      if (pathname === '/bili/qr/cancel') { await onBiliQrCancel(req, res); return; }
       if (pathname === '/config') { await onConfig(req, res); return; }
       if (pathname === '/doctor') { await onDoctor(req, res); return; }
       if (pathname === '/setup') { await onSetup(req, res); return; }
