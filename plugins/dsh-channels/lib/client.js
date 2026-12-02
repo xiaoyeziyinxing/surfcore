@@ -148,7 +148,7 @@ window.__ModuleLoader__.load({
      * 显示二维码 → 轮询 → 已扫码提示 → 成功刷新 → 取消/重新生成。
      * 二维码 img 固定白底（background #ffffff），否则扫不出来。
      */
-    function BiliQrModal({ onClose, onConfirmed }) {
+    function BiliQrModal({ target = "owner", onClose, onConfirmed }) {
       const [state, setState] = useState({ phase: "starting" });
       const [allowSameAsOwner, setAllowSameAsOwner] = useState(false);
       const idRef = useRef("");
@@ -159,7 +159,7 @@ window.__ModuleLoader__.load({
         idRef.current = "";
         setState({ phase: "starting" });
         try {
-          const result = await apiPost("/bili/qr/start", { target: "owner", allowSameAsOwner: allowSameAsOwner }, 120000);
+          const result = await apiPost("/bili/qr/start", { target: target, allowSameAsOwner: allowSameAsOwner }, 120000);
           if (!result.ok) throw new Error(result.error ? result.error : "扫码失败");
           if (!result.id) throw new Error("没拿到会话 id");
           if (!result.image) throw new Error("没拿到二维码");
@@ -170,7 +170,7 @@ window.__ModuleLoader__.load({
           const hint = message.indexOf("未知接口") >= 0 ? "（插件还是旧代码：重启 DSH 后这个接口才注册）" : "";
           setState({ phase: "error", error: message + hint });
         }
-      }, [allowSameAsOwner]);
+      }, [allowSameAsOwner, target]);
 
       useEffect(() => { start(); }, [start]);
 
@@ -233,7 +233,7 @@ window.__ModuleLoader__.load({
       if (state.phase === "scanned") live = true;
       return h("div", { className: "cqw-modal-backdrop", onClick: (e) => { if (e.target === e.currentTarget) close(); } },
         h("div", { className: "cqw-modal" },
-          h("h3", null, "扫码绑定主人的 B站 账号"),
+          h("h3", null, target === "fish" ? "扫码绑定紫轩的 B站 账号" : "扫码绑定主人的 B站 账号"),
           state.phase === "starting" ? h("p", { className: "cqw-hint" }, "正在打开 B站 登录页并取二维码…（约 5~10 秒）") : null,
           live ? h("div", null,
             h("img", { src: state.image, alt: "B站登录二维码", className: "cqw-qr-img" }),
@@ -272,7 +272,7 @@ window.__ModuleLoader__.load({
       const [voiceTts, setVoiceTts] = useState(null);
       const [envReport, setEnvReport] = useState(null); // { items, summary }
       const [envLog, setEnvLog] = useState("");
-      const [qrOpen, setQrOpen] = useState(false); // B站 扫码绑定弹窗
+      const [qrOpen, setQrOpen] = useState(""); // B站 扫码绑定弹窗：owner / fish
 
       // 表单态（config GET 一次，编辑全在本地，保存一次性 PUT）
       const [form, setForm] = useState(null);
@@ -586,7 +586,7 @@ window.__ModuleLoader__.load({
             h("h4", null, "扫码绑定账号（推荐）"),
             h("p", null, "用 B站 App 扫二维码绑定主人账号，和 SurfCore 设置页同一套。扫码只写本地凭据文件，SESSDATA 不回显、不外发；与 SurfCore 共用同一份凭据，扫一次两边都可用（会校验 mid 防串号）。"),
             h("div", { className: "cqw-actions" },
-              h(Btn, { kind: "primary", onClick: () => setQrOpen(true) }, "扫码绑定账号"),
+              h("div", { style: { display: "flex", gap: "8px", flexWrap: "wrap" } }, h(Btn, { kind: "primary", onClick: () => setQrOpen("owner") }, "扫码绑定主人账号"), h(Btn, { onClick: () => setQrOpen("fish") }, "扫码绑定紫轩账号")),
               h(Btn, { onClick: runDoctor, disabled: busy === "doctor" }, busy === "doctor" ? "验活中…" : "验活（登录态）"))),
           h("div", { className: "cqw-card" },
             h("h4", null, "手动填 cookie（备选）"),
@@ -667,7 +667,7 @@ window.__ModuleLoader__.load({
       }, [load]);
 
       return h("div", null,
-        qrOpen ? h(BiliQrModal, { onClose: () => setQrOpen(false), onConfirmed: onQrConfirmed }) : null,
+        qrOpen ? h(BiliQrModal, { target: qrOpen, onClose: () => setQrOpen(""), onConfirmed: onQrConfirmed }) : null,
         h("div", { className: "cqw-app" },
         h("div", { className: "cqw-head" },
           h("h3", { className: "cqw-title" }, "Channels 通道设置",
