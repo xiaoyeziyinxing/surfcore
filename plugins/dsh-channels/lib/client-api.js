@@ -709,6 +709,49 @@ export function createChannelsApiHandler(guards) {
     });
   }
 
+  /** POST /douyin/bind-self → 把本机登录的这个抖音号记为「紫轩自己」（self.json）。 */
+  async function onDouyinBindSelf(req, res) {
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '绑定紫轩账号只支持 POST', hint: '' });
+      return;
+    }
+    const g = await qrGate(req, res);
+    if (!g) return;
+    const cfg = readChannels();
+    const script = path.join(HERE, 'douyin-send', 'bind-self.mjs');
+    if (!fs.existsSync(script)) {
+      json(res, 500, { ok: false, code: 'NO_BIND_SELF_SCRIPT', error: '包内置绑定脚本缺失', hint: '重新安装 dsh-channels 插件' });
+      return;
+    }
+    const r = await runDouyinScript(script, resolveDouyinHome(cfg), 90000);
+    if (!r.ok) {
+      json(res, 200, {
+        ok: false,
+        code: 'BIND_SELF_FAILED',
+        error: douyinErrorText(r.json, r.error ? r.error : '绑定脚本没有返回可解析的 JSON'),
+        hint: '在抖音设置里确认 profile 已登录；浏览器起不来就先浏览器检查；仍失败重启 DSH 再试',
+      });
+      return;
+    }
+    const j = r.json;
+    if (j.ok !== true) {
+      json(res, 200, {
+        ok: false,
+        code: 'NOT_LOGGED_IN',
+        error: douyinErrorText(j, '没识别到登录号'),
+        hint: '在当前 Chrome profile 里登录抖音，再点「绑定紫轩账号」',
+      });
+      return;
+    }
+    json(res, 200, {
+      ok: true,
+      code: 'OK',
+      nick: String(j.nick ? j.nick : ''),
+      sec_uid: String(j.sec_uid ? j.sec_uid : ''),
+      uid: String(j.uid ? j.uid : ''),
+      written: j.written === true,
+    });
+  }
   /** POST /douyin/claim → 把当前打开的抖音私信会话对端记为 owner.json。 */
   async function onDouyinClaim(req, res) {
     if (req.method !== 'POST') {
@@ -782,6 +825,7 @@ export function createChannelsApiHandler(guards) {
       if (pathname === '/bili/qr/poll') { await onBiliQrPoll(req, res); return; }
       if (pathname === '/bili/qr/cancel') { await onBiliQrCancel(req, res); return; }
       if (pathname === '/douyin/whoami') { await onDouyinWhoami(req, res); return; }
+      if (pathname === '/douyin/bind-self') { await onDouyinBindSelf(req, res); return; }
       if (pathname === '/douyin/claim') { await onDouyinClaim(req, res); return; }
       if (pathname === '/config') { await onConfig(req, res); return; }
       if (pathname === '/doctor') { await onDoctor(req, res); return; }

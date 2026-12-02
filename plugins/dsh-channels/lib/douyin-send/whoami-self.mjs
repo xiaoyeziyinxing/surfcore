@@ -41,7 +41,9 @@ const JS = `(async function(){
   }
   // 兜底：页面标题 = 当前登录号昵称
   try {
-    var title = String(document.title || '').trim();
+    // 抖音 /chat 页的 title = 昵称 + 换行 + 未读数，只取第一行就是昵称
+    var rawTitle = String(document.title || '').trim();
+    var title = rawTitle.split(String.fromCharCode(10))[0].trim();
     out.title = title;
     var body = String((document.body && document.body.innerText) || '');
     out.logged_in = !/扫码登录|立即登录|登录后/.test(body);

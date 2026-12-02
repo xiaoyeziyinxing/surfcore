@@ -273,7 +273,8 @@ window.__ModuleLoader__.load({
       const [envReport, setEnvReport] = useState(null); // { items, summary }
       const [envLog, setEnvLog] = useState("");
       const [qrOpen, setQrOpen] = useState(""); // B站 扫码绑定弹窗：owner / fish
-      const [dySelf, setDySelf] = useState(null); // 抖音当前登录号（whoami）
+      const [dySelf, setDySelf] = useState(null);
+  const [dyBindSelf, setDyBindSelf] = useState(null); // 抖音当前登录号（whoami）
       const [dyClaim, setDyClaim] = useState(null); // 抖音认领结果
 
       // 表单态（config GET 一次，编辑全在本地，保存一次性 PUT）
@@ -348,7 +349,20 @@ window.__ModuleLoader__.load({
         }
       }, []);
 
-      const runDyClaim = useCallback(async () => {
+      const runDyBindSelf = useCallback(async () => {
+    setBusy("dy-bind-self");
+    setDyBindSelf(null);
+    try {
+      const r = await apiPost("/douyin/bind-self", {}, 150000);
+      setDyBindSelf(r);
+      if (r.ok) load();
+    } catch (e) {
+      setDyBindSelf({ ok: false, error: String(e && e.message ? e.message : e), hint: "" });
+    } finally {
+      setBusy("");
+    }
+  }, [load]);
+  const runDyClaim = useCallback(async () => {
         setBusy("dy-claim");
         setDyClaim(null);
         const r = await apiPost("/douyin/claim", {}, 120000);
@@ -634,7 +648,7 @@ window.__ModuleLoader__.load({
         body = form ? h("div", null,
           h("div", { className: "cqw-card" },
             h("h4", null, "抖音账号绑定"),
-            h("p", null, "抖音靠已登录的 Chrome profile 认号，不扫码。只读识别当前登录号；认领是把你点开的私信对端记为主人（写 owner.json），只在点按钮时执行。"),
+            h("p", null, "抖音靠已登录的 Chrome profile 认号，不扫码。「认领当前会话为主人」= 把你点开的私信对端记为主人（写 owner.json）；「绑定紫轩账号」= 把本机登录的这个号记为紫轩自己（写 self.json）。两者是两个身份，分开存，只在点按钮时执行。"),
             cfg ? h("div", null,
               h("div", { className: "cqw-kv" }, h("span", null, "已认领主人（昵称）"), h("span", { className: "cqw-mono" }, cfg.channels.douyin.ownerName ? String(cfg.channels.douyin.ownerName) : "（未认领）")),
               h("div", { className: "cqw-kv" }, h("span", null, "已认领主人（sec_uid）"), h("span", { className: "cqw-mono" }, cfg.channels.douyin.ownerSecUid ? String(cfg.channels.douyin.ownerSecUid) : "（未认领）"))) : null,
@@ -648,7 +662,12 @@ window.__ModuleLoader__.load({
                 : `✗ ${dyClaim.error ? dyClaim.error : "认领失败"}\n→ ${dyClaim.hint ? dyClaim.hint : ""}`) : null,
             h("div", { className: "cqw-actions" },
               h(Btn, { onClick: runDyWhoami, disabled: busy === "dy-whoami" }, busy === "dy-whoami" ? "检测中…" : "检测当前登录号"),
-              h(Btn, { kind: "primary", onClick: runDyClaim, disabled: busy === "dy-claim" }, busy === "dy-claim" ? "认领中…" : "认领当前会话为主人"))),
+              h(Btn, { kind: "primary", onClick: runDyClaim, disabled: busy === "dy-claim" }, busy === "dy-claim" ? "认领中…" : "认领当前会话为主人"),
+              h(Btn, { onClick: runDyBindSelf, disabled: busy === "dy-bind-self" }, busy === "dy-bind-self" ? "绑定中…" : "绑定紫轩账号"))),
+            dyBindSelf ? h("div", { className: "cqw-msg " + (dyBindSelf.ok === true ? "cqw-ok" : "cqw-err") },
+              dyBindSelf.ok === true
+                ? `✓ 已把「${dyBindSelf.nick ? dyBindSelf.nick : "?"}」绑定为紫轩账号`
+                : `✗ ${dyBindSelf.error ? dyBindSelf.error : "绑定失败"}\n→ ${dyBindSelf.hint ? dyBindSelf.hint : ""}`) : null,
           h("div", { className: "cqw-card" },
             h("h4", null, "抖音（浏览器自动化）"),
             h("p", null, "home 目录带 chrome-profile 与登录痕迹；认领人/浏览器由向导探测，可手动改。"),
