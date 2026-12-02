@@ -270,6 +270,7 @@ window.__ModuleLoader__.load({
       const [doctor, setDoctor] = useState(null); // { channels: [...] }
       const [setupLog, setSetupLog] = useState("");
   const [qqSetup, setQqSetup] = useState(null);
+  const [slLogin, setSlLogin] = useState(null);
       const [voiceTts, setVoiceTts] = useState(null);
       const [envReport, setEnvReport] = useState(null); // { items, summary }
       const [envLog, setEnvLog] = useState("");
@@ -413,7 +414,21 @@ window.__ModuleLoader__.load({
         }
       }, [form, load]);
 
-      const runQqSetup = useCallback(async () => {
+      const runSlLogin = useCallback(async () => {
+    setBusy("sl-login");
+    setSlLogin(null);
+    try {
+      const r = await apiPost("/qq/snowluma-login", {}, 400000);
+      setSlLogin(r);
+      if (r.ok) load();
+    } catch (e) {
+      setSlLogin({ ok: false, error: String(e && e.message ? e.message : e), hint: "" });
+    } finally {
+      setBusy("");
+    }
+  }, [load]);
+
+  const runQqSetup = useCallback(async () => {
     setBusy("qq-setup");
     setQqSetup(null);
     try {
@@ -643,6 +658,7 @@ window.__ModuleLoader__.load({
             h("p", null, "本机 SnowLuma 登录着就能用：点一下自动找到它的 token 和端口、写好配置、顺便验活。token 只写本地文件，不回显、不外发。"),
             h("div", { className: "cqw-actions" },
               h(Btn, { kind: "primary", onClick: runQqSetup, disabled: busy === "qq-setup" }, busy === "qq-setup" ? "绑定中…" : "一键绑定 QQ"),
+              h(Btn, { onClick: runSlLogin, disabled: busy === "sl-login" }, busy === "sl-login" ? "等你在窗口里扫码…" : "一键启动 SnowLuma 并登录"),
               h(Btn, { onClick: runDoctor, disabled: busy === "doctor" }, busy === "doctor" ? "验活中…" : "验活（连通性）"),
               h(Btn, { onClick: testSend, disabled: busy === "test-send" }, busy === "test-send" ? "发送中…" : "发消息测试（发给自己）")),
             qqSetup ? h("div", { className: "cqw-msg " + (qqSetup.ok === true ? "cqw-ok" : "cqw-err") },
@@ -650,6 +666,10 @@ window.__ModuleLoader__.load({
                 ? `✓ QQ 已绑定${qqSetup.report && qqSetup.report.config && qqSetup.report.config.ownerQQ ? "（主人 " + qqSetup.report.config.ownerQQ + "）" : ""}`
                 : `✗ ${qqSetup.error ? qqSetup.error : "绑定没成功"}\n→ ${qqSetup.hint ? qqSetup.hint : ""}`) : null,
             qqSetup && qqSetup.text ? h("div", { className: "cqw-log" }, qqSetup.text) : null),
+            slLogin ? h("div", { className: "cqw-msg " + (slLogin.ok === true ? "cqw-ok" : "cqw-err") },
+              slLogin.ok === true
+                ? "✓ SnowLuma 已登录（QQ " + (slLogin.uin ? slLogin.uin : "?") + "），配置已自动写好"
+                : "✗ " + (slLogin.error ? slLogin.error : "没等到登录") + "\n→ " + (slLogin.hint ? slLogin.hint : "")) : null,
           h("div", { className: "cqw-card" },
             h("h4", null, "手动填写（备选）"),
             h("p", null, "自动绑定不了时才用；凭据只显示掩码，掩码原样传回不会覆盖真实值。"),

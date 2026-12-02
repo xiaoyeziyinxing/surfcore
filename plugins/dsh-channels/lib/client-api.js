@@ -752,6 +752,41 @@ export function createChannelsApiHandler(guards) {
       written: j.written === true,
     });
   }
+  /** POST /qq/snowluma-login → 一键启动 SnowLuma，等扫码登录，自动读配置并绑定 QQ。 */
+  async function onQqSnowlumaLogin(req, res) {
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST', hint: '' });
+      return;
+    }
+    const g = await guard(req, res);
+    if (!g) return;
+    const script = path.join(HERE, 'douyin-send', 'snowluma-login.mjs');
+    if (!fs.existsSync(script)) {
+      json(res, 500, { ok: false, code: 'NO_LOGIN_SCRIPT', error: '包内置登录脚本缺失', hint: '重新安装 dsh-channels 插件' });
+      return;
+    }
+    const r = await runDouyinScript(script, '', 360000);
+    if (!r.ok) {
+      json(res, 200, {
+        ok: false,
+        code: 'LOGIN_FAILED',
+        error: douyinErrorText(r.json, r.error ? r.error : '登录脚本没有返回可解析的 JSON'),
+        hint: '确认 C:\\SnowLuma\\launcher.bat 存在；在窗口里扫码登录 QQ',
+      });
+      return;
+    }
+    const j = r.json;
+    json(res, 200, {
+      ok: j.ok === true,
+      code: j.ok === true ? 'OK' : 'LOGIN_NOT_DONE',
+      uin: String(j.uin ? j.uin : ''),
+      httpUrl: String(j.httpUrl ? j.httpUrl : ''),
+      wsUrl: String(j.wsUrl ? j.wsUrl : ''),
+      written: j.written === true,
+      error: j.why ? String(j.why) : '',
+      hint: j.ok !== true ? '在 SnowLuma 窗口里扫码登录 QQ；登录后自动生成配置' : '',
+    });
+  }
   /** POST /douyin/login → 打开可见浏览器让主人登录抖音号，登录完存 cookie 并绑定。 */
   async function onDouyinLogin(req, res) {
     if (req.method !== 'POST') {
@@ -871,6 +906,7 @@ export function createChannelsApiHandler(guards) {
       if (pathname === '/bili/qr/cancel') { await onBiliQrCancel(req, res); return; }
       if (pathname === '/douyin/whoami') { await onDouyinWhoami(req, res); return; }
       if (pathname === '/douyin/bind-self') { await onDouyinBindSelf(req, res); return; }
+      if (pathname === '/qq/snowluma-login') { await onQqSnowlumaLogin(req, res); return; }
       if (pathname === '/douyin/login') { await onDouyinLogin(req, res); return; }
       if (pathname === '/douyin/claim') { await onDouyinClaim(req, res); return; }
       if (pathname === '/config') { await onConfig(req, res); return; }
