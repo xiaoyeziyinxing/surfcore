@@ -75,7 +75,7 @@ export function planInstall(report) {
       steps.push(stepOf('snowluma-guide', 'SnowLuma（QQ 网关）', true, 'guide', {
         detail: sl.detail,
         fix: '新电脑配 SnowLuma（本工具不代装：第三方专有软件，EULA 禁止自动部署，winget 也无此包）：' +
-          '① 到 SnowLuma 官方渠道下载解压（约 C:\\\\SnowLuma）；② 双击 launcher.bat 启动、扫码登录你的 QQ；③ 在设置里启用 OneBot HTTP（3000）+ WebSocket（3001）并生成 accessToken；④ 回来点「重新体检」确认 SnowLuma 变绿；⑤ 到 QQ 页签点「一键绑定 QQ」，自动读 token 和端口。装好登录这步只能你本人做，之后体检+绑定我自动接。',
+          '① 到 SnowLuma 官方渠道下载解压到 C:\\SnowLuma；② 装好并登录 PC 版 QQ 客户端（SnowLuma 靠注入已登录的 QQ 客户端工作，不扫码）；③ 启动 SnowLuma（双击 launcher.bat，会弹一个黑控制台显示日志，不用管）；④ OneBot HTTP 3000 / WS 3001 / accessToken 由 SnowLuma 启动时自动生成，不用手动开；⑤ 回到设置页点「重新体检」确认变绿，再到 QQ 页签点「一键绑定 QQ」。',
       }));
     } else {
       steps.push(stepOf('snowluma-guide', 'SnowLuma（QQ 网关）', false, 'skip', { detail: '已就绪', skipped: true, ok: true }));

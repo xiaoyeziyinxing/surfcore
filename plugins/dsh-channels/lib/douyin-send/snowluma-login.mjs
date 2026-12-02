@@ -6,7 +6,9 @@
  *   自动把 OneBot HTTP 3000 / WS 3001 / 随机 token 写进 config/onebot_<QQ号>.json。
  *   ——所以「启用 OneBot + 生成 token」是 SnowLuma 自动做的，不用手动。
  *   真正要人工的只有：①下载解压（EULA 不许自动部署）②扫码登录。
- *   本脚本负责：启动 SnowLuma（可见窗口）→ 等登录 → 读配置 → 写 channels.json → 验活。
+ *   SnowLuma 的工作方式：hook 注入**已登录的 PC 版 QQ 客户端**（不是扫码！）；
+ *   OneBot 3000/3001/token 由它启动时自动生成。人工步骤只有：装好 PC 版 QQ 并登录 + 启动 SnowLuma。
+ *   本脚本负责：启动 SnowLuma → 等 onebot 配置出现（= QQ 客户端已登录）→ 写 channels.json → 验活。
  *
  * 绝不替主人输入账号密码，只开窗口、等人登录、读结果。
  *
@@ -88,7 +90,7 @@ try {
     out.why = '启动 SnowLuma 失败：' + String(e && e.message ? e.message : e)
   }
 
-  // ② 轮询等 onebot_*.json 出现（最多 5 分钟，主人扫码登录）
+  // ③ 轮询等 onebot_*.json 出现（最多 5 分钟，主人扫码登录）
   const deadline = Date.now() + 300000
   let cfg = null
   while (Date.now() < deadline) {
@@ -98,7 +100,7 @@ try {
   }
   if (!cfg || !cfg.accessToken) {
     out.ok = false
-    out.why = '5 分钟内没等到登录完成：请在弹出的 SnowLuma 窗口里扫码登录 QQ，登录成功后会自动生成 OneBot 配置'
+    out.why = '5 分钟内没等到 QQ 登录：SnowLuma 靠注入已登录的 PC 版 QQ 工作——请先把 PC 版 QQ 登录上（黑控制台窗口是 SnowLuma 的日志，不用管它），登录后配置会自动生成'
     process.stdout.write(JSON.stringify(out) + '\n')
     process.exit(0)
   }
@@ -151,6 +153,7 @@ try {
 
 // 输出不带 token（凭据只写文件）
 const safe = { ok: out.ok, uin: out.uin, httpUrl: out.httpUrl, wsUrl: out.wsUrl,
-  launched: out.launched, port_alive: out.port_alive, written: out.written,
+  launched: out.launched,
+  port_alive: out.port_alive, written: out.written,
   token_written: !!out.accessToken, why: out.why }
 process.stdout.write(JSON.stringify(safe) + '\n')

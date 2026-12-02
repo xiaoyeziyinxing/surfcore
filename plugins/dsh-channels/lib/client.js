@@ -658,7 +658,7 @@ window.__ModuleLoader__.load({
             h("p", null, "本机 SnowLuma 登录着就能用：点一下自动找到它的 token 和端口、写好配置、顺便验活。token 只写本地文件，不回显、不外发。"),
             h("div", { className: "cqw-actions" },
               h(Btn, { kind: "primary", onClick: runQqSetup, disabled: busy === "qq-setup" }, busy === "qq-setup" ? "绑定中…" : "一键绑定 QQ"),
-              h(Btn, { onClick: runSlLogin, disabled: busy === "sl-login" }, busy === "sl-login" ? "等你在窗口里扫码…" : "一键启动 SnowLuma 并登录"),
+              h(Btn, { onClick: runSlLogin, disabled: busy === "sl-login" }, busy === "sl-login" ? "等 QQ 客户端登录…" : "一键启动 SnowLuma"),
               h(Btn, { onClick: runDoctor, disabled: busy === "doctor" }, busy === "doctor" ? "验活中…" : "验活（连通性）"),
               h(Btn, { onClick: testSend, disabled: busy === "test-send" }, busy === "test-send" ? "发送中…" : "发消息测试（发给自己）")),
             qqSetup ? h("div", { className: "cqw-msg " + (qqSetup.ok === true ? "cqw-ok" : "cqw-err") },
