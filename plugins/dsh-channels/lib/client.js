@@ -610,7 +610,7 @@ window.__ModuleLoader__.load({
             ) : null),
           h("div", { className: "cqw-card" },
             h("h4", null, "环境体检（一键安装/修复）"),
-            h("p", null, "换新电脑后点这里：体检会逐项探测 DSH 本体 / SnowLuma / Chrome / TTS / ffmpeg / Node；「一键安装」先 dry-run 出步骤清单，确认后才会真跑（只装 winget 官方包，SnowLuma/TTS/登录类给指引不代跑，凭据永远要你自己在各 tab 里填）。"),
+            h("p", null, "换新电脑后点这里：体检逐项探测 DSH / SnowLuma / Chrome / TTS / ffmpeg / Node。Chrome、ffmpeg 这类公开包会自动装；SnowLuma 是第三方专有软件（EULA 禁止自动部署），装好后会给出完整配置步骤：官方渠道下载→扫码登录 QQ→启用 OneBot 3000/3001→回来体检→QQ 页签一键绑定。登录那步只能你本人做，其余自动接。"),
             envReport ? h("div", { style: { marginTop: "10px", display: "flex", gap: "8px", flexWrap: "wrap" } },
               envReport.items.map((it, i) => {
                 const cls = it.level === "ok" ? " ok" : (it.level === "warn" ? " warn" : " bad");
