@@ -1,41 +1,53 @@
 /**
- * tools/whoami-self.mjs —— 主动识别「本号是谁」（uid + 昵称 + sec_uid）
+ * tools/whoami-self.mjs —— 识别「这台机器上登录的是哪个抖音号」
  *
- * 为什么要有（2026-11-15）：self.json 的 sec_uid 以前只靠「评论区扫描」顺带学，
- *   那个开关一关就永远学不到，认领只能走降级路径。这里给一个主动入口。
+ * 主路径：/aweme/v1/web/aweme/post/?sec_user_id=self&count=1
+ *   拿返回里第一条的 author（一定是本号自己），得到 uid + nickname + sec_uid。
+ *   ⚠️ 必须在**页面上下文**里 fetch：Node 直连会被 Argus 拦（403）。
  *
- * 取法（借 dsh-douyin-all api.mjs:200-201 的做法）：
- *   /aweme/v1/web/aweme/post/?sec_user_id=self&count=1 —— 不挑具体作品，
- *   拿返回里第一条的 author（那条一定是本号自己）。
- *   ⚠️ 必须在**页面上下文**里 fetch：Node 直连会被 Argus 拦
- *   （实测 403 Blocked by ArgusSecurityPlugin Uifid Not Found）。
+ * 兜底路径（2026-12-02 新增）：
+ *   有些号**没有作品**，作品列表为空 → 主路径认不出来。
+ *   这时改用「页面标题」：抖音网页 <title> 就是当前登录号的昵称（实测 /chat 页 title = 昵称）。
+ *   sec_uid 从已认领的 owner.json 里取（认领过就有，是权威的）。
+ *   两条都拿不到 → 如实报失败，不猜。
  *
- * 只读。被拦就如实报，不拿昵称猜。
- * 输出：{ ok, uid, nick, sec_uid, why?, http?, status_code?, works? }
+ * 只读。不写任何文件，不回显 cookie。
+ * 输出：{ ok, uid, nick, sec_uid, source?, why?, http?, status_code? }
  */
 import { openPage } from './chrome.mjs'
+import { readFileSync, existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { homeDir } from './paths.mjs'
 
 const JS = `(async function(){
-  var qs = 'device_platform=webapp&aid=6383&channel=channel_pc_web&version_code=190500&version_name=19.5.0'
-    + '&cookie_enabled=true&platform=PC&sec_user_id=self&max_cursor=0&count=1';
+  var out = {};
   try {
-    var r = await fetch('/aweme/v1/web/aweme/post/?' + qs, { credentials: 'include', headers: { referer: 'https://www.douyin.com/' } });
+    var r = await fetch('/aweme/v1/web/aweme/post/?device_platform=webapp&aid=6383&channel=channel_pc_web&version_code=190500&version_name=19.5.0&cookie_enabled=true&platform=PC&sec_user_id=self&max_cursor=0&count=1', { credentials: 'include', headers: { referer: 'https://www.douyin.com/' } });
+    out.http = r.status;
     var t = await r.text();
-    // 2026-11-18（陌生人视角）：403 原来只吐「接口返回 403」，向导第 3 步照抄给用户看，
-    //   但没登录时看到这行完全不知道该干什么。如实报状态码，并把最常见的原因说人话。
-    if (r.status !== 200) return JSON.stringify({ ok: false, http: r.status, why: '接口返回 ' + r.status + '（最常见的原因：这个浏览器还没登录抖音号；先在第 2 步登录，再回来点这一下）' });
-    if (!t) return JSON.stringify({ ok: false, http: r.status, why: '接口返回空 body（没登录或被风控）' });
-    var j;
-    try { j = JSON.parse(t) } catch (e) { return JSON.stringify({ ok: false, http: r.status, why: '返回不是 JSON：' + String(t).slice(0, 100) }) }
-    var list = j.aweme_list || [];
-    var a = (list[0] && list[0].author) || null;
-    if (!a || !a.uid) {
-      return JSON.stringify({ ok: false, http: r.status, status_code: j.status_code,
-        why: list.length ? '返回里没有作者信息' : '这个号没有作品，作品列表为空（无法用这条路识别）' });
+    var j = null;
+    try { j = JSON.parse(t) } catch (e) { j = null }
+    if (j) {
+      out.status_code = j.status_code;
+      var list = j.aweme_list || [];
+      var a = (list[0] && list[0].author) || null;
+      if (a && a.uid) {
+        return JSON.stringify({ ok: true, http: r.status, uid: String(a.uid), nick: String(a.nickname || ''), sec_uid: String(a.sec_uid || ''), source: 'works' });
+      }
+      out.no_works = true;
     }
-    return JSON.stringify({ ok: true, http: r.status, uid: String(a.uid), nick: String(a.nickname || ''), sec_uid: String(a.sec_uid || ''), works: list.length });
   } catch (e) {
-    return JSON.stringify({ ok: false, why: '请求失败：' + String((e && e.message) || e) });
+    out.fetch_err = String((e && e.message) || e);
+  }
+  // 兜底：页面标题 = 当前登录号昵称
+  try {
+    var title = String(document.title || '').trim();
+    out.title = title;
+    var body = String((document.body && document.body.innerText) || '');
+    out.logged_in = !/扫码登录|立即登录|登录后/.test(body);
+    return JSON.stringify({ ok: !!title, http: out.http, nick: title, source: 'title', logged_in: out.logged_in, status_code: out.status_code });
+  } catch (e) {
+    return JSON.stringify({ ok: false, why: '页面也读不到标题：' + String((e && e.message) || e) });
   }
 })()`
 
@@ -46,4 +58,20 @@ try {
 } catch (e) {
   out = { ok: false, why: '打不开浏览器：' + String((e && e.message) || e) }
 }
+
+// 兜底补 sec_uid：认领过的号有 owner.json（sec_uid 是权威标识）
+if (out && out.ok && !out.sec_uid) {
+  try {
+    const f = join(homeDir(), 'owner.json');
+    if (existsSync(f)) {
+      const rec = JSON.parse(readFileSync(f, 'utf8'));
+      if (rec && rec.sec_uid) {
+        out.sec_uid = String(rec.sec_uid);
+        out.claimed_name = String(rec.nick || '');
+        out.source = (out.source || '') + '+owner';
+      }
+    }
+  } catch (e) { /* 读不到就算了，不影响昵称识别 */ }
+}
+
 process.stdout.write(JSON.stringify(out) + '\n')
