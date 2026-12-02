@@ -414,7 +414,19 @@ window.__ModuleLoader__.load({
         }
       }, [form, load]);
 
-      const runSlLogin = useCallback(async () => {
+      const runSlDownloadPage = useCallback(async () => {
+    setBusy("sl-page");
+    try {
+      const r = await apiPost("/qq/snowluma-download-page", {}, 30000);
+      if (r.ok !== true) setSlLogin({ ok: false, error: r.error ? r.error : "打不开下载页", hint: r.hint ? r.hint : "" });
+    } catch (e) {
+      setSlLogin({ ok: false, error: String(e && e.message ? e.message : e), hint: "" });
+    } finally {
+      setBusy("");
+    }
+  }, []);
+
+  const runSlLogin = useCallback(async () => {
     setBusy("sl-login");
     setSlLogin(null);
     try {
@@ -659,6 +671,7 @@ window.__ModuleLoader__.load({
             h("div", { className: "cqw-actions" },
               h(Btn, { kind: "primary", onClick: runQqSetup, disabled: busy === "qq-setup" }, busy === "qq-setup" ? "绑定中…" : "一键绑定 QQ"),
               h(Btn, { onClick: runSlLogin, disabled: busy === "sl-login" }, busy === "sl-login" ? "等 QQ 客户端登录…" : "一键启动 SnowLuma"),
+              h(Btn, { onClick: runSlDownloadPage, disabled: busy === "sl-page" }, busy === "sl-page" ? "打开中…" : "去官方下载页"),
               h(Btn, { onClick: runDoctor, disabled: busy === "doctor" }, busy === "doctor" ? "验活中…" : "验活（连通性）"),
               h(Btn, { onClick: testSend, disabled: busy === "test-send" }, busy === "test-send" ? "发送中…" : "发消息测试（发给自己）")),
             qqSetup ? h("div", { className: "cqw-msg " + (qqSetup.ok === true ? "cqw-ok" : "cqw-err") },
