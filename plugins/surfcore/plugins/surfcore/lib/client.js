@@ -618,6 +618,53 @@ select.qbw-select option{background:var(--qbw-surface);color:var(--qbw-text)}
       return h("button", { type, title, className: `qbw-btn ${kind}`.trim(), onClick, disabled }, children);
     }
 
+    // ── 任务派发卡片（2026-12-03）────────────────────────────────────────────
+    // 每个通道页签一张：绑定工作区路径 + 派发开关 + 只读会话状态 + 重置绑定。
+    // 配置写在 QQ 配置（config.json）的 socialV2.channelBindings.<channel>，
+    // 由桥接保存链路统一落盘；这个卡片只改本地 draft，随页签的保存按钮一起提交。
+    function DispatchCard({ channel, cfg, set, onSave }) {
+      const [msg, setMsg] = useState("");
+      const allBindings = cfg?.socialV2?.channelBindings;
+      const bindings = (allBindings && typeof allBindings === 'object') ? allBindings : {};
+      const binding = bindings[channel] ?? {};
+      const wsId = String(binding.workspaceId ?? "");
+      const sessionId = String(binding.sessionId ?? "");
+      const wsPath = String(binding.workspacePath ?? "");
+      const enabled = binding.dispatchEnabled === true;
+      const label = channel === "qq" ? "QQ" : channel === "bili" ? "B站" : "抖音";
+      const setB = (key, value) => set(["socialV2", "channelBindings", channel, key], value);
+
+      const resetBinding = async () => {
+        setMsg("");
+        if (onSave) onSave(true);
+        try {
+          const r = await api("/dispatch", { method: "POST", body: { action: "reset-binding", channel } });
+          setMsg(r.ok ? `✓ 已重置 ${label} 绑定（下次派发会重新创建）` : `✗ ${r.error ?? "重置失败"}`);
+        } catch (e) { setMsg(`✗ ${e.message}`); }
+      };
+
+      return h("div", { className: "qbw-card", style: { marginBottom: "10px" } },
+        h("h4", null, "任务派发",
+          h("span", { className: "qbw-badge " + (enabled ? "ok" : "warn") }, enabled ? "开" : "关")),
+        h("p", { style: { marginTop: "4px" } },
+          `长任务（超过 40 字，或含帮我/整理/研究/实现/修复这类任务词）不再占用当前对话：`,
+          `开着时，${label} 里发来的这类话会甩给下面绑定的 DSH 会话独立执行，`,
+          "执行情况每 60 秒盯一次，完成后回报。不影响正常聊天。"),
+        h(Row, { label: "工作区路径", hint: "留空 = 自动创建（state/dispatch/" + channel + "）；填了就用这个目录建 DSH 工作区" },
+          h("input", { className: "qbw-input wide", value: wsPath, placeholder: "留空 = 自动创建",
+            onChange: (e) => setB("workspacePath", e.target.value) })),
+        h(Row, { label: "开启任务派发", hint: "关 = 本通道一切照旧，长任务也走正常 AI 回合" },
+          h("input", { className: "qbw-switch", type: "checkbox", checked: enabled,
+            onChange: (e) => setB("dispatchEnabled", e.target.checked) })),
+        h("div", { className: "qbw-kv" }, h("span", null, "workspaceId"),
+          h("span", null, wsId || "尚未创建，首次派发时自动创建")),
+        h("div", { className: "qbw-kv" }, h("span", null, "sessionId"),
+          h("span", null, sessionId || "尚未创建，首次派发时自动创建")),
+        msg ? h("div", { className: msg.startsWith("✗") ? "qbw-err" : "qbw-hint", style: { marginTop: "6px" } }, msg) : null,
+        h("div", { className: "qbw-actions", style: { borderTop: "none", marginTop: "8px", paddingTop: "0", flexWrap: "wrap" } },
+          h(Btn, { kind: "qbw-btn2", onClick: resetBinding, title: "清空 workspaceId / sessionId；下次派发时重新创建" }, "重置绑定")));
+    }
+
     // ── 管理员卡片（QQ / B站 两个标签页共用同一份身份）──────────────────────
     // 为什么放在最上面：用户要求管理员的 QQ 号与 B站 UID 默认是同一个人，
     // 这是比「鱼群保护 / 作息」更基础的身份设置。两个标签页改的是同一个
@@ -3807,6 +3854,7 @@ F("socialV2.voice.ffmpegPath", "ffmpeg 路径", "留空走 PATH", "text", { wide
           overview,
         }),
         h(ModelSettingsCard, { busy, toast, reload }),
+        h(DispatchCard, { channel: "qq", cfg, set, onSave }),
         h(CostCard, { toast, set }),
         h(AdminCard, { admin, onChange: setAdmin, qqPrivate: cfg?.allow?.private ?? [], qqAllowAll: cfg?.allowAllWhenEmpty === true, toast, onDiscardContext: onAdminDiscardContext, onSave: () => onSave?.(true), busy, canSave: dirty }),
         h(WhitelistCard, {
@@ -4583,6 +4631,7 @@ F("socialV2.voice.ffmpegPath", "ffmpeg 路径", "留空走 PATH", "text", { wide
           running: Boolean(overview?.scheduler?.running),
           overview,
         }),
+        h(DispatchCard, { channel: "bili", cfg, set, onSave }),
         h(AdminCard, { admin, onChange: setAdmin, qqPrivate, qqAllowAll, toast, onDiscardContext: onAdminDiscardContext, onSave: () => onSave?.(true), busy, canSave: dirty }),
         h("div", { className: "qbw-card", style: { marginBottom: "10px" } },
           h("h4", null, "B站 账号"),
@@ -4645,6 +4694,22 @@ F("socialV2.voice.ffmpegPath", "ffmpeg 路径", "留空走 PATH", "text", { wide
             await reload();
           },
         }) : null);
+    }
+
+    // ── 抖音页（2026-12-03）──────────────────────────────────────────────────
+    // 现阶段只有「任务派发」一张卡：绑定工作区 + 派发开关。
+    // 抖音的投递通道还没接，回报会先写 state/dispatch-pending/douyin.jsonl；
+    // 接上投递后无需再改这张卡。
+    function DouyinTab({ cfg, set, onSave, overview }) {
+      return h("div", null,
+        h("div", { className: "qbw-card", style: { marginBottom: "10px" } },
+          h("h4", null, "抖音"),
+          h("p", { style: { marginTop: "4px" } },
+            "抖音的功能还在补：这里先放任务派发。绑定工作区后，长任务会丢给独立的 DSH 会话执行，",
+            "执行回报先暂存在 state/dispatch-pending/douyin.jsonl，投递通道接上后自动补发。"),
+          overview?.paths?.qqConfig ? h("div", { className: "qbw-hint" },
+            "派发配置写入 ", h("code", { className: "qbw-code" }, overview.paths.qqConfig), "。") : null),
+        h(DispatchCard, { channel: "douyin", cfg, set, onSave }));
     }
 
     // ── 人格卡编辑器（嵌在「角色」页里，不再单开「人设」标签）──────────────
@@ -7862,6 +7927,7 @@ F("socialV2.voice.ffmpegPath", "ffmpeg 路径", "留空走 PATH", "text", { wide
       ["voice", "语音"],
       ["pet", "桌宠"],
       ["bili", "B站"],
+      ["douyin", "抖音"],
       ["tokens", "Token 额度"],
       ["watch", "观看历史"],
       ["memory", "记忆"],
@@ -8155,7 +8221,7 @@ F("socialV2.voice.ffmpegPath", "ffmpeg 路径", "留空走 PATH", "text", { wide
         if (tab === "qq") return h(QQTab, { cfg: qq, set: setQqPath, admin: unified?.admin ?? {}, setAdmin, unified, setUnified: setUnifiedPath, overview, busy, setBusy, toast: notify, reload, goTab: setTab, onSave: save, onAdminDiscardContext: setAdminDiscardContext, dirty });
         if (tab === "bili") return h(BiliTab, { cfg: bili, set: setBiliPath, qq: normalizedQq, setQqPath, admin: unified?.admin ?? {}, setAdmin, unified, setUnified: setUnifiedPath, qqPrivate: normalizedQq?.allow?.private ?? [], qqAllowAll: normalizedQq?.allowAllWhenEmpty === true, overview, busy, setBusy, toast: notify, reload, onSave: save, onAdminDiscardContext: setAdminDiscardContext, dirty });
         if (tab === "tokens") return h(TokenTab, { budget, limits: limitDraft, onChange: setLimitDraft, disabled: !!busy, alertedToday: tokenAlerted, onSave: () => save(false), busy, toast: notify, set: setQqPath, setUnified: setUnifiedPath, qq: normalizedQq, unified });
-        if (tab === "watch") return h(WatchTab, { busy, setBusy, toast: notify, goTab: setTab });
+        if (tab === "douyin") return h(DouyinTab, { cfg: qq, set: setQqPath, onSave: () => save(false), overview });        if (tab === "watch") return h(WatchTab, { busy, setBusy, toast: notify, goTab: setTab });
         if (tab === "voice") return h(VoiceTab, { toast: notify, qq: normalizedQq, setQq: setQqPath, onSave: save, busy, onResource: () => setResourceOpen(true) });
         if (tab === "pet") return h(PetTab, { toast: notify, unified, setUnified: setUnifiedPath });
         if (tab === "memory") return h(MemoryTab, { qq: normalizedQq, unified, setUnified: setUnifiedPath, overview, busy, setBusy, toast: notify, reload, onResource: () => setResourceOpen(true) });

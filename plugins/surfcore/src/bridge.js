@@ -90,8 +90,7 @@ import {
 import { createCompetenceLedger } from '../plugins/surfcore/lib/competence-ledger.js';
 // 抖音行为回写（2026-11-26）：第三方插件只在它自己的日志里写"自动刷完成"，
 // 不改它（node_modules 一升级就没），改成跟日志增量。
-import { createDouyinActionFollower } from '../plugins/surfcore/lib/douyin-action-follow.js';
-// B站观看行为回写（2026-11-26）：写 watch-history.jsonl 的是独立 CLI 进程
+import { createDouyinActionFollower } from '../plugins/surfcore/lib/douyin-action-follow.js';// B站观看行为回写（2026-11-26）：写 watch-history.jsonl 的是独立 CLI 进程
 // （node bili.mjs watch / debrief），拿不到桥接回调，所以也跟文件。
 import { createBiliWatchFollower } from '../plugins/surfcore/lib/bili-watch-follow.js';
 // 主人事实账本（2026-11-26，借鉴 dsh-feiyu 的 facts）：
@@ -103,6 +102,7 @@ import { createOwnerFacts, normalizeFactsConfig } from '../plugins/surfcore/lib/
 // 这里只准备**跨平台素材**，不代笔——代笔会让她看到一篇不是自己写的日记。
 import { dayMaterialFromFile, shouldReviewNow } from '../plugins/surfcore/lib/daily-review.js';
 
+import { createTaskDispatcher, isLongTask } from './task-dispatch.js';
 import { evaluateLocalFilter, normalizeLocalFilter, FILTER_LABELS } from './wake-filter.js';
 import { createTurnGuard } from './turn-guard.js';
 import { createGateEventStore } from './gate-events.js';
@@ -1075,6 +1075,25 @@ function normalizeIdList(value) {
 }
 
 // ── 配置 ────────────────────────────────────────────────────────────────────
+// 通道绑定（派发用）：每个通道一份 { workspacePath, workspaceId, sessionId, dispatchEnabled }。
+// 三个通道必须**逐个**兜底，不能只做外层 spread —— 新加的通道会取到 undefined，
+// 读绑定的人就得自己判空（历史上正是这种半套默认值让「保存一次就变了」）。
+function normalizeChannelBindings(input) {
+  const src = (input && typeof input === 'object' && !Array.isArray(input)) ? input : {};
+  const out = {};
+  for (const channel of ['qq', 'bili', 'douyin']) {
+    const one = src[channel];
+    const safe = (one && typeof one === 'object' && !Array.isArray(one)) ? one : {};
+    out[channel] = {
+      workspacePath: typeof safe.workspacePath === 'string' ? safe.workspacePath : '',
+      workspaceId: typeof safe.workspaceId === 'string' ? safe.workspaceId : '',
+      sessionId: typeof safe.sessionId === 'string' ? safe.sessionId : '',
+      dispatchEnabled: safe.dispatchEnabled === true,
+    };
+  }
+  return out;
+}
+
 function loadConfig() {
   const p = path.join(ROOT, 'config.json');
   const file = readJsonSafe(p, null, true);
@@ -1508,6 +1527,11 @@ function loadConfig() {
     maxCount: 5,
     ...((cfg.socialV2?.media && typeof cfg.socialV2.media === 'object' && !Array.isArray(cfg.socialV2.media)) ? cfg.socialV2.media : {})
   };
+
+  // socialV2.channelBindings：每个通道（QQ / B站 / 抖音）绑一个工作区 + 会话，
+  // 用来把长任务甩到那边独立跑，不占当前对话。旧配置没有这一段，必须按通道逐个落默认值：
+  // 只做外层 spread 的话，新加的通道会取到 undefined，读绑定的人就得自己兜底。
+  cfg.socialV2.channelBindings = normalizeChannelBindings(cfg.socialV2?.channelBindings);
 
   // socialV2.history：上线补历史消息。旧 config.json 没有这一段时必须落默认值（默认开启），
   // 手写坏值（字符串/负数）也要收敛，不能把「没配」解释成「关闭」。
@@ -2127,6 +2151,8 @@ let douyinActionTimer = null;
 let biliWatchTimer = null;
 // 每日回顾（2026-11-26）：也搭同一个 60 秒循环。
 let dailyReviewTimer = null;
+// 派发监控（2026-12-03）：搭同一个 60 秒循环，检查在跑的派发任务。
+let dispatchTimer = null;
   let purposeRun = null; // { runId, at, key, sessionId, planned, sentTexts, timer }
   let purposeLastLog = { at: 0, reason: '', nextFireAt: 0 };
 
@@ -3607,6 +3633,85 @@ let dailyReviewTimer = null;
       const message = String(error?.message ?? error);
       if (!/not.?found|unknown|unsupported|404|invalid server-response/i.test(message)) throw error;
       return api.callUnary('session.models', {});
+    }
+  }
+
+  // ── 通道任务派发（2026-12-03）──────────────────────────────────────────────
+  // 长任务丢到该通道绑定的工作区会话里独立跑，主链路立刻返回、继续聊天；
+  // 跑完由 60 秒定时器发现并回报。任务表落 state/dispatch-tasks.json，
+  // 桥接重启后接着监控（否则在跑的任务会变成永远没人收的孤儿）。
+  const dispatchConfigFile = path.join(ROOT, 'config.json');
+  function writeChannelBinding(channel, patch) {
+    const file = readConfigObject(dispatchConfigFile);
+    const social = (file.socialV2 && typeof file.socialV2 === 'object' && !Array.isArray(file.socialV2))
+      ? file.socialV2
+      : {};
+    const bindings = normalizeChannelBindings(social.channelBindings);
+    bindings[channel] = { ...bindings[channel], ...patch };
+    social.channelBindings = bindings;
+    file.socialV2 = social;
+    atomicWriteJson(configFile, file);
+    cfg.socialV2.channelBindings = normalizeChannelBindings(bindings);
+  }
+
+  const taskDispatcher = createTaskDispatcher({
+    api,
+    log,
+    unwrap,
+    stateDir: STATE_DIR,
+    readCfg: () => cfg,
+    writeCfg: writeChannelBinding,
+    onReport: async ({ taskId, channel, ok, summary }) => {
+      const label = ok ? '完成' : '失败';
+      const body = summary.trim() === '' ? '（没有拿到执行摘要）' : summary.trim();
+      const text = `【派发任务${label}】${taskId}\n${body}`;
+      if (channel === 'qq') {
+        if (!cfg.ownerQQ) {
+          log(`[派发] 任务 ${taskId} 已完成，但没有配置 ownerQQ，无法回报`);
+          return;
+        }
+        await sendToQQ(`private:${cfg.ownerQQ}`, text);
+        return;
+      }
+      // B站 / 抖音的投递通道还没接：先落 pending 文件，接上之后可以补发。
+      try {
+        const pendingFile = path.join(STATE_DIR, 'dispatch-pending', `${channel}.jsonl`);
+        fs.mkdirSync(path.dirname(pendingFile), { recursive: true });
+        fs.appendFileSync(pendingFile, `${JSON.stringify({ at: Date.now(), taskId, channel, ok, summary: body })}\n`, 'utf8');
+      } catch (error) {
+        log(`[派发] ${channel} 回报暂存失败：${error?.message ?? error}`);
+      }
+      log(`[派发] 任务 ${taskId}（${channel}）${label}：${body.slice(0, 120)}`);
+    },
+  });
+
+  /**
+   * 该通道开着派发、且文本算长任务时，把它甩给绑定会话。
+   * 返回 true 表示「已经派发」，主链路据此跳过正常 AI 回合（但不影响后续对话）。
+   */
+  async function maybeDispatch(channel, text) {
+    const body = String(text ?? '').trim();
+    if (body === '') return false;
+    let binding = null;
+    try {
+      binding = taskDispatcher.readBinding(channel);
+    } catch (error) {
+      log(`[派发] 读 ${channel} 绑定失败：${error?.message ?? error}`);
+      return false;
+    }
+    if (binding.dispatchEnabled !== true) return false;
+    if (!isLongTask(body)) return false;
+    try {
+      const result = await taskDispatcher.dispatch({ channel, task: body, meta: { source: 'channel' } });
+      if (result.ok) {
+        log(`[派发] ${channel} 已派发任务 ${result.taskId}（主链路跳过本轮 AI 回合）`);
+        return true;
+      }
+      log(`[派发] ${channel} 派发被拒：${result.code} ${result.error}`);
+      return false;
+    } catch (error) {
+      log(`[派发] ${channel} 派发异常：${error?.message ?? error}`);
+      return false;
     }
   }
 
@@ -14297,6 +14402,16 @@ let dailyReviewTimer = null;
       dailyReviewTimer.unref?.();
       log(`[每日回顾] 已启动：${reviewCfg().at} 之后投一次当天素材（上次 ${lastReviewDay || '无'}）`);
     }
+    // 派发监控（2026-12-03）：每 60 秒看一遍在跑的任务，空闲/卡住就收尾并回报。
+    // 只要有任务在跑（含重启恢复的）才起定时器；起过的不再停，poll 本身是空转。
+    const anyBindingsEnabled = ['qq', 'bili', 'douyin'].some((channel) => {
+      try { return taskDispatcher.readBinding(channel).dispatchEnabled === true; } catch { return false; }
+    });
+    if (anyBindingsEnabled) {
+      dispatchTimer = setInterval(() => { void taskDispatcher.poll(); }, 60 * 1000);
+      dispatchTimer.unref?.();
+      log('[派发监控] 已启动：每 60 秒检查一次任务');
+    }
     // 先冷启动「想一遍」（不投递），再等 30 分钟后的第一枪。
     setTimeout(() => { void warmPurposeState().catch((error) => log(`[目的] 预热失败：${error?.message ?? error}`)); }, 1500).unref?.();
     // 启动时立刻看一次：停机期间错过的那一枪，只要不在安静时段 / 主人正在聊天就补上。
@@ -18246,6 +18361,16 @@ let dailyReviewTimer = null;
         return;
       }
       const st = getSocialV2State(key);
+      // 通道任务派发（2026-12-03）：主人/群友发来的是长任务、且该通道开了派发时，
+      // 把它甩给绑定会话独立跑，本轮不再走正常 AI 回合（不影响之后的对话）。
+      // 只对主人私聊放行派发：群聊里的长句交给普通 AI 判断更稳。
+      if (isOwner && kind === 'private') {
+        const dispatched = await maybeDispatch('qq', plainContent);
+        if (dispatched) {
+          appendActivity(`${key} [派发] 长任务已转给绑定会话执行：${plainContent.slice(0, 60)}`);
+          return;
+        }
+      }
       const directed = !senderIsFish && (quoteTargetIsSelf || isDirectAddress(textContent, event, kind));
       // 鱼群保护：同一批 bot 同群时先闭嘴。只影响“自动参与群聊”，
       // 被直接叫到/管理员说话仍可回一句（规则可关）。
