@@ -637,7 +637,7 @@ window.__ModuleLoader__.load({
             ) : null),
           h("div", { className: "cqw-card" },
             h("h4", null, "环境体检（一键安装/修复）"),
-            h("p", null, "换新电脑后点这里：体检逐项探测 DSH / SnowLuma / Chrome / TTS / ffmpeg / Node。Chrome、ffmpeg 这类公开包会自动装；SnowLuma 是第三方专有软件（EULA 禁止自动部署），装好后会给出完整配置步骤：官方渠道下载→扫码登录 QQ→启用 OneBot 3000/3001→回来体检→QQ 页签一键绑定。登录那步只能你本人做，其余自动接。怎么获取 SnowLuma：点下面的「获取 SnowLuma」打开官方下载页，下载 win-x64 完整版 zip（扔进下载或桌面文件夹都行），再回 QQ 页签点「一键启动 SnowLuma」——自动解压、启动、绑定。"),
+            h("p", null, "换新电脑后点这里：体检逐项探测 DSH / SnowLuma / Chrome / TTS / ffmpeg / Node。Chrome、ffmpeg 这类公开包会自动装；SnowLuma 是第三方专有软件（EULA 禁止自动部署），装好后会给出完整配置步骤：官方渠道下载→扫码登录 QQ→启用 OneBot 3000/3001→回来体检→QQ 页签一键绑定。登录那步只能你本人做，其余自动接。还没装 SnowLuma？看下面「获取 SnowLuma」卡片：复制那段提示词发给任意 DSH 对话，AI 会带你下载安装；装完回 QQ 页签点「一键启动 SnowLuma」自动绑定。"),
             envReport ? h("div", { style: { marginTop: "10px", display: "flex", gap: "8px", flexWrap: "wrap" } },
               envReport.items.map((it, i) => {
                 const cls = it.level === "ok" ? " ok" : (it.level === "warn" ? " warn" : " bad");
@@ -648,7 +648,11 @@ window.__ModuleLoader__.load({
               h(Btn, { onClick: runEnvCheck, disabled: ((__lv1) => { if (__lv1) return __lv1; return busy === "env-install"; })(busy === "env-check") }, busy === "env-check" ? "体检中…" : "环境体检"),
               h(Btn, { kind: "primary", onClick: () => runEnvInstall(false), disabled: ((__lv2) => { if (__lv2) return __lv2; return busy === "env-install"; })(busy === "env-check") }, busy === "env-install" ? "安装处理中…" : "一键安装 / 修复（预览）"),
               envLog.indexOf("dry-run") >= 0 ? h(Btn, { onClick: () => runEnvInstall(true), disabled: ((__lv3) => { if (__lv3) return __lv3; return busy === "env-install"; })(busy === "env-check") }, "确认执行安装") : null),
-              h(Btn, { onClick: runSlDownloadPage, disabled: busy === "sl-page" }, busy === "sl-page" ? "打开中…" : "获取 SnowLuma（打开官方下载页）"),
+          h("div", { className: "cqw-card", style: { borderLeft: "4px solid #4a7dff" } },
+            h("h4", null, "获取 SnowLuma —— 复制下面的提示词发给对话"),
+            h("p", null, "把下面这段提示词整段复制，发给任意 DSH 对话（新会话即可），AI 会一步步带你下载并安装 SnowLuma。下载必须由你亲手点击完成（EULA 不允许机器代下），其余步骤 AI 和一键启动会自动做完。"),
+            h("div", { className: "cqw-log", style: { userSelect: "all", whiteSpace: "pre-wrap" } }, "帮我安装 SnowLuma（QQ 网关）：打开官方下载页 https://github.com/SnowLuma/SnowLuma/releases/latest ，让我下载 win-x64 完整版 zip 到「下载」或「桌面」文件夹，然后到设置 Channels 的 QQ 页签点「一键启动 SnowLuma」完成解压、启动、绑定。"),
+            null),
             envLog ? h("div", { className: "cqw-log" }, envLog) : null),
           h("div", { className: "cqw-card" },
             h("h4", null, "首次运行向导"),
