@@ -269,6 +269,7 @@ window.__ModuleLoader__.load({
       const [cfg, setCfg] = useState(null);
       const [doctor, setDoctor] = useState(null); // { channels: [...] }
       const [setupLog, setSetupLog] = useState("");
+  const [qqSetup, setQqSetup] = useState(null);
       const [voiceTts, setVoiceTts] = useState(null);
       const [envReport, setEnvReport] = useState(null); // { items, summary }
       const [envLog, setEnvLog] = useState("");
@@ -412,7 +413,20 @@ window.__ModuleLoader__.load({
         }
       }, [form, load]);
 
-      const runSetup = useCallback(async () => {
+      const runQqSetup = useCallback(async () => {
+    setBusy("qq-setup");
+    setQqSetup(null);
+    try {
+      const r = await apiPost("/setup", { only: "qq" }, 120000);
+      setQqSetup(r);
+      if (r.ok) load();
+    } catch (e) {
+      setQqSetup({ ok: false, error: String(e && e.message ? e.message : e), hint: "" });
+    } finally {
+      setBusy("");
+    }
+  }, [load]);
+  const runSetup = useCallback(async () => {
         setBusy("setup");
         setSetupLog("向导运行中（探测三通道凭据并写回 channels.json）…");
         const r = await apiPost("/setup", {}, 180000);
@@ -625,20 +639,31 @@ window.__ModuleLoader__.load({
       } else if (tab === "qq") {
         body = form ? h("div", null,
           h("div", { className: "cqw-card" },
-            h("h4", null, "QQ（SnowLuma / OneBot）"),
-            h("p", null, "凭据只显示掩码；掩码原样传回时不会覆盖真实值。真要换 token 用「一键运行向导」重新探测。"),
+            h("h4", null, "一键绑定 QQ（推荐）"),
+            h("p", null, "本机 SnowLuma 登录着就能用：点一下自动找到它的 token 和端口、写好配置、顺便验活。token 只写本地文件，不回显、不外发。"),
+            h("div", { className: "cqw-actions" },
+              h(Btn, { kind: "primary", onClick: runQqSetup, disabled: busy === "qq-setup" }, busy === "qq-setup" ? "绑定中…" : "一键绑定 QQ"),
+              h(Btn, { onClick: runDoctor, disabled: busy === "doctor" }, busy === "doctor" ? "验活中…" : "验活（连通性）"),
+              h(Btn, { onClick: testSend, disabled: busy === "test-send" }, busy === "test-send" ? "发送中…" : "发消息测试（发给自己）")),
+            qqSetup ? h("div", { className: "cqw-msg " + (qqSetup.ok === true ? "cqw-ok" : "cqw-err") },
+              qqSetup.ok === true
+                ? `✓ QQ 已绑定${qqSetup.report && qqSetup.report.config && qqSetup.report.config.ownerQQ ? "（主人 " + qqSetup.report.config.ownerQQ + "）" : ""}`
+                : `✗ ${qqSetup.error ? qqSetup.error : "绑定没成功"}\n→ ${qqSetup.hint ? qqSetup.hint : ""}`) : null,
+            qqSetup && qqSetup.text ? h("div", { className: "cqw-log" }, qqSetup.text) : null),
+          h("div", { className: "cqw-card" },
+            h("h4", null, "手动填写（备选）"),
+            h("p", null, "自动绑定不了时才用；凭据只显示掩码，掩码原样传回不会覆盖真实值。"),
             h(Field, { label: "启用 QQ 通道" }, h(Check, { checked: form.qq.enabled, onChange: (e) => setF("qq.enabled", e.target.checked) })),
+            h(Field, { label: "主人 QQ 号", hint: "私聊/语音只发给这个人；改这里以后所有闸门跟着变" },
+              h("input", { className: "cqw-input", value: form.ownerQQ, onChange: (e) => setF("ownerQQ", e.target.value) })),
             h(Field, { label: "HTTP 地址", hint: "OneBot HTTP 服务（默认 3000）" },
               h("input", { className: "cqw-input cqw-wide", value: form.qq.httpUrl, onChange: (e) => setF("qq.httpUrl", e.target.value) })),
             h(Field, { label: "WebSocket 地址", hint: "OneBot WS（默认 3001，桥接用）" },
               h("input", { className: "cqw-input cqw-wide", value: form.qq.wsUrl, onChange: (e) => setF("qq.wsUrl", e.target.value) })),
             h(Field, { label: "accessToken（掩码）", hint: "与 SnowLuma onebot_*.json 一致；没改就保持掩码" },
               h("input", { className: "cqw-input cqw-wide", value: form.qq.accessToken, onChange: (e) => setF("qq.accessToken", e.target.value) })),
-            h(Field, { label: "主人 QQ 号", hint: "私聊/语音只发给这个人；改这里以后所有闸门跟着变" },
-              h("input", { className: "cqw-input", value: form.ownerQQ, onChange: (e) => setF("ownerQQ", e.target.value) })),
             h("div", { className: "cqw-actions" },
-              h(Btn, { kind: "primary", onClick: save, disabled: busy === "save" }, busy === "save" ? "保存中…" : "保存"),
-              h(Btn, { onClick: testSend, disabled: busy === "test-send" }, busy === "test-send" ? "发送中…" : "发消息测试（发给自己）")),
+              h(Btn, { kind: "primary", onClick: save, disabled: busy === "save" }, busy === "save" ? "保存中…" : "保存")),
             globalMsg)) : h("p", null, "配置读取中…");
       } else if (tab === "bili") {
         body = form ? h("div", null,

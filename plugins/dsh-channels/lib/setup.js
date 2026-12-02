@@ -70,31 +70,15 @@ function looksLikeBridgeRoot(dir) {
 
 /** 桥接根目录（config.json + src/bridge.js 同时存在才算）。
  *
- * 拆包后：优先 import.meta.resolve('surfcore')（同 profile 标准形态），
- * 环境变量与平级目录只是开发仓库的兜底。
+ * 独立化后（2026-12-02 第二棒）：不再 import.meta.resolve('surfcore')。
+ * 桥接根只影响「镜像 snowluma 配置到桥接 config.json」这一件事；
+ * surfcore 没装时这里返回空串，镜像步骤会被跳过（只影响镜像，不影响发送）。
  */
 export function resolveBridgeRoot() {
-  let surfPkgUrl = '';
-  try {
-    surfPkgUrl = import.meta.resolve('surfcore');
-  } catch {
-    surfPkgUrl = '';
-  }
   const candidates = [
     process.env.SURFCORE_ROOT,
     process.env.SURFCORE_QQBOT_ROOT,
   ].filter(Boolean);
-  if (surfPkgUrl) {
-    try {
-      // surfcore 包根的上一级是 plugins/，再上一级是仓库根（开发布局）；
-      // profile 里装的是 link，包根就是插件目录本身 —— 两种都试。
-      const surfPkgDir = path.dirname(fileURLToPath(surfPkgUrl));
-      candidates.push(path.resolve(surfPkgDir, '..', '..'));
-      candidates.push(surfPkgDir);
-    } catch {
-      /* resolve 失败继续 */
-    }
-  }
   candidates.push(REPO_ROOT);
   candidates.push(path.resolve(PLUGIN_ROOT, '..', '..', '..'));
   candidates.push(process.cwd());
@@ -264,10 +248,10 @@ async function setupBili(report) {
     });
   }
 
-  // 拆包后新增：写操作靠 surfcore 的 tools/bili.mjs，这里探测并回填路径。
+  // 独立化后：写操作走本包内置的 lib/bili-send/cli.mjs（不再依赖 surfcore）。
   const tools = resolveBiliTools(biliCfg.biliTools);
   if (tools.ok) {
-    biliCfg.biliTools = tools.file;
+    if (tools.via !== 'builtin') biliCfg.biliTools = tools.file;
     steps.push({ step: 'bili-tools', ok: true, detail: `${maskPathIn(tools.file)}（via ${tools.via}）` });
   } else {
     steps.push({
@@ -318,14 +302,19 @@ async function setupDouyin(report) {
 
   const imSend = findImSend(String(dyCfg.imSend ? dyCfg.imSend : ''));
   if (imSend) {
-    dyCfg.imSend = imSend;
-    steps.push({ step: 'im-send', ok: true, detail: maskPathIn(imSend) });
+    if (((__lv1) => { if (__lv1) return __lv1; return imSend.includes('douyin-send'); })(!path.isAbsolute(imSend))) {
+      // 内置脚本不写进配置（它是随包分发的，写死路径反而会在换机后失效）
+      dyCfg.imSend = '';
+    } else {
+      dyCfg.imSend = imSend;
+    }
+    steps.push({ step: 'im-send', ok: true, detail: `${maskPathIn(imSend)}（内置）` });
   } else {
     steps.push({
       step: 'im-send',
       ok: false,
-      detail: '没找到 dsh-douyin-watch/tools/im-send.mjs',
-      fix: 'plugin_manager install_bundle target="dsh-douyin-watch"',
+      detail: '内置 lib/douyin-send/im-send.mjs 不见了（装漏文件）',
+      fix: '重新安装 dsh-channels 插件（plugin_manager install_bundle）',
     });
   }
 
