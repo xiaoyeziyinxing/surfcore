@@ -626,24 +626,13 @@ export function createQqBridgeRuntime({ log } = {}) {
     return '人设提示：你的人设要点存在 memory-v2 加密关键层（persona:* 键）。回答前先用 v2_key_get 取 persona 相关键名下的明文来对齐人设；拿不到就按平时风格说话。';
   }
 
-  /** 组装 prompt（顺序：原话 → 分隔 → 【现在】→ 记忆 → 人设）。 */
-  async function composePrompt(key, text) {
-    const conversations = readConversations();
-    const conv = isPlainObject(conversations[key]) ? conversations[key] : {};
-    const nowLine = buildNowLine({
-      lastIncomingAt: numOr0(conv.lastIncomingAt),
-      lastReplyAt: numOr0(conv.lastReplyAt),
-    });
-    let memoryContext = '';
-    try {
-      memoryContext = await memoryLink.buildContext({ text, key });
-      if (memoryLink.enabled === true) {
-        try { await memoryLink.ensurePersonaKeysOnce({}); } catch { /* 降级不拦 prompt */ }
-      }
-    } catch (error) {
-      note(`[QQ桥] 记忆上下文失败（降级为空）：${shortError(error).slice(0, 120)}`);
-    }
-    return buildPrompt(text, { nowLine, memoryContext, personaLine: personaLineOf() });
+  /**
+   * prompt 只发主人原话（2026-12-03 主人拍板）。
+   * 上下文/记忆/人设一律不塞进 prompt：避免 DSH 把系统上下文当成主人发言记进记忆。
+   * agent 需要背景时自己用 v2 记忆工具按需读取。
+   */
+  function composePrompt(key, text) {
+    return String(text === undefined ? '' : text);
   }
 
   /** 轮询一轮（session/wait 1 秒；老宿主回落 session/state）。 */
