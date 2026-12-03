@@ -52,6 +52,24 @@ function str(value) {
   return String(value);
 }
 
+/**
+ * 这个字符串像不像「路径」而不是 DSH 的工作区 id。
+ *
+ * 背景（2026-12-03）：设置页让主人直接挑工作区，而 DSH **没有**「按路径列工作区」的
+ * 接口（workspace/list 不存在），所以约定 **workspaceId = 工作区路径字符串**。
+ * 引擎据此分辨两种绑定：
+ *   · workspaceId 是路径 → 主人挑的工作区 → 用 session/create 的 cwd 建会话
+ *   · workspaceId 是 DSH 真正的 id → 引擎自己建的工作区 → 照旧用 workspaceId 建会话
+ */
+function looksLikePath(value) {
+  const text = str(value).trim();
+  if (text === '') return false;
+  if (text.includes('/')) return true;
+  if (text.includes('\\')) return true;
+  if (/^[A-Za-z]:/.test(text)) return true;
+  return false;
+}
+
 function shortError(error) {
   const message = str(error?.message ?? error);
   if (message.length <= 200) return message;
@@ -220,6 +238,16 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
   /**
    * 复用已存 sessionId；失效（session/not-found）就重建：
    * 工作区（有 id 直接用，没有就建 + 改名）→ 建会话 → 跟事件 → 回写配置。
+   *
+   * 2026-12-03 对齐设置页的「可选工作区 / 会话」：
+   *   · 绑定里已有 sessionId 且会话还在 → 直接复用（主人指定的那个会话）。
+   *   · 绑定里已有 sessionId 但会话没了（session/not-found）→ 按下面重建并回写。
+   *   · 绑定里没有 sessionId：
+   *       - 主人挑过工作区（workspaceId 就是路径）→ 用 session/create 的 cwd
+   *         在那个目录里新建会话。DSH 的 session/create 接受「workspaceId 或 cwd
+   *         二选一」（见 @deepseek-ai/dsh-host-apiproxy 的 sessionCreateRequestSchema），
+   *         所以不需要先注册一个 DSH 工作区。
+   *       - 什么都没挑 → 沿用旧路：建 DSH 工作区（state/dispatch/<通道>）再建会话。
    */
   async function ensureSession(channel) {
     const binding = readBinding(channel);
@@ -239,14 +267,36 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
       note(`${channelLabel(channel)} 的会话 ${binding.sessionId} 在 DSH 侧已不存在，重建`);
     }
 
-    const workspacePath = binding.workspacePath.trim() !== ''
-      ? path.resolve(binding.workspacePath)
-      : path.join(stateDir, 'dispatch', channel);
+    const defaultPath = path.join(stateDir, 'dispatch', channel);
+    const chosenPath = binding.workspacePath.trim() !== '';
+    let workspacePath = chosenPath ? path.resolve(binding.workspacePath) : defaultPath;
+    // 只给了工作区标识（路径）、没给 workspacePath 时，用它当目录。
+    if (!chosenPath && looksLikePath(binding.workspaceId)) {
+      workspacePath = path.resolve(binding.workspaceId);
+    }
+    // 目录必须先在：workspace/create 对不存在的目录直接报 workspace/invalid-path（ENOENT）。
     fs.mkdirSync(workspacePath, { recursive: true });
+
+    const preset = binding.agentPreset.trim();
+
+    // 主人挑过工作区 → 直接按目录建会话，不动 DSH 的工作区注册表。
+    const pickedByOwner = looksLikePath(binding.workspaceId)
+      || (binding.workspaceId === '' && chosenPath && path.resolve(binding.workspacePath) !== path.resolve(defaultPath));
+    if (pickedByOwner) {
+      const params = { cwd: workspacePath };
+      if (preset !== '') params.agentPreset = preset;
+      const value = unwrap(await api.sessions.create(params), 'session/create');
+      const sid = str(value?.sessionId);
+      if (sid === '') throw new Error('session/create 没有返回 sessionId');
+      api.events.follow(sid);
+      // workspaceId 保持主人挑的那个（路径）不动，只回写会话与目录。
+      persistBinding(channel, { sessionId: sid, workspacePath });
+      note(`${channelLabel(channel)} 派发会话已创建：${sid}（工作区目录 ${workspacePath}）`);
+      return sid;
+    }
 
     let workspaceId = binding.workspaceId;
     let sessionId = '';
-    const preset = binding.agentPreset.trim();
     const attempt = async (useExisting) => {
       let wsId = '';
       if (useExisting && workspaceId !== '') {
@@ -283,7 +333,10 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
   // ── 完成判定 ──────────────────────────────────────────────────────────────
   async function readWaitValue(sessionId) {
     try {
-      const response = await api.callUnary('session/wait', { sessionId, timeoutMs: 0, maxMessages: 8 });
+      // timeoutMs 必须是**正数**：宿主对 0 会回 gateway/bad-request
+      //「timeoutMs must be a positive supported timer delay」，这里给 1 秒，
+      //既能等到会话自己跑完，也不会把 60 秒一轮的轮询卡住。
+      const response = await api.callUnary('session/wait', { sessionId, timeoutMs: 1000, maxMessages: 8 });
       return unwrap(response, 'session/wait');
     } catch (error) {
       const message = shortError(error);

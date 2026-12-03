@@ -16,6 +16,11 @@
  *   6. surfcore 的 /dispatch 端点：GET 读绑定 + set-binding / reset-binding 都在
  *   7. 绑定只回显四个已知字段（不回显 token / cookie）
  *   8. 引擎（src/task-dispatch.js + src/bridge.js）没被搬走
+ *   9. 卡片有**工作区下拉**与**会话下拉**（可选，而不是只读显示）
+ *  10. set-binding 允许写 workspaceId / sessionId
+ *  11. GET 额外返回 workspaces / sessions（工作区=会话 cwd 去重聚合）
+ *  12. 引擎侧对齐：按 cwd 建会话 + session/state / session/wait 的参数包装修好
+ *  13. GET 失败有友好降级提示（不白屏）
  *
  * 用法：node scripts/test-dispatch-card-smoke.mjs
  * 退出码：0 = 全过；1 = 有失败。
@@ -36,6 +41,7 @@ const SURFCORE_INDEX = path.join(PLUGIN_ROOT, '..', 'surfcore', 'lib', 'index.js
 const SURFCORE_CLIENT = path.join(PLUGIN_ROOT, '..', 'surfcore', 'lib', 'client.js');
 const ENGINE_BRIDGE = path.join(REPO_ROOT, 'src', 'bridge.js');
 const ENGINE_DISPATCH = path.join(REPO_ROOT, 'src', 'task-dispatch.js');
+const ENGINE_CLIENT = path.join(REPO_ROOT, 'src', 'dsh-client.js');
 
 const results = [];
 function check(name, ok, detail) {
@@ -128,8 +134,11 @@ check('dispatch 端点支持 set-binding', handlerRegion.includes("'set-binding'
 check('dispatch 端点保留 reset-binding', handlerRegion.includes("'reset-binding'"), 'reset-binding');
 const patchHasPath = handlerRegion.includes('patchObj.workspacePath');
 const patchHasEnabled = handlerRegion.includes('patchObj.dispatchEnabled');
+const patchHasId = handlerRegion.includes('patchObj.workspaceId');
+const patchHasSession = handlerRegion.includes('patchObj.sessionId');
 const patchOk = patchHasPath ? patchHasEnabled : false;
-check('set-binding 只认 workspacePath / dispatchEnabled', patchOk === true, '两个字段');
+check('set-binding 认 workspacePath / dispatchEnabled', patchOk === true, '两个字段');
+check('set-binding 也认 workspaceId / sessionId', patchHasId === true && patchHasSession === true, 'workspaceId + sessionId');
 
 // ── 7. 不回显凭据 ────────────────────────────────────────────────────────
 const normRegion = region(handlerRegion, 'function normalizeChannelBindings', 'return out;');
@@ -147,6 +156,44 @@ const bridgeIntact = engineBridge.includes('maybeDispatch') ? engineBridge.inclu
 const dispatchIntact = engineDispatch.includes('dispatchEnabled') ? engineDispatch.includes('readBinding') : false;
 check('派发引擎仍在 src/bridge.js', bridgeIntact === true, 'src/bridge.js');
 check('派发引擎仍在 src/task-dispatch.js', dispatchIntact === true, 'src/task-dispatch.js');
+
+// ── 9. 卡片有工作区下拉 + 会话下拉 ───────────────────────────────────────
+const selectCount = countOf(cardCode, 'h("select"');
+check('卡片有下拉框（工作区 + 会话）', selectCount >= 2, `h("select") 命中 ${selectCount} 次`);
+check('工作区下拉选项来自服务端清单', cardCode.includes('workspaceOptions') && cardCode.includes('dispatchWorkspaces(r.workspaces)'), 'workspaces');
+check('会话下拉选项来自服务端清单', cardCode.includes('sessionOptions') && cardCode.includes('dispatchSessions(r.sessions)'), 'sessions');
+check('工作区下拉含「自动创建」项', cardCode.includes('自动创建（state/dispatch/'), '第一项');
+check('工作区下拉含「手动填写路径」项', cardCode.includes('手动填写路径'), '最后一项');
+check('会话下拉含「自动新建会话」项', cardCode.includes('自动新建会话（首次派发时创建）'), '第一项');
+check('会话下拉含「不绑定会话」项', cardCode.includes('不绑定会话（每次派发新建）'), '第二项');
+check('会话按当前工作区过滤（宽松路径比较）', cardCode.includes('dispatchPathKey(one.cwd) === dispatchPathKey(currentPath)'), 'cwd 匹配');
+check('会话项显示 标题·时间·短码', cardCode.includes('one.title + " · " + dispatchTimeLabel(one.updatedAt) + " · " + one.sessionId.slice(-8)'), '标签格式');
+check('选中会话会写 sessionId + 工作区', cardCode.includes('const patch = { sessionId: value };') ? cardCode.includes('patch.workspacePath = picked.cwd') : false, 'set-binding');
+
+// ── 10. set-binding 允许写 workspaceId / sessionId ───────────────────────
+check('写 sessionId 会把工作区对齐到该会话目录', handlerRegion.includes('dispatchSessionCwdOf(next.sessionId)'), 'cwd 回填');
+check('清空 sessionId 只清这一个字段', handlerRegion.includes("next.sessionId = patchObj.sessionId.trim()"), "写 '' 即清空");
+
+// ── 11. GET 返回 workspaces / sessions ──────────────────────────────────
+check('GET 返回 workspaces', handlerRegion.includes('workspaces: dispatchWorkspacesFrom(items)'), 'workspaces');
+check('GET 返回 sessions', handlerRegion.includes('sessions: dispatchSessionsFrom(items)'), 'sessions');
+check('清单来自 session/list', handlerRegion.includes("'session/list'"), 'session/list');
+check('工作区由会话 cwd 去重聚合', handlerRegion.includes('dispatchSessionCwd(item)') && handlerRegion.includes('sessionCount'), 'cwd 去重');
+check('会话按 updatedAt 倒序且限量', handlerRegion.includes('out.sort((a, b) => b.updatedAt - a.updatedAt)') && handlerRegion.includes('DISPATCH_SESSION_LIMIT'), '倒序 + 300 条上限');
+check('清单读不到时不炸（回空数组 + listError）', handlerRegion.includes('listError'), 'listError');
+
+// ── 12. 引擎侧对齐 ──────────────────────────────────────────────────────
+check('引擎按 cwd 建会话（主人挑的工作区）', engineDispatch.includes('cwd: workspacePath'), 'sessions.create({ cwd })');
+check('引擎能分辨「路径型 workspaceId」', engineDispatch.includes('looksLikePath'), 'looksLikePath');
+check('引擎复用已绑定的会话', engineDispatch.includes('api.events.follow(binding.sessionId)'), '复用');
+const clientFile = read(ENGINE_CLIENT);
+check('session/state 用 request 包装', clientFile.includes("'session/state': 'request'"), "src/dsh-client.js");
+check('session/wait 用 request 包装', clientFile.includes("'session/wait': 'request'"), "src/dsh-client.js");
+check('session/wait 不再用 timeoutMs=0', !engineDispatch.includes('timeoutMs: 0'), '正数 timeoutMs');
+
+// ── 13. 降级提示 ────────────────────────────────────────────────────────
+check('GET 失败有友好提示', cardCode.includes('未检测到 SurfCore 控制台，任务派发不可用'), '降级文案');
+check('卡片不会因为非 JSON 白屏', cardCode.includes('DISPATCH_UNAVAILABLE'), '非 JSON → 降级');
 
 const failed = results.filter((row) => !row.ok);
 process.stdout.write(`\n${results.length - failed.length}/${results.length} 通过\n`);

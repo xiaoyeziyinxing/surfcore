@@ -29,6 +29,7 @@ import {
 } from './paths.js';
 import { resolvePersonaFile } from './persona.js';
 import { discoverSnowLumaConnection } from '../../../src/snowluma-conn.js';
+import { NodeApiClient, unwrap as unwrapDshResponse } from '../../../src/dsh-client.js';
 import { unwrapSchemaValue } from '../../../src/schema-values.js';
 import { findSnowLumaInstall as findSnowLumaInstallIn, normalizeSnowLumaInstall, snowLumaMissingReport } from './snowluma-install.js';
 import { buildInstallChecks, installOk, planDoctorFix } from './doctor.js';
@@ -4153,12 +4154,17 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ${writeOut('$
   // 不产生跨包 import（dsh-channels 保持零跨包依赖）。
   //
   //   GET  → 读三个通道的绑定（只读，不回显任何 token / cookie）
+  //          顺带回一份「可选清单」：workspaces（会话目录去重聚合）+ sessions（最近 300 条）
   //   POST → { action: 'reset-binding', channel } 清空 workspaceId / sessionId
-  //          { action: 'set-binding', channel, patch: { workspacePath?, dispatchEnabled? } }
+  //          { action: 'set-binding', channel, patch: { workspacePath?, workspaceId?,
+  //                  sessionId?, dispatchEnabled? } }
   //
   // 实际的派发 / 监控 / 回报都在 QQ 桥接进程里；这个端点只改配置文件，
   // 桥接下次派发时读到空 id 就会重新创建工作区和会话。
   const DISPATCH_CHANNELS = ['qq', 'bili', 'douyin'];
+
+  /** 会话清单最多回传多少条（DSH 本机有 400+ 会话，全量回传响应太大）。 */
+  const DISPATCH_SESSION_LIMIT = 300;
 
   /** 只收普通对象：null / 数组 / 其它类型一律当空对象处理。 */
   function plainObject(value) {
@@ -4166,6 +4172,168 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ${writeOut('$
     if (typeof value !== 'object') return false;
     if (Array.isArray(value)) return false;
     return true;
+  }
+
+  /** 取字符串：undefined / null 一律当空串（本仓库的 no-ops 工具会破坏逻辑与/或运算符）。 */
+  function dispatchText(value) {
+    if (value === undefined) return '';
+    if (value === null) return '';
+    return String(value);
+  }
+
+  /** 错误取一句话（不带上任何凭据）。 */
+  function dispatchErrorText(error) {
+    if (error === null) return '未知错误';
+    if (error === undefined) return '未知错误';
+    if (typeof error.message === 'string') return error.message;
+    return String(error);
+  }
+
+  // ── DSH 会话清单（工作区 / 会话下拉的数据源）────────────────────────────
+  //
+  // DSH **没有工作区列表接口**（workspace/list 404），所以「工作区」是用每个会话的
+  // cwd 去重聚合出来的——这些正是主人实际在用的工作区目录。
+  // 会话本身走 session/list（包装名 _request，见 src/dsh-client.js）。
+  //
+  // 这个插件跑在 DSH 宿主进程里，所以可以自己 new 一个客户端连回宿主：
+  // baseUrl 先取 currentDshUrl()（webServer 端口，端口漂移也不会过期），
+  // 再兜底 config.json 里的 dsh.baseUrl。鉴权走 dsh-client 的离线铸造 Cookie，
+  // 不落盘、不回显任何凭据。
+  const dispatchApiClients = new Map();
+
+  function dispatchDshClient(baseUrl) {
+    const base = dispatchText(baseUrl).trim().replace(/\/+$/, '');
+    if (base === '') return null;
+    const cached = dispatchApiClients.get(base);
+    if (cached !== undefined) return cached;
+    const cfg = readQqConfig().config;
+    const dsh = plainObject(cfg.dsh) ? cfg.dsh : {};
+    const client = new NodeApiClient(base, 15000, {
+      token: typeof dsh.authToken === 'string' ? dsh.authToken : '',
+      tokenExplicit: dsh.authTokenExplicit === true,
+      allowRemote: dsh.allowRemote === true,
+    });
+    dispatchApiClients.set(base, client);
+    return client;
+  }
+
+  /** 候选 DSH 地址：宿主自己的 webServer 优先，配置里的 dsh.baseUrl 兜底。 */
+  function dispatchDshBaseUrls() {
+    const out = [];
+    let fromHost = '';
+    try { fromHost = currentDshUrl().trim(); } catch { fromHost = ''; }
+    if (fromHost !== '') out.push(fromHost.replace(/\/+$/, ''));
+    const cfg = readQqConfig().config;
+    const dsh = plainObject(cfg.dsh) ? cfg.dsh : {};
+    const fromConfig = dispatchText(dsh.baseUrl).trim().replace(/\/+$/, '');
+    if (fromConfig !== '') {
+      if (out.indexOf(fromConfig) < 0) out.push(fromConfig);
+    }
+    return out;
+  }
+
+  /** 最近一次成功读到的会话清单（给 set-binding 回填会话目录用）。 */
+  let dispatchSessionCache = [];
+
+  /**
+   * 读 DSH 的会话清单。
+   * @returns {Promise<{ok: boolean, items: Array, error: string}>} 失败时 items 为空数组。
+   */
+  async function dispatchListSessions() {
+    const bases = dispatchDshBaseUrls();
+    if (bases.length === 0) {
+      return { ok: false, items: [], error: '没找到正在运行的 DSH（宿主地址与配置都为空）' };
+    }
+    let lastError = '';
+    for (const base of bases) {
+      const client = dispatchDshClient(base);
+      if (client === null) continue;
+      try {
+        const response = await client.callUnary('session/list', {});
+        const value = unwrapDshResponse(response, 'session/list');
+        const items = Array.isArray(value?.items) ? value.items : [];
+        dispatchSessionCache = items;
+        return { ok: true, items, error: '' };
+      } catch (error) {
+        lastError = dispatchErrorText(error).slice(0, 200);
+      }
+    }
+    return { ok: false, items: [], error: lastError === '' ? '读不到 DSH 会话清单' : lastError };
+  }
+
+  /** 路径宽松比较：转小写 + 统一分隔符 + 去掉末尾斜杠（Windows 下 \ 与 / 混用很常见）。 */
+  function dispatchPathKey(value) {
+    return dispatchText(value).trim().toLowerCase().replace(/\\/g, '/').replace(/\/+$/, '');
+  }
+
+  /** 会话标题：projections.values.title；没有就退化成「未命名会话」。 */
+  function dispatchSessionTitle(item) {
+    const values = plainObject(item?.projections?.values) ? item.projections.values : {};
+    const title = typeof values.title === 'string' ? values.title.trim() : '';
+    if (title !== '') return title.slice(0, 120);
+    return '未命名会话';
+  }
+
+  /** 会话工作目录：优先 cwd，其次 projections.values.workingDirectory。 */
+  function dispatchSessionCwd(item) {
+    const fromCwd = typeof item?.cwd === 'string' ? item.cwd.trim() : '';
+    if (fromCwd !== '') return fromCwd;
+    const values = plainObject(item?.projections?.values) ? item.projections.values : {};
+    const fromValues = typeof values.workingDirectory === 'string' ? values.workingDirectory.trim() : '';
+    return fromValues;
+  }
+
+  /** 会话清单 → 工作区清单（按目录去重，附该目录下的会话数，按路径排序）。 */
+  function dispatchWorkspacesFrom(items) {
+    const byKey = new Map();
+    for (const item of items) {
+      const cwd = dispatchSessionCwd(item);
+      if (cwd === '') continue;
+      const key = dispatchPathKey(cwd);
+      if (key === '') continue;
+      const hit = byKey.get(key);
+      if (hit === undefined) byKey.set(key, { path: cwd, sessionCount: 1 });
+      else hit.sessionCount += 1;
+    }
+    const out = Array.from(byKey.values());
+    out.sort((a, b) => {
+      const left = dispatchPathKey(a.path);
+      const right = dispatchPathKey(b.path);
+      if (left < right) return -1;
+      if (left > right) return 1;
+      return 0;
+    });
+    return out;
+  }
+
+  /** 会话清单 → 前端要的形状（按更新时间倒序，最多 DISPATCH_SESSION_LIMIT 条）。 */
+  function dispatchSessionsFrom(items) {
+    const out = [];
+    for (const item of items) {
+      const sessionId = dispatchText(item?.sessionId).trim();
+      if (sessionId === '') continue;
+      const updatedAt = Number(item?.updatedAt);
+      out.push({
+        sessionId,
+        title: dispatchSessionTitle(item),
+        cwd: dispatchSessionCwd(item),
+        updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
+        running: item?.running === true,
+      });
+    }
+    out.sort((a, b) => b.updatedAt - a.updatedAt);
+    return out.slice(0, DISPATCH_SESSION_LIMIT);
+  }
+
+  /** 在最近读到的清单里找某个会话的工作目录；找不到返回空串。 */
+  function dispatchSessionCwdOf(sessionId) {
+    const wanted = dispatchText(sessionId).trim();
+    if (wanted === '') return '';
+    for (const item of dispatchSessionCache) {
+      const id = dispatchText(item?.sessionId).trim();
+      if (id === wanted) return dispatchSessionCwd(item);
+    }
+    return '';
   }
 
   /** 通道绑定归一：三个通道逐个兜底，缺字段补空串 / false。
@@ -4215,15 +4383,32 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ${writeOut('$
   }
 
   async function handleDispatch(req, res) {
-    // GET：读绑定。三个通道都返回，缺字段由 normalizeChannelBindings 补齐。
+    // GET：读绑定 + 可选清单（工作区 / 会话）。三个通道都返回，
+    // 缺字段由 normalizeChannelBindings 补齐；清单读不到时只回空数组 + listError，
+    // 不让整张卡片挂掉。
     if (req.method === 'GET') {
       const current = readQqConfig().config;
       const social = plainObject(current.socialV2) ? current.socialV2 : {};
-      json(res, 200, { ok: true, bindings: normalizeChannelBindings(social.channelBindings) });
+      const listed = await dispatchListSessions();
+      const items = listed.ok ? listed.items : [];
+      const payload = {
+        ok: true,
+        bindings: normalizeChannelBindings(social.channelBindings),
+        workspaces: dispatchWorkspacesFrom(items),
+        sessions: dispatchSessionsFrom(items),
+      };
+      if (listed.ok !== true) {
+        payload.listError = {
+          code: 'DISPATCH_LIST',
+          error: '读不到 DSH 会话清单，工作区/会话下拉暂时是空的',
+          hint: listed.error,
+        };
+      }
+      json(res, 200, payload);
       return;
     }
     if (req.method !== 'POST') {
-      json(res, 405, { ok: false, code: 'DISPATCH_METHOD', error: '只支持 GET / POST', hint: 'GET 读绑定；POST 传 { action: set-binding | reset-binding, channel: qq|bili|douyin }' });
+      json(res, 405, { ok: false, code: 'DISPATCH_METHOD', error: '只支持 GET / POST', hint: 'GET 读绑定与可选清单；POST 传 { action: set-binding | reset-binding, channel: qq|bili|douyin }' });
       return;
     }
     let body = {};
@@ -4250,10 +4435,23 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ${writeOut('$
       const next = {};
       let writable = false;
       if (typeof patchObj.workspacePath === 'string') { next.workspacePath = patchObj.workspacePath.trim(); writable = true; }
+      // workspaceId：DSH 没有独立的工作区 id 概念，这里用工作区路径当标识。
+      if (typeof patchObj.workspaceId === 'string') { next.workspaceId = patchObj.workspaceId.trim(); writable = true; }
+      // sessionId：选中的 DSH 会话；写空串 = 取消指定会话（只清这一个字段）。
+      if (typeof patchObj.sessionId === 'string') { next.sessionId = patchObj.sessionId.trim(); writable = true; }
       if (typeof patchObj.dispatchEnabled === 'boolean') { next.dispatchEnabled = patchObj.dispatchEnabled; writable = true; }
       if (!writable) {
-        json(res, 400, { ok: false, code: 'DISPATCH_PATCH', error: 'patch 里没有可写的字段', hint: '可写字段：workspacePath（字符串）/ dispatchEnabled（布尔）' });
+        json(res, 400, { ok: false, code: 'DISPATCH_PATCH', error: 'patch 里没有可写的字段', hint: '可写字段：workspacePath / workspaceId / sessionId（字符串）、dispatchEnabled（布尔）' });
         return;
+      }
+      // 指定会话时把工作区对齐到该会话所在目录（patch 里没显式给 workspacePath 才补）。
+      if (typeof next.sessionId === 'string') {
+        if (next.sessionId !== '') {
+          if (typeof patchObj.workspacePath !== 'string') {
+            const cwd = dispatchSessionCwdOf(next.sessionId);
+            if (cwd !== '') next.workspacePath = cwd;
+          }
+        }
       }
       const binding = writeChannelBinding(channel, next);
       json(res, 200, { ok: true, channel, binding });
