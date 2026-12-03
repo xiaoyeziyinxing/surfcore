@@ -108,18 +108,14 @@ const engineBridge = read(BRIDGE);
   }
 }
 
-// ── 2. 两个写回函数不再引用 configFile ───────────────────────────────────
+// ── 2. 绑定写回主权已移交（Phase C：原 configFile bug 的函数已整体删除）──────
 {
-  const wcb = region(engineBridge, 'function writeChannelBinding(channel, patch) {', 'cfg.socialV2.channelBindings = normalizeChannelBindings(bindings);');
-  const wgb = region(engineBridge, 'function writeGlobalBinding(patch, part) {', 'cfg.socialV2.globalBinding = {');
-  check('writeChannelBinding 函数块可定位', wcb !== '', 'src/bridge.js');
-  check('writeGlobalBinding 函数块可定位', wgb !== '', 'src/bridge.js');
-  const wcbBare = wcb.split('dispatchConfigFile').join('').includes('configFile');
-  const wgbBare = wgb.split('dispatchConfigFile').join('').includes('configFile');
-  check('writeChannelBinding 无 configFile 裸引用', wcbBare === false, '已改用 dispatchConfigFile');
-  check('writeChannelBinding 落盘目标为 dispatchConfigFile', wcb.includes('atomicWriteJson(dispatchConfigFile, file)'), '修复点 1');
-  check('writeGlobalBinding 无 configFile 裸引用', wgbBare === false, '已改用 dispatchConfigFile');
-  check('writeGlobalBinding 落盘目标为 dispatchConfigFile', wgb.includes('atomicWriteJson(dispatchConfigFile, file)'), '修复点 2');
+  // Phase C（2026-12-03 架构独立化）后 writeChannelBinding / writeGlobalBinding
+  // 从 bridge.js 整体删除（绑定写主权在 dsh-channels 的 channels.json）——
+  // 原 configFile 未定义的 bug 在 bridge.js 侧结构性不可能复发。
+  check('writeChannelBinding 已从 bridge.js 删除（Phase C 主权移交）', engineBridge.includes('function writeChannelBinding(channel, patch) {') === false, '绑定写在 dsh-channels');
+  check('writeGlobalBinding 已从 bridge.js 删除（Phase C 主权移交）', engineBridge.includes('function writeGlobalBinding(patch, part) {') === false, '绑定写在 dsh-channels');
+  check('dispatchConfigFile 常量已随函数删除', engineBridge.includes('const dispatchConfigFile') === false, '不再有本地绑定写盘');
 }
 
 // ── 3. 全文件裸引用扫描 ──────────────────────────────────────────────────
@@ -147,7 +143,8 @@ const engineBridge = read(BRIDGE);
 
 // ── 4. 投递点接线不变 ────────────────────────────────────────────────────
 {
-  const callCount = countOf(engineBridge, 'withSlangContext(promptText, key)');
+  // 2026-12-03 memory-v2 关联：投递点改为三参调用（第三个参数是召回的记忆块）。
+  const callCount = countOf(engineBridge, 'withSlangContext(promptText, key, memoryBlock)');
   check('四处投递点都经 withSlangContext（行为一致）', callCount === 4, `命中 ${callCount} 处`);
   check('私聊不再被包一层（对齐层仅群聊注入）', engineBridge.includes("if (!String(key ?? '').startsWith('group:')) return promptText;"), 'withAlignmentContext 私聊直通');
 }

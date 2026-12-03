@@ -60,6 +60,9 @@ import { json, readBody } from './http-guard-lite.js';
 import { startQrLogin, pollQrLogin, cancelQrLogin, expectedAccount } from './bili-qr-login.mjs';
 import { currentEmotion, recordEmotion, clearEmotion, emotionHistory, moodToStyleId, knownMoods, EMOTION_FILE } from './emotion-state.js';
 import { createMemoryV2Link, defaultV2ModulePath } from './memory-v2-link.js';
+// 任务派发（2026-12-03 架构独立化 Phase C）：引擎在本插件 lib/task-dispatch.js，
+// 运行时服务在 lib/dispatch-service.js（宿主进程内 poll + DSH 宿主调用 + 回报回调）。
+import { getDispatchService, normalizeBindings } from './dispatch-service.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -1232,6 +1235,281 @@ export function createChannelsApiHandler(guards) {
     }
   }
 
+  /* ── 任务派发（2026-12-03 架构独立化 Phase C）────────────────────────────
+   * 引擎与绑定数据都在本插件（lib/task-dispatch.js + lib/dispatch-service.js，
+   * 绑定落在 channels.json 顶层 bindings）。surfcore 桥接经 POST try-dispatch
+   * 走判定链；设置页两张卡（通道卡 / 全局卡）读写这里的绑定。 */
+
+  /** 会话清单 → 工作区清单（按目录去重，附该目录下的会话数，按路径排序）。 */
+  function dispatchPathKey(value) {
+    return String(value === undefined ? '' : value).trim().toLowerCase().replace(/\\/g, '/').replace(/\/+$/, '');
+  }
+
+  function dispatchSessionCwd(item) {
+    const fromCwd = typeof item?.cwd === 'string' ? item.cwd.trim() : '';
+    if (fromCwd !== '') return fromCwd;
+    const values = plainObjectOf(item?.projections) ? (plainObjectOf(item.projections.values) ? item.projections.values : {}) : {};
+    return typeof values.workingDirectory === 'string' ? values.workingDirectory.trim() : '';
+  }
+
+  function dispatchWorkspacesFrom(items) {
+    const byKey = new Map();
+    for (const item of items) {
+      const cwd = dispatchSessionCwd(item);
+      if (cwd === '') continue;
+      const key = dispatchPathKey(cwd);
+      if (key === '') continue;
+      const hit = byKey.get(key);
+      if (hit === undefined) byKey.set(key, { path: cwd, sessionCount: 1 });
+      else hit.sessionCount += 1;
+    }
+    const out = Array.from(byKey.values());
+    out.sort((a, b) => {
+      const left = dispatchPathKey(a.path);
+      const right = dispatchPathKey(b.path);
+      if (left < right) return -1;
+      if (left > right) return 1;
+      return 0;
+    });
+    return out;
+  }
+
+  const DISPATCH_SESSION_LIMIT = 300;
+
+  function dispatchSessionTitle(item) {
+    const values = plainObjectOf(item?.projections) ? (plainObjectOf(item.projections.values) ? item.projections.values : {}) : {};
+    const title = typeof values.title === 'string' ? values.title.trim() : '';
+    if (title !== '') return title.slice(0, 120);
+    return '未命名会话';
+  }
+
+  function dispatchSessionsFrom(items) {
+    const out = [];
+    for (const item of items) {
+      const sessionId = typeof item?.sessionId === 'string' ? item.sessionId.trim() : '';
+      if (sessionId === '') continue;
+      const updatedAt = Number(item?.updatedAt);
+      out.push({
+        sessionId,
+        title: dispatchSessionTitle(item),
+        cwd: dispatchSessionCwd(item),
+        updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
+        running: item?.running === true,
+      });
+    }
+    out.sort((a, b) => b.updatedAt - a.updatedAt);
+    return out.slice(0, DISPATCH_SESSION_LIMIT);
+  }
+
+  function plainObjectOf(value) {
+    if (value === null) return false;
+    if (typeof value !== 'object') return false;
+    if (Array.isArray(value)) return false;
+    return true;
+  }
+
+  /** 绑定 patch 写盘（scope=channel / global，part 语义与旧 surfcore 端点一致）。
+   *  返回落盘后的那一项；失败抛错（调用方包 500）。 */
+  function writeDispatchBindingPatch({ scope, channel, part, patch, setEnabled }) {
+    const current = readChannels();
+    const bindings = normalizeBindings(current.bindings);
+    const patchObj = plainObjectOf(patch) ? patch : {};
+    if (scope === 'global') {
+      const knownPart = part === 'chat' ? 'chat' : (part === 'work' ? 'work' : (part === 'both' ? 'both' : ''));
+      const scopePatch = {};
+      if (typeof patchObj.workspacePath === 'string') scopePatch.workspacePath = patchObj.workspacePath.trim();
+      if (typeof patchObj.workspaceId === 'string') scopePatch.workspaceId = patchObj.workspaceId.trim();
+      if (typeof patchObj.sessionId === 'string') scopePatch.sessionId = patchObj.sessionId.trim();
+      const touchChat = knownPart === 'chat' ? true : (knownPart === 'both' ? true : false);
+      const touchWork = knownPart === 'work' ? true : (knownPart === 'both' ? true : (knownPart === '' ? true : false));
+      if (knownPart !== 'both') {
+        if (touchChat === true) bindings.global.chat = { ...bindings.global.chat, ...scopePatch };
+        if (touchWork === true) bindings.global.work = { ...bindings.global.work, ...scopePatch };
+      } else {
+        bindings.global.chat = { ...bindings.global.chat, ...scopePatch };
+        bindings.global.work = { ...bindings.global.work, ...scopePatch };
+      }
+      if (typeof setEnabled === 'boolean') bindings.global.enabled = setEnabled;
+    } else {
+      const one = plainObjectOf(bindings[channel]) ? bindings[channel] : {};
+      const next = { ...one };
+      if (typeof patchObj.workspacePath === 'string') next.workspacePath = patchObj.workspacePath.trim();
+      if (typeof patchObj.workspaceId === 'string') next.workspaceId = patchObj.workspaceId.trim();
+      if (typeof patchObj.sessionId === 'string') next.sessionId = patchObj.sessionId.trim();
+      if (typeof patchObj.dispatchEnabled === 'boolean') next.dispatchEnabled = patchObj.dispatchEnabled;
+      bindings[channel] = next;
+    }
+    const saved = writeChannels({ ...current, bindings });
+    if (saved.ok !== true) {
+      throw new Error(String(saved.error === undefined ? '写 channels.json 失败' : saved.error));
+    }
+    const after = normalizeBindings(readChannels().bindings);
+    if (scope === 'global') return after.global;
+    return after[channel];
+  }
+
+  async function onDispatch(req, res) {
+    if (req.method === 'GET') {
+      if ((await guard(req, res, false)) === false) return;
+      const svc = await getDispatchService(linkLog);
+      if (!svc) {
+        json(res, 500, { ok: false, code: 'DISPATCH_SERVICE', error: '派发服务还没就绪', hint: '看 DSH 日志 [dsh-channels] 行，稍后刷新本页重试' });
+        return;
+      }
+      const view = svc.bindingsView();
+      const listed = await svc.listSessions();
+      const items = listed.ok === true ? listed.items : [];
+      const payload = {
+        ok: true,
+        bindings: { qq: view.qq, bili: view.bili, douyin: view.douyin },
+        global: view.global,
+        tasks: svc.dispatcher.list(),
+        workspaces: dispatchWorkspacesFrom(items),
+        sessions: dispatchSessionsFrom(items),
+      };
+      if (listed.ok !== true) {
+        payload.listError = {
+          code: 'DISPATCH_LIST',
+          error: '读不到 DSH 会话清单，工作区/会话下拉暂时是空的',
+          hint: listed.error,
+        };
+      }
+      json(res, 200, payload);
+      return;
+    }
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'DISPATCH_METHOD', error: '只支持 GET / POST', hint: 'GET 读绑定与可选清单；POST 传 { action: set-binding | reset-binding | try-dispatch | poll }' });
+      return;
+    }
+    if ((await guard(req, res)) === false) return;
+    let body = {};
+    try {
+      const rawBody = await readBody(req);
+      body = JSON.parse(rawBody === '' ? '{}' : rawBody);
+    } catch {
+      json(res, 400, { ok: false, code: 'DISPATCH_BODY', error: '请求体不是合法 JSON', hint: 'POST /dispatch 传 JSON：{ action, ... }' });
+      return;
+    }
+    const bodyObj = plainObjectOf(body) ? body : {};
+    const action = typeof bodyObj.action === 'string' ? bodyObj.action : '';
+    const channel = typeof bodyObj.channel === 'string' ? bodyObj.channel : '';
+    const rawScope = typeof bodyObj.scope === 'string' ? bodyObj.scope : '';
+    const scope = rawScope === 'global' ? 'global' : 'channel';
+    if (scope !== 'global') {
+      if (['qq', 'bili', 'douyin'].includes(channel) === false) {
+        json(res, 400, { ok: false, code: 'DISPATCH_CHANNEL', error: `不支持的通道：${channel === '' ? '（空）' : channel}`, hint: '可用通道：qq / bili / douyin；或传 scope: global 绑定全局' });
+        return;
+      }
+    }
+    const svc = await getDispatchService(linkLog);
+    if (!svc) {
+      json(res, 500, { ok: false, code: 'DISPATCH_SERVICE', error: '派发服务还没就绪', hint: '看 DSH 日志 [dsh-channels] 行，稍后重试' });
+      return;
+    }
+    if (action === 'reset-binding') {
+      const part = typeof bodyObj.part === 'string' ? bodyObj.part : '';
+      try {
+        if (scope === 'global') {
+          const knownPart = part === 'chat' ? 'chat' : (part === 'work' ? 'work' : '');
+          if (knownPart === '') {
+            // 不带 part：两段会话都清（保留工作区路径 + enabled）。
+            const binding = writeDispatchBindingPatch({ scope, channel, part: 'both', patch: { workspaceId: '', sessionId: '' } });
+            json(res, 200, { ok: true, scope, channel, part: 'both', binding });
+            return;
+          }
+          const binding = writeDispatchBindingPatch({ scope, channel, part: knownPart, patch: { workspaceId: '', sessionId: '' } });
+          json(res, 200, { ok: true, scope, channel, part: knownPart, binding });
+          return;
+        }
+        const binding = writeDispatchBindingPatch({ scope, channel, part: '', patch: { workspaceId: '', sessionId: '' } });
+        json(res, 200, { ok: true, scope, channel, binding });
+        return;
+      } catch (error) {
+        json(res, 500, { ok: false, code: 'DISPATCH_RESET', error: `重置绑定失败：${String(error === undefined ? '' : (error.message === undefined ? error : error.message))}`, hint: '检查 channels.json 是否可写，然后重试' });
+        return;
+      }
+    }
+    if (action === 'set-binding') {
+      const patchObj = plainObjectOf(bodyObj.patch) ? bodyObj.patch : {};
+      const part = typeof bodyObj.part === 'string' ? bodyObj.part : '';
+      let writable = false;
+      if (typeof patchObj.workspacePath === 'string') writable = true;
+      if (typeof patchObj.workspaceId === 'string') writable = true;
+      if (typeof patchObj.sessionId === 'string') writable = true;
+      if (typeof patchObj.dispatchEnabled === 'boolean') writable = true;
+      if (typeof patchObj.enabled === 'boolean') writable = true;
+      if (writable === false) {
+        json(res, 400, { ok: false, code: 'DISPATCH_PATCH', error: 'patch 里没有可写的字段', hint: '可写字段：workspacePath / workspaceId / sessionId（字符串）、dispatchEnabled（布尔，通道）/ enabled（布尔，全局）' });
+        return;
+      }
+      if (scope === 'global') {
+        const hasEnabled = typeof patchObj.enabled === 'boolean';
+        const knownPart = part === 'chat' ? 'chat' : (part === 'work' ? 'work' : '');
+        if (knownPart === '') {
+          if (hasEnabled === false) {
+            json(res, 400, { ok: false, code: 'DISPATCH_PART', error: '全局绑定必须指定 part：chat（对话工作区）或 work（工作工作区）', hint: 'body 传 { action: set-binding, scope: global, part: chat|work, patch: {…} }；只改开关时 patch 里带 enabled 即可不带 part' });
+            return;
+          }
+        }
+        // 指定会话时把工作区对齐到该会话所在目录（patch 里没显式给 workspacePath 才补）。
+        const sessionValue = typeof patchObj.sessionId === 'string' ? patchObj.sessionId.trim() : '';
+        if (sessionValue !== '') {
+          if (typeof patchObj.workspacePath !== 'string') {
+            const cwd = svc.sessionCwdOf(sessionValue);
+            if (cwd !== '') patchObj.workspacePath = cwd;
+          }
+        }
+        try {
+          const binding = writeDispatchBindingPatch({ scope, channel, part: knownPart, patch: patchObj, setEnabled: hasEnabled ? patchObj.enabled : undefined });
+          json(res, 200, { ok: true, scope: 'global', channel, part: knownPart, binding });
+          return;
+        } catch (error) {
+          json(res, 500, { ok: false, code: 'DISPATCH_SET', error: `保存绑定失败：${String(error === undefined ? '' : (error.message === undefined ? error : error.message))}`, hint: '检查 channels.json 是否可写，然后重试' });
+          return;
+        }
+      }
+      // 指定会话时把工作区对齐到该会话所在目录（patch 里没显式给 workspacePath 才补）。
+      const channelSessionValue = typeof patchObj.sessionId === 'string' ? patchObj.sessionId.trim() : '';
+      if (channelSessionValue !== '') {
+        if (typeof patchObj.workspacePath !== 'string') {
+          const cwd = svc.sessionCwdOf(channelSessionValue);
+          if (cwd !== '') patchObj.workspacePath = cwd;
+        }
+      }
+      try {
+        const binding = writeDispatchBindingPatch({ scope, channel, part: '', patch: patchObj });
+        json(res, 200, { ok: true, scope: 'channel', channel, binding });
+        return;
+      } catch (error) {
+        json(res, 500, { ok: false, code: 'DISPATCH_SET', error: `保存绑定失败：${String(error === undefined ? '' : (error.message === undefined ? error : error.message))}`, hint: '检查 channels.json 是否可写，然后重试' });
+        return;
+      }
+    }
+    if (action === 'try-dispatch') {
+      const text = typeof bodyObj.text === 'string' ? bodyObj.text : '';
+      try {
+        const r = await svc.tryDispatch(channel, text);
+        json(res, 200, { ok: true, dispatched: r.dispatched === true, taskId: typeof r.taskId === 'string' ? r.taskId : '', reason: typeof r.reason === 'string' ? r.reason : '' });
+        return;
+      } catch (error) {
+        json(res, 500, { ok: false, code: 'DISPATCH_TRY', error: `派发判定失败：${String(error === undefined ? '' : (error.message === undefined ? error : error.message))}`, hint: '看 DSH 日志 [dsh-channels] 行；surfcore 侧会安全降级走正常 AI 回合' });
+        return;
+      }
+    }
+    if (action === 'poll') {
+      try {
+        const checked = await svc.pollOnce();
+        const checkedNum = Number(checked);
+        json(res, 200, { ok: true, checked: Number.isFinite(checkedNum) ? checkedNum : 0 });
+        return;
+      } catch (error) {
+        json(res, 500, { ok: false, code: 'DISPATCH_POLL', error: `手动轮询失败：${String(error === undefined ? '' : (error.message === undefined ? error : error.message))}`, hint: '看 DSH 日志 [dsh-channels] 行' });
+        return;
+      }
+    }
+    json(res, 400, { ok: false, code: 'DISPATCH_ACTION', error: `不支持的动作：${action === '' ? '（空）' : action}`, hint: '可用动作：set-binding / reset-binding / try-dispatch / poll' });
+  }
+
   /* ── 总路由 ─────────────────────────────────────────────────── */
   return async function handler(req, res) {
     let url;
@@ -1273,7 +1551,8 @@ export function createChannelsApiHandler(guards) {
       if (pathname === '/memory-v2/context') { await onMemoryV2Context(req, res); return; }
       if (pathname === '/memory-v2/remember') { await onMemoryV2Remember(req, res); return; }
       if (pathname === '/emotion') { await onEmotion(req, res); return; }
-      json(res, 404, { ok: false, code: 'UNKNOWN_API', error: `未知接口：${pathname}`, hint: 'config / doctor / setup / test-send / voice / voice/test-tts / voice/test-send / env-check / env-install / memory-v2 / memory-v2/context / memory-v2/remember / emotion' });
+      if (pathname === '/dispatch') { await onDispatch(req, res); return; }
+      json(res, 404, { ok: false, code: 'UNKNOWN_API', error: `未知接口：${pathname}`, hint: 'config / doctor / setup / test-send / voice / voice/test-tts / voice/test-send / env-check / env-install / memory-v2 / memory-v2/context / memory-v2/remember / emotion / dispatch' });
     } catch (error) {
       try { json(res, 500, { ok: false, code: 'API_THREW', error: String(error ? error.message : error), hint: '看 DSH 日志里 [dsh-channels] 行' }); } catch { /* socket 已断 */ }
     }

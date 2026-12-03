@@ -1,0 +1,694 @@
+/**
+ * 通道任务派发运行时服务（dsh-channels，2026-12-03 架构独立化 Phase C）。
+ *
+ * 职责（在 DSH 宿主进程内跑，host.js 启动，client-api.js 的 /dispatch 端点调用）：
+ *   1. 绑定数据主权：bindings 段落在自己的 channels.json；首次启动时若缺失而
+ *      surfcore config.json 里有旧绑定（socialV2.channelBindings/globalBinding）
+ *      → 一次性迁移进来（允许**读** surfcore 配置做迁移，这是任务书明确的豁免；
+ *      同一次迁移生成共享回报密钥 dispatchReportSecret 写到两边）。
+ *   2. 持有一个自包含的 DSH HTTP 客户端（铸造浏览器会话 Cookie 的方式借鉴重写自
+ *      surfcore src/dsh-client.js；端口发现借鉴重写自 src/dsh-port.js——**零跨包 import**），
+ *      提供 session/create、session/prompt、session/state、session/wait、
+ *      session/list、workspace/create、workspace/rename 六类宿主调用。
+ *   3. 创建 task-dispatch 引擎实例，启动 60 秒 poll 循环；任务完成时经
+ *      onReport 回调 surfcore 插件的 /dsh-surfcore/api/dispatch-report
+ *      （回环 + X-Dispatch-Secret），由 surfcore 侧发 QQ 私信 / 落 pending 文件。
+ *   4. tryDispatch：给 surfcore 桥接的判定入口（开关 → isLongTask → dispatch 全链）。
+ *
+ * 失败口径（仓库铁律 1.7）：所有外部调用失败只记日志并返回安全值，
+ * 绝不影响设置页与宿主；回报发送失败会留在日志里（不重发，避免重复打扰）。
+ *
+ * ## 编码约定
+ * 本文件不使用逻辑与/或运算符（&& / || / ??），一律 if 分支或三元。
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { execSync } from 'node:child_process';
+import { readChannels, writeChannels, STATE_DIR, CHANNELS_FILE } from './store.js';
+import { createTaskDispatcher, DISPATCH_CHANNELS } from './task-dispatch.js';
+
+const HOME = process.env.USERPROFILE ? process.env.USERPROFILE : os.homedir();
+const DSH_HOME = process.env.DSH_HOME ? process.env.DSH_HOME : path.join(HOME, '.dsh');
+/** surfcore 插件安装位（一次性迁移读它的 config.json；env 可覆盖）。 */
+const SURFCORE_CONFIG_FILE = process.env.SURFCORE_CONFIG_PATH
+  ? process.env.SURFCORE_CONFIG_PATH
+  : path.join(DSH_HOME, 'profiles', 'desktop', 'node_modules', 'surfcore', 'config.json');
+
+/** 派发状态目录：与 memory/情绪状态同区（channels.json 同级）。 */
+export const DISPATCH_STATE_DIR = path.join(STATE_DIR, 'channels-state');
+
+/* ── DSH 地址发现（借鉴重写自 surfcore src/dsh-port.js，零跨包 import）──────── */
+
+function listeningLoopbackPorts() {
+  let out = '';
+  try {
+    out = execSync('netstat -ano -p TCP', { encoding: 'utf8', windowsHide: true });
+  } catch {
+    return [];
+  }
+  const rows = [];
+  for (const line of out.split(/\r?\n/)) {
+    if (!line.includes('LISTENING')) continue;
+    const cols = line.trim().split(/\s+/);
+    const local = typeof cols[1] === 'string' ? cols[1] : '';
+    const pid = typeof cols[4] === 'string' ? cols[4] : '';
+    if (!/^127\.0\.0\.1:\d+$/.test(local)) continue;
+    rows.push({ port: Number(local.split(':').pop()), pid });
+  }
+  return rows;
+}
+
+function processNames() {
+  const map = new Map();
+  try {
+    const out = execSync('tasklist /fo csv /nh', { encoding: 'utf8', windowsHide: true });
+    for (const line of out.split(/\r?\n/)) {
+      const m = line.match(/^"([^"]+)","(\d+)"/);
+      if (m) map.set(m[2], m[1]);
+    }
+  } catch { /* 拿不到进程名就只按端口探测 */ }
+  return map;
+}
+
+/** 401 = 教科书式的「DSH 在，但要鉴权」；/api/status 200 且形状像才认 200。 */
+async function probeDshBaseUrl(baseUrl, timeoutMs = 2000) {
+  const base = String(baseUrl === undefined ? '' : baseUrl).trim().replace(/\/+$/, '');
+  if (!base) return false;
+  try {
+    const res = await fetch(`${base}/api/status`, { method: 'GET', signal: AbortSignal.timeout(timeoutMs) });
+    if (res.status === 401) {
+      await res.body?.cancel?.();
+      return true;
+    }
+    if (res.status !== 200) {
+      await res.body?.cancel?.();
+      return false;
+    }
+    const body = await res.json().catch(() => null);
+    const looks = Boolean(body) && typeof body === 'object'
+      && ('modelConnection' in body || 'latestEventCursor' in body || 'sessions' in body);
+    return looks;
+  } catch {
+    return false;
+  }
+}
+
+/** 枚举本机正在监听的 DSH；先看 DSH_WEB_URL 环境变量（DSH 拉起插件时可能带上）。 */
+export async function discoverDshBaseUrl() {
+  const fromEnv = String(process.env.DSH_WEB_URL === undefined ? '' : process.env.DSH_WEB_URL).trim().replace(/\/+$/, '');
+  if (fromEnv !== '') {
+    if (await probeDshBaseUrl(fromEnv)) return fromEnv;
+  }
+  if (process.platform !== 'win32') return null;
+  const names = processNames();
+  const candidates = listeningLoopbackPorts()
+    .filter(({ pid }) => /harness|dsh/i.test(names.get(pid) === undefined ? '' : names.get(pid)))
+    .map(({ port }) => port)
+    .filter((port, i, all) => all.indexOf(port) === i);
+  for (const port of candidates) {
+    const base = `http://127.0.0.1:${port}`;
+    if (await probeDshBaseUrl(base)) return base;
+  }
+  return null;
+}
+
+/* ── 浏览器会话 Cookie 铸造（借鉴重写自 surfcore src/dsh-client.js，零跨包 import）──
+ * credentials.yaml 不用 YAML 库（本插件没有这个依赖）：宿主写入的这段结构固定，
+ * 逐行找键即可；解析失败宁可返回 null 回退 launch token，不发坏 Cookie。 */
+
+const BROWSER_SESSION_KEY = 'client-connection/browser-session';
+const COOKIE_PREFIX = 'dsh-auth-';
+const SECRET_BYTES = 32;
+const COOKIE_LIFETIME_MS = 60 * 60 * 1000;
+const COOKIE_REFRESH_MARGIN_MS = 5 * 60 * 1000;
+
+function base64url(buffer) {
+  return Buffer.from(buffer).toString('base64').replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+}
+
+function resolveDshHome() {
+  return DSH_HOME;
+}
+
+/** 从 ~/.dsh/.credentials.yaml 抠 browser-session 签名密钥；结构不符返回 null。 */
+export function readSessionSecret() {
+  try {
+    const file = path.join(resolveDshHome(), '.credentials.yaml');
+    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+    let inRecord = false;
+    let inPayload = false;
+    let versionOk = false;
+    for (const rawLine of lines) {
+      const line = rawLine.replace(/\t/g, '  ');
+      if (line.includes(BROWSER_SESSION_KEY)) {
+        inRecord = true;
+        continue;
+      }
+      if (!inRecord) continue;
+      const indent = line.length - line.trimStart().length;
+      if (line.trim() === '') continue;
+      // 退回到与 record 同级或更浅的键 → 本段结束。
+      if (inPayload && indent === 0) break;
+      const kv = line.match(/^\s*([A-Za-z0-9_-]+)\s*:\s*(\S+)\s*$/);
+      if (!kv) continue;
+      const key = kv[1];
+      const value = kv[2];
+      if (key === 'kind') {
+        if (value !== 'grant') return null;
+        continue;
+      }
+      if (key === 'payload') {
+        inPayload = true;
+        continue;
+      }
+      if (inPayload && key === 'version') {
+        versionOk = value === '1';
+        continue;
+      }
+      if (inPayload && key === 'secret') {
+        if (!versionOk) return null;
+        if (!/^[A-Za-z0-9_-]+$/.test(value)) return null;
+        const decoded = Buffer.from(value.replaceAll('-', '+').replaceAll('_', '/'), 'base64');
+        return decoded.byteLength === SECRET_BYTES ? decoded : null;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** 用签名密钥为指定 DSH 地址铸造会话 Cookie（等价 surfcore 的 mintBrowserSessionCookie）。 */
+export function mintSessionCookie(baseUrl, secret, lifetimeMs = COOKIE_LIFETIME_MS) {
+  const authority = new URL(String(baseUrl)).host;
+  if (!authority) throw new Error('DSH baseUrl has no authority');
+  const issuedAt = Date.now();
+  const expiresAt = issuedAt + lifetimeMs;
+  const body = base64url(Buffer.from(JSON.stringify({
+    version: 1, authority, issuedAt, expiresAt,
+  }), 'utf8'));
+  const signature = base64url(crypto.createHmac('sha256', secret).update(body).digest());
+  const name = COOKIE_PREFIX + base64url(crypto.createHash('sha256').update(authority).digest());
+  return `${name}=v1.${body}.${signature}`;
+}
+
+/* ── DSH HTTP 客户端（协议等价 surfcore NodeApiClient：{ args } 包装 + result 信封）── */
+
+/** 点号方法名 -> 斜杠 endpoint。 */
+function endpointOf(method) {
+  return String(method).replace(/\./g, '/');
+}
+
+/** 新协议 RPC 的 args 包装（本服务只用到这些方法）。 */
+const METHOD_ARG_WRAPPERS = {
+  'session/list': '_request',
+  'session/create': 'request',
+  'session/prompt': 'request',
+  'session/state': 'request',
+  'session/wait': 'request',
+  'session/projections': 'request',
+  'workspace/create': 'request',
+  'workspace/rename': 'request',
+};
+
+function wrapArgs(method, payload) {
+  const endpoint = endpointOf(method);
+  let body = payload === undefined ? {} : (payload === null ? {} : payload);
+  // 新版 SessionPromptRequest 强制要求 requestId。
+  if (endpoint === 'session/prompt') {
+    if (typeof body.requestId !== 'string') {
+      body = { ...body, requestId: crypto.randomUUID() };
+    }
+  }
+  const wrapper = METHOD_ARG_WRAPPERS[endpoint];
+  if (wrapper === null) return { args: {} };
+  if (wrapper === undefined) return { args: body };
+  return { args: { [wrapper]: body } };
+}
+
+/** DSH 响应信封解包：result.ok → value；否则抛「label failed: code: message」。 */
+export function unwrap(response, label) {
+  if (response.result.ok) return response.result.value;
+  const code = typeof response.result.error === 'object' && response.result.error !== null
+    ? response.result.error.code
+    : '';
+  const message = typeof response.result.error === 'object' && response.result.error !== null
+    ? response.result.error.message
+    : '';
+  throw new Error(`${label} failed: ${code}: ${message}`);
+}
+
+/**
+ * 自包含 DSH HTTP 客户端：只实现派发引擎需要的那一小块。
+ * 鉴权走铸造 Cookie（本机同用户进程离线签名，权限等同主人会话）。
+ */
+export function createDshClient({ baseUrl, timeoutMs = 10000 }) {
+  let base = String(baseUrl === undefined ? '' : baseUrl).replace(/\/+$/, '');
+  let cookie = '';
+  let cookieAt = 0;
+  const follows = new Set();
+  let rpcSeq = 0;
+
+  function mint() {
+    const secret = readSessionSecret();
+    if (!secret) throw new Error('读不到 DSH 签名密钥（~/.dsh/.credentials.yaml 的 browser-session 段）');
+    cookie = mintSessionCookie(base, secret);
+    cookieAt = Date.now();
+    return cookie;
+  }
+
+  function ensureCookie() {
+    if (cookie === '' || Date.now() > cookieAt + COOKIE_LIFETIME_MS - COOKIE_REFRESH_MARGIN_MS) {
+      mint();
+    }
+    return cookie;
+  }
+
+  async function post(pathname, body, timeout) {
+    const res = await fetch(`${base}${pathname}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json', cookie: ensureCookie() },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeout === undefined ? timeoutMs : timeout),
+    });
+    if (res.status === 401) {
+      await res.body?.cancel?.();
+      // Cookie 失效（DSH 重启/密钥更换）：重铸一次再试。
+      mint();
+      const retry = await fetch(`${base}${pathname}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json', cookie: ensureCookie() },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeout === undefined ? timeoutMs : timeout),
+      });
+      return retry;
+    }
+    return res;
+  }
+
+  async function callUnary(method, payload) {
+    const endpoint = endpointOf(method);
+    rpcSeq += 1;
+    const rpcId = `disp-${process.pid}-${rpcSeq}-${crypto.randomBytes(4).toString('hex')}`;
+    const message = {
+      type: 'client-request',
+      rpcId,
+      method: endpoint,
+      payload: wrapArgs(method, payload),
+    };
+    const res = await post(`/api/${endpoint}`, message);
+    if (!res.ok) throw new Error(`${endpoint} HTTP ${res.status}`);
+    const full = await res.json().catch(() => null);
+    if (!full || full.type !== 'server-response' || full.rpcId !== message.rpcId || !full.result) {
+      throw new Error(`invalid server-response for ${endpoint}`);
+    }
+    return { rpcId: full.rpcId, result: full.result };
+  }
+
+  const api = {
+    callUnary,
+    workspace: {
+      create: (payload) => callUnary('workspace/create', payload),
+      rename: (payload) => callUnary('workspace/rename', payload),
+    },
+    sessions: {
+      create: (payload) => callUnary('session/create', payload),
+      prompt: (payload) => callUnary('session/prompt', payload),
+    },
+    events: {
+      // 引擎只拿 follow 当「这个会话在监控中」的标记；本服务不订阅事件流，
+      // 完成判定走 session/wait（非激活读取），不需要长连接。
+      follow: (sessionId) => {
+        if (sessionId) follows.add(String(sessionId));
+      },
+    },
+  };
+  return api;
+}
+
+/* ── 绑定段适配：channels.json 顶层 bindings ⇄ 引擎的 socialV2 视图 ─────────── */
+
+function plainObject(value) {
+  if (value === null) return false;
+  if (typeof value !== 'object') return false;
+  if (Array.isArray(value)) return false;
+  return true;
+}
+
+function partShape(src) {
+  const one = plainObject(src) ? src : {};
+  return {
+    workspacePath: typeof one.workspacePath === 'string' ? one.workspacePath : '',
+    workspaceId: typeof one.workspaceId === 'string' ? one.workspaceId : '',
+    sessionId: typeof one.sessionId === 'string' ? one.sessionId : '',
+  };
+}
+
+/** bindings 归一：三通道逐个兜底 + global 拆 chat/work（旧格式顶层字段当 work 读）。
+ *  client-api 的 /dispatch 端点也用它（绑定读写前的归一口径）。 */
+export function normalizeBindings(raw) {
+  const src = plainObject(raw) ? raw : {};
+  const out = {};
+  for (const channel of DISPATCH_CHANNELS) {
+    const one = plainObject(src[channel]) ? src[channel] : {};
+    out[channel] = {
+      workspacePath: typeof one.workspacePath === 'string' ? one.workspacePath : '',
+      workspaceId: typeof one.workspaceId === 'string' ? one.workspaceId : '',
+      sessionId: typeof one.sessionId === 'string' ? one.sessionId : '',
+      dispatchEnabled: one.dispatchEnabled === true,
+      agentPreset: typeof one.agentPreset === 'string' ? one.agentPreset : '',
+    };
+  }
+  const g = plainObject(src.global) ? src.global : {};
+  const hasChat = plainObject(g.chat) ? true : false;
+  const hasWork = plainObject(g.work) ? true : false;
+  out.global = {
+    enabled: g.enabled === true,
+    chat: partShape(hasChat ? g.chat : {}),
+    // 旧格式（顶层直接是绑定字段）按 work 段读，chat 段留空。
+    work: partShape(hasWork ? g.work : g),
+  };
+  return out;
+}
+
+/** bindings → 引擎 readCfg 要的 socialV2 视图。 */
+function bindingsToCfgView(bindings) {
+  const safe = normalizeBindings(bindings);
+  return {
+    socialV2: {
+      channelBindings: {
+        qq: safe.qq, bili: safe.bili, douyin: safe.douyin,
+      },
+      globalBinding: safe.global,
+    },
+  };
+}
+
+/* ── 迁移与共享密钥 ─────────────────────────────────────────────────────────── */
+
+function readJsonSafe(file) {
+  try {
+    let raw = fs.readFileSync(file, 'utf8');
+    if (raw.charCodeAt(0) === 0xFEFF) raw = raw.slice(1);
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function atomicWriteJson(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+  fs.renameSync(tmp, file);
+}
+
+/**
+ * 一次性迁移：channels.json 没有 bindings 而surfcore config.json 有旧绑定 → 搬进来。
+ * 同时保证两边都有 dispatchReportSecret（缺哪边补哪边；新建时生成同一个随机值）。
+ * 任何失败只记日志，不阻塞服务启动（引擎按空绑定继续跑）。
+ */
+function ensureBindingsMigrated(log) {
+  try {
+    const current = readChannels();
+    if (plainObject(current.bindings) && Object.keys(current.bindings).length > 0) {
+      // 已有 bindings：只补 secret（缺才生成）。
+      ensureReportSecret(current, log);
+      return;
+    }
+    const surfCfg = readJsonSafe(SURFCORE_CONFIG_FILE);
+    const social = plainObject(surfCfg) && plainObject(surfCfg.socialV2) ? surfCfg.socialV2 : {};
+    const hasOld = plainObject(social.channelBindings) ? true : false;
+    if (!hasOld) {
+      // 没有旧绑定可迁：写一份空 bindings（含三通道 + global 骨架），再补 secret。
+      current.bindings = normalizeBindings({});
+      ensureReportSecret(current, log);
+      const saved = writeChannels(current);
+      if (saved.ok === true) {
+        log(`[派发] 绑定段已初始化到 ${CHANNELS_FILE}（旧配置无绑定，空表起步）`);
+      } else {
+        log(`[派发] 绑定段初始化失败：${String(saved.error === undefined ? '' : saved.error)}`);
+      }
+      return;
+    }
+    const migrated = normalizeBindings({
+      qq: social.channelBindings.qq,
+      bili: social.channelBindings.bili,
+      douyin: social.channelBindings.douyin,
+      global: social.globalBinding,
+    });
+    current.bindings = migrated;
+    ensureReportSecret(current, log);
+    const saved = writeChannels(current);
+    if (saved.ok === true) {
+      log(`[派发] 已从 surfcore config.json 迁移通道/全局绑定到 channels.json（一次性）`);
+    } else {
+      log(`[派发] 绑定迁移写盘失败：${String(saved.error === undefined ? '' : saved.error)}`);
+    }
+  } catch (error) {
+    log(`[派发] 绑定迁移检查失败（按现状继续）：${String(error === undefined ? '' : (error.message === undefined ? error : error.message))}`);
+  }
+}
+
+/** dispatchReportSecret：channels.json 顶层 + surfcore config.json 顶层各存一份。
+ *  缺哪边补哪边；两边都缺时生成一次随机值写两边。 */
+function ensureReportSecret(channelsCfg, log) {
+  let mine = typeof channelsCfg.dispatchReportSecret === 'string' ? channelsCfg.dispatchReportSecret : '';
+  if (mine !== '') {
+    // 自己已有：只确保 surfcore 侧一致（缺失或为空才写）。
+    writeSurfcoreSecretIfMissing(mine, log);
+    return;
+  }
+  const theirs = readSurfcoreSecret();
+  if (typeof theirs === 'string' && theirs !== '') {
+    mine = theirs;
+  } else {
+    mine = crypto.randomBytes(24).toString('hex');
+    writeSurfcoreSecret(mine, log);
+  }
+  channelsCfg.dispatchReportSecret = mine;
+  writeChannels(channelsCfg);
+  log('[派发] 回报密钥已就位（channels.json + surfcore config.json 各一份）');
+}
+
+function readSurfcoreSecret() {
+  const cfg = readJsonSafe(SURFCORE_CONFIG_FILE);
+  const value = plainObject(cfg) ? cfg.dispatchReportSecret : undefined;
+  return typeof value === 'string' ? value : '';
+}
+
+function writeSurfcoreSecret(secret, log) {
+  try {
+    const cfg = readJsonSafe(SURFCORE_CONFIG_FILE);
+    if (!plainObject(cfg)) {
+      log(`[派发] 写回报密钥跳过：读不到 ${SURFCORE_CONFIG_FILE}`);
+      return;
+    }
+    cfg.dispatchReportSecret = secret;
+    atomicWriteJson(SURFCORE_CONFIG_FILE, cfg);
+  } catch (error) {
+    log(`[派发] 写回报密钥失败（回报链路将退化为仅日志）：${String(error === undefined ? '' : (error.message === undefined ? error : error.message))}`);
+  }
+}
+
+function writeSurfcoreSecretIfMissing(secret, log) {
+  const existing = readSurfcoreSecret();
+  if (existing === secret) return;
+  if (existing !== '') return;
+  writeSurfcoreSecret(secret, log);
+}
+
+/* ── 服务主体 ─────────────────────────────────────────────────────────────── */
+
+let serviceSingleton = null;
+let serviceStarting = null;
+
+export function getDispatchService(log) {
+  if (serviceSingleton) return serviceSingleton;
+  if (serviceStarting) return serviceStarting;
+  serviceStarting = createDispatchService(typeof log === 'function' ? log : defaultLog).then((svc) => {
+    serviceSingleton = svc;
+    serviceStarting = null;
+    return svc;
+  }).catch((error) => {
+    serviceStarting = null;
+    defaultLog(`[派发] 服务启动失败（/dispatch 端点将回 ok:false）：${String(error === undefined ? '' : (error.message === undefined ? error : error.message))}`);
+    return null;
+  });
+  return serviceStarting;
+}
+
+function defaultLog(msg) {
+  try { console.log(`[dsh-channels] ${msg}`); } catch { /* 日志失败不影响主链路 */ }
+}
+
+async function createDispatchService(log) {
+  ensureBindingsMigrated(log);
+
+  const baseUrl = await discoverDshBaseUrl();
+  if (!baseUrl) {
+    log('[派发] 未发现正在运行的 DSH（回环探测为空）：引擎仍创建，宿主调用会失败并留日志');
+  }
+  const client = createDshClient({ baseUrl: baseUrl === null ? 'http://127.0.0.1:0' : baseUrl });
+
+  // readCfg/writeCfg：把 channels.json 的 bindings 段适配成引擎的 socialV2 视图。
+  const readCfg = () => bindingsToCfgView(readChannels().bindings);
+  const writeCfg = (target, patch) => {
+    const current = readChannels();
+    const bindings = plainObject(current.bindings) ? normalizeBindings(current.bindings) : normalizeBindings({});
+    const patchObj = plainObject(patch) ? patch : {};
+    if (target === 'global') {
+      // 引擎只写 work 段（chat 段是聊天会话归属，派发回写不许碰）。
+      bindings.global.work = { ...bindings.global.work, ...patchObj };
+    } else {
+      const one = plainObject(bindings[target]) ? bindings[target] : {};
+      bindings[target] = { ...one, ...patchObj };
+    }
+    const saved = writeChannels({ ...current, bindings });
+    if (saved.ok !== true) {
+      throw new Error(String(saved.error === undefined ? '写 channels.json 失败' : saved.error));
+    }
+  };
+
+  const dispatcher = createTaskDispatcher({
+    api: client,
+    log,
+    unwrap,
+    stateDir: DISPATCH_STATE_DIR,
+    readCfg,
+    writeCfg,
+    onReport: (report) => reportToSurfcore(report, log),
+  });
+
+  /** 60 秒 poll（在宿主进程内跑；poll 自身可重入保护）。 */
+  async function pollOnce() {
+    try {
+      return await dispatcher.poll();
+    } catch (error) {
+      log(`[派发] poll 失败：${String(error === undefined ? '' : (error.message === undefined ? error : error.message))}`);
+      return 0;
+    }
+  }
+
+  let pollTimer = null;
+  function start() {
+    if (pollTimer) return;
+    pollTimer = setInterval(() => { void pollOnce(); }, 60 * 1000);
+    pollTimer.unref?.();
+    log('[派发] 引擎已启动：每 60 秒检查一次在跑的派发任务');
+  }
+
+  /** surfcore 桥接的判定入口：开关 → isLongTask → dispatch 全链。 */
+  async function tryDispatch(channel, text) {
+    const body = String(text === undefined ? '' : text).trim();
+    if (body === '') return { dispatched: false, reason: 'empty' };
+    if (!DISPATCH_CHANNELS.includes(channel)) return { dispatched: false, reason: 'channel' };
+    let binding = null;
+    try {
+      binding = dispatcher.readBinding(channel);
+    } catch (error) {
+      log(`[派发] 读 ${channel} 绑定失败：${String(error === undefined ? '' : (error.message === undefined ? error : error.message))}`);
+      return { dispatched: false, reason: 'binding-error' };
+    }
+    if (binding.dispatchEnabled !== true) return { dispatched: false, reason: 'disabled' };
+    const { isLongTask } = await import('./task-dispatch.js');
+    if (!isLongTask(body)) return { dispatched: false, reason: 'short-task' };
+    try {
+      const result = await dispatcher.dispatch({ channel, task: body, meta: { source: 'channel' } });
+      if (result.ok) {
+        log(`[派发] ${channel} 已派发任务 ${result.taskId}（surfcore 主链路将跳过本轮 AI 回合）`);
+        return { dispatched: true, taskId: result.taskId };
+      }
+      log(`[派发] ${channel} 派发被拒：${result.code} ${result.error}`);
+      return { dispatched: false, reason: String(result.code === undefined ? 'rejected' : result.code) };
+    } catch (error) {
+      log(`[派发] ${channel} 派发异常：${String(error === undefined ? '' : (error.message === undefined ? error : error.message))}`);
+      return { dispatched: false, reason: 'error' };
+    }
+  }
+
+  /** session/list 清单（设置页工作区/会话下拉用）+ cwd 回填缓存。 */
+  let sessionCache = [];
+  async function listSessions() {
+    try {
+      const response = await client.callUnary('session/list', {});
+      const value = unwrap(response, 'session/list');
+      const items = Array.isArray(value?.items) ? value.items : [];
+      sessionCache = items;
+      return { ok: true, items, error: '' };
+    } catch (error) {
+      const message = String(error === undefined ? '' : (error.message === undefined ? error : error.message)).slice(0, 200);
+      return { ok: false, items: [], error: message === '' ? '读不到 DSH 会话清单' : message };
+    }
+  }
+
+  function sessionCwdOf(sessionId) {
+    const wanted = String(sessionId === undefined ? '' : sessionId).trim();
+    if (wanted === '') return '';
+    for (const item of sessionCache) {
+      const id = String(item === undefined ? '' : (item.sessionId === undefined ? '' : item.sessionId)).trim();
+      if (id === wanted) {
+        if (typeof item.cwd === 'string' && item.cwd.trim() !== '') return item.cwd.trim();
+        const values = plainObject(item.projections) && plainObject(item.projections.values) ? item.projections.values : {};
+        if (typeof values.workingDirectory === 'string') return values.workingDirectory.trim();
+        return '';
+      }
+    }
+    return '';
+  }
+
+  return {
+    dispatcher,
+    tryDispatch,
+    pollOnce,
+    listSessions,
+    sessionCwdOf,
+    start,
+    bindingsView: () => normalizeBindings(readChannels().bindings),
+    writeBindingPatch: writeCfg,
+    reportToSurfcore: (report) => reportToSurfcore(report, log),
+    dshBaseUrl: () => (baseUrl === null ? '' : baseUrl),
+  };
+}
+
+/** 任务完成回报：HTTP 回调 surfcore 插件的 /dispatch-report（回环 + 共享密钥）。
+ *  失败只记日志（surfcore 侧拿不到摘要就只看到任务表里的记录）。 */
+async function reportToSurfcore({ taskId, channel, ok, summary }, log) {
+  try {
+    const cfg = readChannels();
+    const secret = typeof cfg.dispatchReportSecret === 'string' ? cfg.dispatchReportSecret : '';
+    const base = await discoverDshBaseUrl();
+    if (!base) {
+      log(`[派发] 回报失败（${taskId}）：未发现 DSH 地址，QQ 私信/pending 落盘不会发生`);
+      return { ok: false };
+    }
+    const res = await fetch(`${base}/dsh-surfcore/api/dispatch-report`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json',
+        'x-dispatch-secret': secret,
+      },
+      body: JSON.stringify({ taskId, channel, ok, summary }),
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) {
+      await res.body?.cancel?.();
+      log(`[派发] 回报失败（${taskId}）：surfcore 端点 HTTP ${res.status}`);
+      return { ok: false };
+    }
+    const data = await res.json().catch(() => null);
+    if (!data || data.ok !== true) {
+      log(`[派发] 回报被拒（${taskId}）：${String(data === undefined || data === null ? '响应不是 JSON' : (data.error === undefined ? '未知错误' : data.error))}`);
+      return { ok: false };
+    }
+    return { ok: true };
+  } catch (error) {
+    log(`[派发] 回调 surfcore /dispatch-report 失败（${taskId}）：${String(error === undefined ? '' : (error.message === undefined ? error : error.message))}`);
+    return { ok: false };
+  }
+}
+
+export default { getDispatchService, discoverDshBaseUrl, unwrap, normalizeBindings };

@@ -106,7 +106,9 @@ import { createOwnerFacts, normalizeFactsConfig } from '../plugins/surfcore/lib/
 // 这里只准备**跨平台素材**，不代笔——代笔会让她看到一篇不是自己写的日记。
 import { dayMaterialFromFile, shouldReviewNow } from '../plugins/surfcore/lib/daily-review.js';
 
-import { createTaskDispatcher, isLongTask } from './task-dispatch.js';
+// 2026-12-03 架构独立化 Phase C：派发引擎已搬进 dsh-channels 插件（lib/task-dispatch.js），
+// 桥接经 HTTP 回调 dsh-channels 的 /dispatch（见 main 里 callChannelsApi）判定与触发；
+// 任务完成回报走 /dsh-surfcore/api/dispatch-report → 本桥接 /api/dispatch-report 发 QQ。
 import { evaluateLocalFilter, normalizeLocalFilter, FILTER_LABELS } from './wake-filter.js';
 import { createTurnGuard } from './turn-guard.js';
 import { createGateEventStore } from './gate-events.js';
@@ -1539,7 +1541,9 @@ function loadConfig() {
 
   // socialV2.globalBinding（2026-12-03 拆分）：全局绑定分两段——
   //   chat = 日常聊天会话住的工作区（桥接侧 ensureSession 建/重建聊天会话时读）；
-  //   work = 长任务派发跑的工作区（task-dispatch 建派发会话时读）。
+  //   work = 长任务派发跑的工作区（Phase C 后派发绑定主权在 dsh-channels 的
+  //          channels.json；这里的 globalBinding 是迁移前的旧数据源，仅作
+  //          readChatBinding 缓存未命中时的兜底，派发不再读它）。
   // 旧格式（顶层直接是 workspacePath/sessionId，本来就是派发用的）启动时迁移到 work 段，
   // chat 段留空；检测到旧字段就立刻把拆分后的结构写回配置文件（只做一次，顶层旧字段随之消失）。
   {
@@ -2174,16 +2178,18 @@ async function main() {
    * launch token 两条路 + 401 自动重试）。2 秒超时；任何失败返回 null，调用方降级。
    * @param {string} path 形如 '/memory-v2/context'（自动加 /dsh-channels/api 前缀）
    * @param {object|null} body POST JSON 体；传 null 发 GET
+   * @param {number} [timeoutMs] 超时毫秒；缺省 2000。try-dispatch / GET /dispatch
+   *   这类可能建 DSH 会话/列清单的路径要放宽（8 秒）。
    * @returns {Promise<object|null>} 解析出的 JSON；失败/超时/非 2xx → null
    */
-  async function callChannelsApi(path, body) {
+  async function callChannelsApi(path, body, timeoutMs) {
     try {
       const base = String(cfg.dsh.baseUrl ? cfg.dsh.baseUrl : '').replace(/\/+$/, '');
       if (!base) return null;
       const init = {
         method: body === null ? 'GET' : 'POST',
         headers: { accept: 'application/json' },
-        signal: AbortSignal.timeout(2000),
+        signal: AbortSignal.timeout(typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : 2000),
       };
       if (body !== null) {
         init.headers['content-type'] = 'application/json';
@@ -2197,6 +2203,45 @@ async function main() {
     } catch (error) {
       log(`⚠️ dsh-channels 回调 ${path} 失败，已降级：${String(error?.message ?? error).slice(0, 160)}`);
       return null;
+    }
+  }
+
+  // ── 派发绑定开关缓存（2026-12-03 Phase C）──────────────────────────────────
+  // 派发引擎已搬进 dsh-channels 进程；桥接只保留一份轻量缓存：各通道 dispatchEnabled
+  // 布尔（高频判定用）+ 全局 chat 段（聊天会话归属，readChatBinding 用）。
+  // 启动时与每 60 秒从 GET /dispatch 拉一次；拉不到时保持上次值（chat 段为 null 时
+  // readChatBinding 回退本地 config.json——那是迁移前的旧数据源）。
+  const bindingsCache = {
+    flags: { qq: false, bili: false, douyin: false },
+    chat: null,
+    at: 0,
+  };
+
+  /** 全局绑定里的 chat 段解析（宽松：旧格式/坏结构都兜底成空段）。 */
+  function cacheChatPartOf(raw) {
+    const safe = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
+    let chat = safe.chat;
+    if (!chat || typeof chat !== 'object' || Array.isArray(chat)) chat = {};
+    return {
+      enabled: safe.enabled === true,
+      workspacePath: typeof chat.workspacePath === 'string' ? chat.workspacePath : '',
+      sessionId: typeof chat.sessionId === 'string' ? chat.sessionId : '',
+    };
+  }
+
+  async function refreshBindingsCache() {
+    try {
+      const r = await callChannelsApi('/dispatch', null, 8000);
+      if (!r || r.ok !== true) return;
+      const bindings = (r.bindings && typeof r.bindings === 'object') ? r.bindings : {};
+      for (const channel of ['qq', 'bili', 'douyin']) {
+        const one = bindings[channel];
+        bindingsCache.flags[channel] = Boolean(one && typeof one === 'object' && one.dispatchEnabled === true);
+      }
+      bindingsCache.chat = cacheChatPartOf(r.global);
+      bindingsCache.at = Date.now();
+    } catch {
+      // 回调失败保持上次值（callChannelsApi 自身也吞错，这里兜一层）。
     }
   }
 
@@ -3755,154 +3800,31 @@ let dispatchTimer = null;
     }
   }
 
-  // ── 通道任务派发（2026-12-03）──────────────────────────────────────────────
-  // 长任务丢到该通道绑定的工作区会话里独立跑，主链路立刻返回、继续聊天；
-  // 跑完由 60 秒定时器发现并回报。任务表落 state/dispatch-tasks.json，
-  // 桥接重启后接着监控（否则在跑的任务会变成永远没人收的孤儿）。
-  const dispatchConfigFile = path.join(ROOT, 'config.json');
-  /**
-   * 全局绑定归一（2026-12-03 拆分）：读盘上的任意形状，收敛成
-   * { enabled, chat:{workspacePath,workspaceId,sessionId}, work:{…} }。
-   * 旧格式（顶层直接是 workspacePath/sessionId，本来就是派发用的）按 work 段读，
-   * chat 段留空——loadConfig 的迁移写盘与这里的写回都依赖同一份口径。
-   */
-  function normalizeGlobalBindingShape(raw) {
-    const safe = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
-    const partShape = (src) => {
-      const one = (src && typeof src === 'object' && !Array.isArray(src)) ? src : {};
-      return {
-        workspacePath: typeof one.workspacePath === 'string' ? one.workspacePath : '',
-        workspaceId: typeof one.workspaceId === 'string' ? one.workspaceId : '',
-        sessionId: typeof one.sessionId === 'string' ? one.sessionId : '',
-      };
-    };
-    const hasWorkPart = (safe.work && typeof safe.work === 'object' && !Array.isArray(safe.work)) ? true : false;
-    const hasChatPart = (safe.chat && typeof safe.chat === 'object' && !Array.isArray(safe.chat)) ? true : false;
-    return {
-      enabled: safe.enabled === true,
-      chat: partShape(hasChatPart ? safe.chat : {}),
-      work: partShape(hasWorkPart ? safe.work : safe),
-    };
-  }
-
-  function writeChannelBinding(channel, patch) {
-    const file = readConfigObject(dispatchConfigFile);
-    const social = (file.socialV2 && typeof file.socialV2 === 'object' && !Array.isArray(file.socialV2))
-      ? file.socialV2
-      : {};
-    const bindings = normalizeChannelBindings(social.channelBindings);
-    bindings[channel] = { ...bindings[channel], ...patch };
-    social.channelBindings = bindings;
-    file.socialV2 = social;
-    atomicWriteJson(dispatchConfigFile, file);
-    cfg.socialV2.channelBindings = normalizeChannelBindings(bindings);
-  }
+  // ── 通道任务派发（2026-12-03 Phase C：引擎已搬进 dsh-channels）──────────────
+  // 桥接只剩两件事：
+  //   · maybeDispatch → HTTP 回调 dsh-channels 的 /dispatch try-dispatch（判定+触发全在对面）；
+  //   · /api/dispatch-report → 接收 dsh-channels 的完成回报，发 QQ 私信 / 落 pending 文件。
+  // 绑定数据主权在 channels.json（dsh-channels），桥接不再读写任何派发绑定。
 
   /**
-   * 全局绑定写回（2026-12-03 拆分）：写 socialV2.globalBinding，
-   * 结构是 { enabled, chat:{…}, work:{…} }。派发引擎（task-dispatch 的
-   * persistBinding / resetBinding）只关心 work 段——target='global' 时 patch
-   * 并进 work 段，chat 段原样保留（chat 是聊天会话归属，派发写回不许碰）。
-   * part='chat' 仅供将来桥接侧需要写 chat 段时使用；'both' 两段都并（重置用）。
-   */
-  function writeGlobalBinding(patch, part) {
-    const file = readConfigObject(dispatchConfigFile);
-    const social = (file.socialV2 && typeof file.socialV2 === 'object' && !Array.isArray(file.socialV2))
-      ? file.socialV2
-      : {};
-    const known = normalizeGlobalBindingShape(social.globalBinding);
-    const next = { enabled: known.enabled, chat: { ...known.chat }, work: { ...known.work } };
-    const patchObj = (patch && typeof patch === 'object' && !Array.isArray(patch)) ? patch : null;
-    if (patchObj !== null) {
-      const touchChat = (part === 'chat') ? true : ((part === 'both') ? true : false);
-      if (part !== 'chat') next.work = { ...next.work, ...patchObj };
-      if (touchChat) next.chat = { ...next.chat, ...patchObj };
-    }
-    social.globalBinding = next;
-    file.socialV2 = social;
-    atomicWriteJson(dispatchConfigFile, file);
-    cfg.socialV2.globalBinding = {
-      enabled: next.enabled === true,
-      chat: { ...next.chat },
-      work: { ...next.work },
-    };
-  }
-
-  /** 派发引擎的写配置入口：target 是 'global' 或通道名。 */
-  function writeDispatchConfig(target, patch) {
-    if (target === 'global') {
-      writeGlobalBinding(patch);
-      return;
-    }
-    writeChannelBinding(target, patch);
-  }
-
-  const taskDispatcher = createTaskDispatcher({
-    api,
-    log,
-    unwrap,
-    stateDir: STATE_DIR,
-    readCfg: () => cfg,
-    writeCfg: writeDispatchConfig,
-    onReport: async ({ taskId, channel, ok, summary }) => {
-      const label = ok ? '完成' : '失败';
-      const body = summary.trim() === '' ? '（没有拿到执行摘要）' : summary.trim();
-      const text = `【派发任务${label}】${taskId}\n${body}`;
-      if (channel === 'qq') {
-        if (!cfg.ownerQQ) {
-          log(`[派发] 任务 ${taskId} 已完成，但没有配置 ownerQQ，无法回报`);
-          return;
-        }
-        await sendToQQ(`private:${cfg.ownerQQ}`, text);
-        return;
-      }
-      // B站 / 抖音的投递通道还没接：先落 pending 文件，接上之后可以补发。
-      try {
-        const pendingFile = path.join(STATE_DIR, 'dispatch-pending', `${channel}.jsonl`);
-        fs.mkdirSync(path.dirname(pendingFile), { recursive: true });
-        fs.appendFileSync(pendingFile, `${JSON.stringify({ at: Date.now(), taskId, channel, ok, summary: body })}\n`, 'utf8');
-      } catch (error) {
-        log(`[派发] ${channel} 回报暂存失败：${error?.message ?? error}`);
-      }
-      log(`[派发] 任务 ${taskId}（${channel}）${label}：${body.slice(0, 120)}`);
-    },
-  });
-
-  /**
-   * 该通道开着派发、且文本算长任务时，把它甩给绑定会话。
+   * 该通道开着派发、且文本算长任务时，交给 dsh-channels 的引擎。
    * 返回 true 表示「已经派发」，主链路据此跳过正常 AI 回合（但不影响后续对话）。
    *
-   * 绑定解析（2026-12-03）在 task-dispatch 的 readBinding 里：
-   *   1. 全局绑定生效（globalBinding.enabled 且有会话/工作区）→ 所有通道共用；
-   *   2. 否则该通道自己的 dispatchEnabled 才算数（向后兼容）；
-   *   3. 都没有 → 不派发，走正常 AI 回合。
-   * 聊天保证：这里先查开关、再查 isLongTask——短消息、无任务词的普通聊天
-   * 在 isLongTask 就被挡下，永远走原对话，不可能被转走。
+   * 判定链（开关 → isLongTask → 建会话 → 投递）全部在 dsh-channels 进程内，
+   * 桥接只发一次 try-dispatch 回调；回调失败/超时 → false（走正常 AI 回合，安全降级）。
+   * 超时放宽到 8 秒：引擎侧可能要建 DSH 会话，2 秒不够。
    */
   async function maybeDispatch(channel, text) {
     const body = String(text ?? '').trim();
     if (body === '') return false;
-    let binding = null;
-    try {
-      binding = taskDispatcher.readBinding(channel);
-    } catch (error) {
-      log(`[派发] 读 ${channel} 绑定失败：${error?.message ?? error}`);
+    const r = await callChannelsApi('/dispatch', { action: 'try-dispatch', channel, text: body }, 8000);
+    if (r === null) {
+      log(`[派发] ${channel} try-dispatch 回调失败，走正常 AI 回合`);
       return false;
     }
-    if (binding.dispatchEnabled !== true) return false;
-    if (!isLongTask(body)) return false;
-    try {
-      const result = await taskDispatcher.dispatch({ channel, task: body, meta: { source: 'channel' } });
-      if (result.ok) {
-        log(`[派发] ${channel} 已派发任务 ${result.taskId}（主链路跳过本轮 AI 回合）`);
-        return true;
-      }
-      log(`[派发] ${channel} 派发被拒：${result.code} ${result.error}`);
-      return false;
-    } catch (error) {
-      log(`[派发] ${channel} 派发异常：${error?.message ?? error}`);
-      return false;
-    }
+    if (r.dispatched !== true) return false;
+    log(`[派发] ${channel} 已由 dsh-channels 引擎派发（主链路跳过本轮 AI 回合）`);
+    return true;
   }
 
   // ── 跟随 DSH 默认模型（QQ 聊天 / QQ 黑话学习共用的那条）───────────────────
@@ -6397,6 +6319,52 @@ let dispatchTimer = null;
         }
 
         // ── DSH 模型与思考强度 ───────────────────────────────────────────────
+        // 派发完成回报（2026-12-03 Phase C）：dsh-channels 引擎任务跑完后经
+        // surfcore 插件的 /dsh-surfcore/api/dispatch-report 转发到这里（console token
+        // 已在守卫链验过）。QQ 私信由桥接发（sendToQQ 只有桥接进程有）；B站/抖音
+        // 暂落 pending 文件，与旧 onReport 逻辑逐字等价。
+        if (req.method === 'POST' && url.pathname === '/api/dispatch-report') {
+          let reportBody = {};
+          try { reportBody = JSON.parse((await readBody(req)) || '{}'); } catch { reportBody = {}; }
+          const taskId = String(reportBody.taskId ?? '').trim();
+          const channel = String(reportBody.channel ?? '').trim();
+          const ok = reportBody.ok === true;
+          const summary = String(reportBody.summary ?? '').trim();
+          if (taskId === '' || channel === '') {
+            sendJson({ ok: false, code: 'DISPATCH_REPORT_BAD', error: 'taskId / channel 必填', hint: 'POST /api/dispatch-report 传 { taskId, channel, ok, summary }' }, 400);
+            return;
+          }
+          const label = ok ? '完成' : '失败';
+          const bodyText = summary === '' ? '（没有拿到执行摘要）' : summary;
+          const text = `【派发任务${label}】${taskId}\n${bodyText}`;
+          if (channel === 'qq') {
+            if (!cfg.ownerQQ) {
+              log(`[派发] 任务 ${taskId} 已完成，但没有配置 ownerQQ，无法回报`);
+              sendJson({ ok: false, code: 'DISPATCH_REPORT_NO_OWNER', error: '未配置 ownerQQ，无法发 QQ 私信', hint: '在设置页填主人 QQ 后重试' }, 200);
+              return;
+            }
+            try {
+              await sendToQQ(`private:${cfg.ownerQQ}`, text);
+              sendJson({ ok: true, delivered: 'qq-private' });
+            } catch (error) {
+              log(`[派发] 任务 ${taskId} QQ 回报发送失败：${error?.message ?? error}`);
+              sendJson({ ok: false, code: 'DISPATCH_REPORT_SEND', error: `QQ 私信发送失败：${String(error?.message ?? error)}`, hint: '看桥接日志；任务表里仍有该记录' }, 200);
+            }
+            return;
+          }
+          // B站 / 抖音的投递通道还没接：先落 pending 文件，接上之后可以补发。
+          try {
+            const pendingFile = path.join(STATE_DIR, 'dispatch-pending', `${channel}.jsonl`);
+            fs.mkdirSync(path.dirname(pendingFile), { recursive: true });
+            fs.appendFileSync(pendingFile, `${JSON.stringify({ at: Date.now(), taskId, channel, ok, summary: bodyText })}\n`, 'utf8');
+            log(`[派发] 任务 ${taskId}（${channel}）${label}，已落 pending`);
+            sendJson({ ok: true, delivered: 'pending' });
+          } catch (error) {
+            log(`[派发] ${channel} 回报暂存失败：${error?.message ?? error}`);
+            sendJson({ ok: false, code: 'DISPATCH_REPORT_PENDING', error: `pending 落盘失败：${String(error?.message ?? error)}`, hint: '检查 state/dispatch-pending 目录权限' }, 200);
+          }
+          return;
+        }
         if (req.method === 'GET' && url.pathname === '/api/dsh/model') {
           // 先算「现在到底用哪个模型」：跟随 DSH 默认时以默认模型为准，
           // config.json 的 provider/model 只是关掉跟随后（或读不到默认时）的兜底。
@@ -12264,11 +12232,20 @@ let dispatchTimer = null;
   /**
    * 读对话工作区绑定（2026-12-03 拆分 chat/work）：只取 enabled 与 chat 段。
    * chat 段为空时聊天行为与从前完全一致（不换目录、不换会话）。
-   * cfg.socialV2.globalBinding 在 loadConfig 里已归一成 { enabled, chat, work }；
-   * 这里再兜底一次，防测试/外部直接塞旧结构进来时读崩。
+   * Phase C（2026-12-03）数据主权在 dsh-channels 的 channels.json：缓存命中时
+   * 以 60 秒刷新的缓存为准；缓存还没拉到（刚启动 / 回调失败）时回退本地
+   * cfg.socialV2.globalBinding（迁移前的旧数据源，仍然可用）。
    */
   function readChatBinding() {
     const out = { enabled: false, workspacePath: '', sessionId: '' };
+    const cached = bindingsCache.chat;
+    if (cached !== null) {
+      return {
+        enabled: cached.enabled === true,
+        workspacePath: cached.workspacePath,
+        sessionId: cached.sessionId,
+      };
+    }
     if (!cfg) return out;
     const socialCfg = cfg.socialV2;
     if (!socialCfg) return out;
@@ -12358,7 +12335,7 @@ let dispatchTimer = null;
       } else {
         // 目录：对话工作区绑定（chat.workspacePath）> cfg.sessionCwd > state/agents。
         // chat 段为空时目录行为与从前完全一致。这里只影响「会话住哪」，
-        // 派发判定（maybeDispatch / isLongTask）在 task-dispatch 侧，完全不受影响。
+        // 派发判定（maybeDispatch / isLongTask）在 dsh-channels 引擎侧，完全不受影响。
         let dir = cfg.sessionCwd ? String(cfg.sessionCwd) : path.join(STATE_DIR, 'agents');
         if (chatB.enabled === true) {
           if (chatB.workspacePath.trim() !== '') dir = chatB.workspacePath.trim();
@@ -14658,16 +14635,13 @@ let dispatchTimer = null;
       dailyReviewTimer.unref?.();
       log(`[每日回顾] 已启动：${reviewCfg().at} 之后投一次当天素材（上次 ${lastReviewDay || '无'}）`);
     }
-    // 派发监控（2026-12-03）：每 60 秒看一遍在跑的任务，空闲/卡住就收尾并回报。
-    // 只要有任务在跑（含重启恢复的）才起定时器；起过的不再停，poll 本身是空转。
-    const anyBindingsEnabled = ['qq', 'bili', 'douyin'].some((channel) => {
-      try { return taskDispatcher.readBinding(channel).dispatchEnabled === true; } catch { return false; }
-    });
-    if (anyBindingsEnabled) {
-      dispatchTimer = setInterval(() => { void taskDispatcher.poll(); }, 60 * 1000);
-      dispatchTimer.unref?.();
-      log('[派发监控] 已启动：每 60 秒检查一次任务');
-    }
+    // 绑定开关缓存（2026-12-03 Phase C）：派发引擎与 poll 已在 dsh-channels 进程内，
+    // 桥接每 60 秒从 GET /dispatch 刷新一次开关缓存（各通道 dispatchEnabled + 全局
+    // chat 段），启动时先拉一次；拉不到时保持上次值，不影响消息主链路。
+    dispatchTimer = setInterval(() => { void refreshBindingsCache(); }, 60 * 1000);
+    dispatchTimer.unref?.();
+    void refreshBindingsCache();
+    log('[派发] 绑定开关缓存已启动：每 60 秒从 dsh-channels 刷新一次');
     // 先冷启动「想一遍」（不投递），再等 30 分钟后的第一枪。
     setTimeout(() => { void warmPurposeState().catch((error) => log(`[目的] 预热失败：${error?.message ?? error}`)); }, 1500).unref?.();
     // 启动时立刻看一次：停机期间错过的那一枪，只要不在安静时段 / 主人正在聊天就补上。

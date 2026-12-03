@@ -2,16 +2,19 @@
 /**
  * memory-v2 关联冒烟（test-memory-v2-link-smoke.mjs，2026-12-03）。
  *
+ * 2026-12-03 架构独立化 Phase A：被测对象从 surfcore src/memory-v2-bridge.js
+ * 改为 dsh-channels lib/memory-v2-link.js（借鉴重写后的自包含实现）。
+ *
  * 纯本地断言：不跑 DSH、不碰真实记忆库、不写任何配置。用临时假模块替代
- * dsh-memory-v2/v2.mjs，验证 src/memory-v2-bridge.js 的关键契约：
- *   1. 默认 disabled，config.socialV2.memoryV2.enabled === true 才开启；
+ * dsh-memory-v2/v2.mjs，验证 lib/memory-v2-link.js 的关键契约：
+ *   1. 默认 disabled，channels.json 顶层 memoryV2Enabled === true 才开启；
  *   2. disabled 时 buildContext / rememberChat / ensurePersonaKeys 全部降级为空；
  *   3. enabled 时 buildContext 用 recall 的 candidates + 当前心情组成块；
  *   4. keyUsed 时只回键名提示（明文不出）；
  *   5. ensurePersonaKeys 跳过凭据样式内容，且 keyGet 判重不重复写；
  *   6. recall 抛错 / import 失败时降级返回空串，不抛到主链路。
  *
- * 用法：node scripts/test-memory-v2-link-smoke.mjs
+ * 用法：node plugins/dsh-channels/scripts/test-memory-v2-link-smoke.mjs
  * 退出码：0 = 全过；1 = 有失败。
  *
  * ## 编码约定
@@ -24,7 +27,7 @@ import { pathToFileURL } from 'node:url';
 
 const HERE = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
 const REPO_ROOT = path.resolve(HERE, '..', '..', '..');
-const BRIDGE_FILE = path.join(REPO_ROOT, 'src', 'memory-v2-bridge.js');
+const LINK_FILE = path.join(REPO_ROOT, 'plugins', 'dsh-channels', 'lib', 'memory-v2-link.js');
 
 const results = [];
 function check(name, ok, detail) {
@@ -70,20 +73,22 @@ export function createV2Memory(){
 }
 `, 'utf8');
 
-process.env.SURFCORE_EMOTION_FILE = path.join(tmpDir, 'emotion.json');
-fs.writeFileSync(process.env.SURFCORE_EMOTION_FILE, JSON.stringify({ current: { mood: '傲娇', intensity: 0.7, source: 'manual', text: '哼', updatedAt: Date.now() }, history: [] }), 'utf8');
-const { createMemoryV2Bridge } = await import(pathToFileURL(BRIDGE_FILE).href);
+// dsh-channels 自己的情绪状态（Phase A）：用 env 指到临时文件，先写好再 import
+// （EMOTION_FILE 在模块加载时定型）。
+process.env.SURFCORE_CHANNELS_EMOTION_FILE = path.join(tmpDir, 'emotion.json');
+fs.writeFileSync(process.env.SURFCORE_CHANNELS_EMOTION_FILE, JSON.stringify({ current: { mood: '傲娇', intensity: 0.7, source: 'manual', text: '哼', updatedAt: Date.now() }, history: [] }), 'utf8');
+const { createMemoryV2Link } = await import(pathToFileURL(LINK_FILE).href);
 
 const modulePath = fakeModule;
 const dataDir = path.join(tmpDir, 'memory-v2');
 function makeConfig(enabled) {
-  return { socialV2: { memoryV2: { enabled, v2ModulePath: modulePath, v2DataDir: dataDir } } };
+  return { memoryV2Enabled: enabled, memoryV2: { v2ModulePath: modulePath, v2DataDir: dataDir } };
 }
 
 // ── 1. 开关：默认关闭 ────────────────────────────────────────────────────
-const disabled = createMemoryV2Bridge({ config: {}, log: () => {} });
-check('默认 enabled=false', disabled.enabled === false, '未配置 socialV2.memoryV2');
-check('显式 enabled=true 才开启', createMemoryV2Bridge({ config: makeConfig(true) }).enabled === true, 'config.socialV2.memoryV2.enabled');
+const disabled = createMemoryV2Link({ config: {}, log: () => {} });
+check('默认 enabled=false', disabled.enabled === false, '未配置 memoryV2Enabled');
+check('显式 enabled=true 才开启', createMemoryV2Link({ config: makeConfig(true) }).enabled === true, 'channels.json 顶层 memoryV2Enabled');
 
 // ── 2. disabled 时所有方法降级为空 ───────────────────────────────────────
 const offCtx = await disabled.buildContext({ text: '小叶子今天怎么样', key: 'private:1', sessionId: 's1' });
@@ -94,18 +99,18 @@ const offKeys = await disabled.ensurePersonaKeys({ personaText: '主人是重要
 check('disabled → ensurePersonaKeys 不写任何 key', offKeys.written === 0, JSON.stringify(offKeys));
 
 // ── 3. enabled → 召回块格式 ──────────────────────────────────────────────
-const bridge = createMemoryV2Bridge({ config: makeConfig(true), log: () => {} });
-const ctx = await bridge.buildContext({ text: '小叶子养仙人球的事', key: 'private:1', sessionId: 's1' });
+const link = createMemoryV2Link({ config: makeConfig(true), log: () => {} });
+const ctx = await link.buildContext({ text: '小叶子养仙人球的事', key: 'private:1', sessionId: 's1' });
 check('enabled → buildContext 返回字符串', typeof ctx === 'string' ? ctx.length > 0 : false, `长度 ${ctx.length}`);
 check('召回块带非主人发言标记', ctx.includes('――― 记忆关联（自动召回，非主人发言）―――'), '上下文头');
-check('召回块带当前心情（傲娇/0.7）', ctx.includes('当前心情：傲娇（0.7）'), '来自 emotion-state');
+check('召回块带当前心情（傲娇/0.7）', ctx.includes('当前心情：傲娇（0.7）'), '来自本插件 emotion-state');
 check('召回块含候选记忆（截断 80 字）', ctx.includes('- 这是一条关于小叶子养仙人球的近期聊天记忆'), 'candidate.text');
 check('候选标注 domain/tier', ctx.includes('（emotional/shallow）'), 'domain/tier');
 if (ctx.length > 0) process.stdout.write('  召回块预览：\n' + ctx.split('\n').map((x) => '    ' + x).join('\n') + '\n');
 
 // ── 4. keyUsed 只回键名 ──────────────────────────────────────────────────
 globalThis.__MEMV2_MODE__ = 'key-only';
-const keyCtx = await bridge.buildContext({ text: '人格是什么', key: 'private:1', sessionId: 's1' });
+const keyCtx = await link.buildContext({ text: '人格是什么', key: 'private:1', sessionId: 's1' });
 check('keyUsed → 只回键名提示', keyCtx.includes('v2_key_get') ? keyCtx.includes('persona:zixuan') : false, '明文不返回');
 globalThis.__MEMV2_MODE__ = 'normal';
 
@@ -119,25 +124,25 @@ const persona = [
   'api_key: sk-abcdefghijklmnopqrstuvwxyz123456 这是凭据必须跳过',
   '配置文件在 C:\\Users\\18109\\.dsh\\config.json 这是路径必须跳过',
 ].join('\n');
-const keyResult = await bridge.ensurePersonaKeys({ personaText: persona, characterId: 'zixuan' });
+const keyResult = await link.ensurePersonaKeys({ personaText: persona, characterId: 'zixuan' });
 check('人格稳定文本写入关键层', keyResult.written >= 4, `写入 ${keyResult.written} 条`);
 check('凭据样式内容被跳过', keyResult.skipped >= 2, `跳过 ${keyResult.skipped} 条`);
 const stored = JSON.parse(fs.readFileSync(writtenKeysFile, 'utf8'));
 check('凭据/路径未进入 key 列表', stored.every((k) => (k.indexOf('api_key') < 0 ? (k.indexOf('config.json') < 0) : false)), `共 ${stored.length} 个 key`);
-const again = await bridge.ensurePersonaKeys({ personaText: persona, characterId: 'zixuan' });
+const again = await link.ensurePersonaKeys({ personaText: persona, characterId: 'zixuan' });
 check('keyGet 判重：重跑不再写', again.written === 0, `重跑写入 ${again.written} 条`);
 
 // ── 6. recall 抛错 / 模块不存在 → 降级空串 ────────────────────────────────
 const s = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
 s.recallShouldThrow = true;
 fs.writeFileSync(stateFile, JSON.stringify(s), 'utf8');
-const failCtx = await bridge.buildContext({ text: '随便问一句', key: 'private:1', sessionId: 's2' });
+const failCtx = await link.buildContext({ text: '随便问一句', key: 'private:1', sessionId: 's2' });
 check('recall 抛错 → buildContext 降级空串', failCtx === '', JSON.stringify(failCtx));
 s.recallShouldThrow = false;
 fs.writeFileSync(stateFile, JSON.stringify(s), 'utf8');
 
-const missing = createMemoryV2Bridge({
-  config: { socialV2: { memoryV2: { enabled: true, v2ModulePath: path.join(tmpDir, 'nope.mjs'), v2DataDir: dataDir } } },
+const missing = createMemoryV2Link({
+  config: { memoryV2Enabled: true, memoryV2: { v2ModulePath: path.join(tmpDir, 'nope.mjs'), v2DataDir: dataDir } },
   log: () => {},
 });
 const missingCtx = await missing.buildContext({ text: '随便问一句', key: 'private:1', sessionId: 's3' });

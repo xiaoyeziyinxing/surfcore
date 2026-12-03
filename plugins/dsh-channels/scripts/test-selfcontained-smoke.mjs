@@ -161,7 +161,8 @@ check('EMOTION_API 指向 /dsh-channels/api/emotion', clientSrc.includes('const 
 check('MEMORY_V2_API 指向 /dsh-channels/api/memory-v2', clientSrc.includes('const MEMORY_V2_API = "/dsh-channels/api/memory-v2"'), 'Phase A 改点');
 check('client.js 不再 fetch /dsh-surfcore/api/emotion', clientSrc.indexOf('/dsh-surfcore/api/emotion') < 0, '旧端点已删');
 check('client.js 不再 fetch /dsh-surfcore/api/memory-v2', clientSrc.indexOf('/dsh-surfcore/api/memory-v2') < 0, '旧端点已删');
-check('派发接口仍是 /dsh-surfcore/api/dispatch（Phase C 未动）', clientSrc.includes('const DISPATCH_API = "/dsh-surfcore/api/dispatch"'), '下一阶段再搬');
+check('DISPATCH_API 指向 /dsh-channels/api/dispatch（Phase C）', clientSrc.includes('const DISPATCH_API = "/dsh-channels/api/dispatch"'), '派发卡也归本插件');
+check('client.js 不再 fetch /dsh-surfcore/api/dispatch', clientSrc.indexOf('/dsh-surfcore/api/dispatch') < 0, '旧端点已删');
 
 /* ── 4. bridge.js：无 import、走 HTTP 回调 ──────────────────────────────── */
 const bridgeSrc = fs.readFileSync(BRIDGE_FILE, 'utf8');
@@ -173,6 +174,16 @@ check('bridge.js 有 /emotion auto-turn 推送', bridgeSrc.includes("callChannel
 check('bridge.js 保留语音用 recordEmotion/currentEmotion（轻量副本）', bridgeSrc.includes("from './emotion-state.js'"), '语音链路高频本地读');
 check('src/memory-v2-bridge.js 已删除', fs.existsSync(OLD_BRIDGE_FILE) === false, '被 dsh-channels 版取代');
 check('src/emotion-state.js 保留（语音用）', fs.existsSync(SURF_EMO_FILE) === true, '分工：surfcore 情绪副本只服务语音');
+
+/* ── 4b. Phase C：派发引擎已搬走，桥接只剩回调与回报 ─────────────────────── */
+check('bridge.js 无 createTaskDispatcher', bridgeSrc.indexOf('createTaskDispatcher') < 0, '引擎主权已移交 dsh-channels');
+check('bridge.js 无 task-dispatch import', bridgeSrc.indexOf("from './task-dispatch.js'") < 0, 'src/task-dispatch.js 已隔离删除');
+check('src/task-dispatch.js 已删除', fs.existsSync(path.join(REPO_ROOT, 'src', 'task-dispatch.js')) === false, 'dsh-channels 版取代');
+check('bridge.js maybeDispatch 走 try-dispatch 回调', bridgeSrc.includes("callChannelsApi('/dispatch', { action: 'try-dispatch'"), 'Phase C 判定链在 dsh-channels');
+check('bridge.js 有绑定开关缓存刷新', bridgeSrc.includes('refreshBindingsCache') ? bridgeSrc.includes('bindingsCache.flags') : false, '60 秒从 GET /dispatch 拉');
+check('bridge.js readChatBinding 缓存优先', bridgeSrc.includes('const cached = bindingsCache.chat;'), 'chat 段数据源随迁');
+check('bridge.js 有 /api/dispatch-report 回报端点', bridgeSrc.includes("'/api/dispatch-report'"), 'QQ 私信只由桥接发');
+check('dsh-channels 新增 lib/task-dispatch.js + lib/dispatch-service.js', fs.existsSync(path.join(REPO_ROOT, 'plugins', 'dsh-channels', 'lib', 'task-dispatch.js')) === true ? (fs.existsSync(path.join(REPO_ROOT, 'plugins', 'dsh-channels', 'lib', 'dispatch-service.js')) === true) : false, 'Phase C 新文件');
 
 /* ── 5. 零跨包依赖 + 双副本等价 ─────────────────────────────────────────── */
 const linkSrc = fs.readFileSync(LINK_FILE, 'utf8');

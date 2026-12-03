@@ -147,21 +147,22 @@ window.__ModuleLoader__.load({
     /**
      * 任务派发卡片（2026-12-03 泛化为全局 + 通道双 scope）。
      *
-     * 为什么卡片在 Channels 页、引擎在 surfcore：QQ 消息是 surfcore 的 bridge 收的，
-     * 派发钩子必须挂在那边；配置仍落在 surfcore 的 config.json
-     * （socialV2.channelBindings.<channel> / socialV2.globalBinding），
-     * 两个插件同一个 DSH web server、同源，前端直接 fetch 即可，不产生跨包 import。
+     * Phase C（2026-12-03 架构独立化）之后引擎与绑定数据都在本插件：
+     * lib/task-dispatch.js（引擎）+ lib/dispatch-service.js（宿主进程内运行时），
+     * 绑定落在 channels.json 顶层 bindings（channelBindings/globalBinding 已从
+     * surfcore config.json 一次性迁移过来）。两张卡都 fetch /dsh-channels/api/dispatch，
+     * 与记忆关联卡 / 情绪卡同源同闸门，不再依赖 SurfCore 控制台。
      *
-     * scope='global'：全局卡（总览页），读写 socialV2.globalBinding，开关字段 enabled，
-     *   开着后 QQ/B站/抖音 三个通道共用这一份绑定，优先级高于各通道自己的绑定。
+     * scope='global'：全局卡（总览页），读写 bindings.global（开关字段 enabled，
+     *   chat 对话工作区 / work 工作工作区），开着后三个通道共用，优先级高于通道绑定。
      * scope='channel'：通道卡（向后兼容保留），读写各自通道的绑定。
      *
-     * **不能用 api() 助手**：它会给路径加 /dsh-channels/api 前缀，
-     * 派发接口在 /dsh-surfcore/api 下。
+     * **能用 api() 助手**：派发接口就在 /dsh-channels/api 下；但为保持与旧版
+     * 相同的调用形状，这里仍然显式 fetch 常量路径。
      */
-    const DISPATCH_API = "/dsh-surfcore/api/dispatch";
+    const DISPATCH_API = "/dsh-channels/api/dispatch";
 
-    /** 打一次派发接口。拿不到 JSON 一律按「SurfCore 不可用」处理，不抛未捕获异常。 */
+    /** 打一次派发接口。拿不到 JSON 一律按「接口不可用」处理，不抛未捕获异常。 */
     async function dispatchRequest(body) {
       let res = null;
       try {
@@ -173,7 +174,7 @@ window.__ModuleLoader__.load({
         }
         res = await fetch(DISPATCH_API, init);
       } catch (error) {
-        return { ok: false, code: "DISPATCH_NETWORK", error: "连不上 SurfCore 控制台", hint: "确认 SurfCore 插件已启用，然后刷新本页" };
+        return { ok: false, code: "DISPATCH_NETWORK", error: "连不上派发接口", hint: "确认 dsh-channels 插件已启用，然后刷新本页" };
       }
       let text = "";
       try { text = await res.text(); } catch { text = ""; }
@@ -183,7 +184,7 @@ window.__ModuleLoader__.load({
       if (typeof data !== "object") badShape = true;
       if (Array.isArray(data)) badShape = true;
       if (badShape) {
-        return { ok: false, code: "DISPATCH_UNAVAILABLE", error: "未检测到 SurfCore 控制台，任务派发不可用", hint: "安装并启用 SurfCore 插件后刷新本页" };
+        return { ok: false, code: "DISPATCH_UNAVAILABLE", error: "任务派发接口不可用", hint: "确认 dsh-channels 插件已启用后刷新本页" };
       }
       if (data.ok !== true) {
         if (!data.error) {
