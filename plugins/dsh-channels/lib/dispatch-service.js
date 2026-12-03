@@ -115,8 +115,11 @@ export async function discoverDshBaseUrl() {
 }
 
 /* ── 浏览器会话 Cookie 铸造（借鉴重写自 surfcore src/dsh-client.js，零跨包 import）──
- * credentials.yaml 不用 YAML 库（本插件没有这个依赖）：宿主写入的这段结构固定，
- * 逐行找键即可；解析失败宁可返回 null 回退 launch token，不发坏 Cookie。 */
+ * 权威实现（src/dsh-client.js:98）用 js-yaml 把凭据文件解析成对象，再按
+ * doc.records['client-connection/browser-session'] 结构化取记录，校验
+ * kind==='grant' 且 payload.version === 1（**数字**，不是字符串 '1'）。
+ * 本插件没有 js-yaml 依赖且禁止跨包 import，故内置一个极简块映射解析器，
+ * 语义对齐 js-yaml.load 的输出形状；解析失败宁可返回 null 回退，不发坏 Cookie。 */
 
 const BROWSER_SESSION_KEY = 'client-connection/browser-session';
 const COOKIE_PREFIX = 'dsh-auth-';
@@ -132,49 +135,126 @@ function resolveDshHome() {
   return DSH_HOME;
 }
 
-/** 从 ~/.dsh/.credentials.yaml 抠 browser-session 签名密钥；结构不符返回 null。 */
+/**
+ * 极简 YAML 块映射解析器（等价于 js-yaml.load 对「纯映射 + 标量」子集的解析结果）。
+ * 只支持 DSH 凭据文件的形状：顶层/嵌套 `key:` 映射 + 行内标量；不支持序列/锚点/多行块，
+ * 遇到这些复杂结构返回 null（宁可回退也不误读）。键支持带引号（含 '/' 的 record id）。
+ * 与权威版 src/dsh-client.js 用 js-yaml 得到的 doc 形状对齐，供 readSessionSecret 结构化取值。
+ */
+/** 字符串是否被引号成对包裹（不用 && / ||，全部嵌套 if）。 */
+function isQuoted(v) {
+  if (v.length < 2) return false;
+  const first = v.charAt(0);
+  if (first !== '"') {
+    if (first !== "'") return false;
+  }
+  const last = v.charAt(v.length - 1);
+  if (last !== first) return false;
+  return true;
+}
+
+function parseSimpleYaml(text) {
+  const rows = [];
+  const lines = String(text).split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i].replace(/\t/g, '  ');
+    const trimmed = raw.trim();
+    if (trimmed === '') continue;
+    if (trimmed.startsWith('#')) continue;
+    // 数组/文档标记/复杂结构不认 → 交给 null 回退（不用 ||）。
+    if (trimmed.startsWith('- ')) return null;
+    if (trimmed.startsWith('---')) return null;
+    if (trimmed.startsWith('&')) return null;
+    if (trimmed.startsWith('*')) return null;
+    const indent = raw.length - raw.trimStart().length;
+    const kv = raw.slice(indent).match(/^("[^"]*"|'[^']*'|[^:]+)\s*:\s*(.*)$/);
+    if (!kv) return null;
+    let key = kv[1].trim();
+    if (isQuoted(key)) key = key.slice(1, -1);
+    let value = kv[2].trim();
+    if (value.indexOf('#') >= 0) {
+      // 去掉行尾注释（值本身带引号时不切）。
+      let quotedValue = false;
+      if (value.startsWith('"')) quotedValue = true;
+      if (value.startsWith("'")) quotedValue = true;
+      if (quotedValue === false) value = value.slice(0, value.indexOf('#')).trim();
+    }
+    rows.push({ indent, key, value });
+  }
+  if (rows.length === 0) return null;
+  const rootIndent = rows[0].indent;
+  let pos = 0;
+  function readMap(parentIndent) {
+    const map = {};
+    while (pos < rows.length) {
+      const row = rows[pos];
+      if (row.indent < parentIndent) break;
+      if (row.indent > parentIndent) return null; // 不该出现的深缩进来历不明
+      pos += 1;
+      if (row.value === '') {
+        let hasChild = false;
+        if (pos < rows.length) {
+          if (rows[pos].indent > row.indent) hasChild = true;
+        }
+        if (hasChild) {
+          map[row.key] = readMap(rows[pos].indent);
+        } else {
+          map[row.key] = null;
+        }
+      } else {
+        map[row.key] = scalar(row.value);
+      }
+    }
+    return map;
+  }
+  function scalar(v) {
+    if (isQuoted(v)) return v.slice(1, -1);
+    if (/^-?\d+$/.test(v)) return Number(v);
+    if (v === 'true') return true;
+    if (v === 'false') return false;
+    if (v === 'null') return null;
+    if (v === '~') return null;
+    return v;
+  }
+  const doc = readMap(rootIndent);
+  if (pos !== rows.length) return null;
+  return doc;
+}
+
+/** 从 ~/.dsh/.credentials.yaml 结构化读取 browser-session 签名密钥；结构不符返回 null。
+ *  与权威版 src/dsh-client.js:readBrowserSessionSecret 等价：
+ *  doc.records['client-connection/browser-session'] → kind==='grant' → payload.version === 1（数字）
+ *  → payload.secret base64url 解码且正好 32 字节。 */
+export function readSessionSecretFromText(text) {
+  try {
+    const doc = parseSimpleYaml(text);
+    if (!doc) return null;
+    const records = doc.records;
+    if (!records) return null;
+    if (typeof records !== 'object') return null;
+    const record = records[BROWSER_SESSION_KEY];
+    if (!record) return null;
+    if (typeof record !== 'object') return null;
+    if (record.kind !== 'grant') return null;
+    const payload = record.payload;
+    if (!payload) return null;
+    if (typeof payload !== 'object') return null;
+    if (payload.version !== 1) return null; // 数字 1，不是字符串 '1'
+    const secret = payload.secret;
+    if (typeof secret !== 'string') return null;
+    if (!/^[A-Za-z0-9_-]+$/.test(secret)) return null;
+    const decoded = Buffer.from(secret.replaceAll('-', '+').replaceAll('_', '/'), 'base64');
+    return decoded.byteLength === SECRET_BYTES ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 从凭据文件读 browser-session 签名密钥；不读/打印明文，任何异常都回退 null。 */
 export function readSessionSecret() {
   try {
     const file = path.join(resolveDshHome(), '.credentials.yaml');
-    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
-    let inRecord = false;
-    let inPayload = false;
-    let versionOk = false;
-    for (const rawLine of lines) {
-      const line = rawLine.replace(/\t/g, '  ');
-      if (line.includes(BROWSER_SESSION_KEY)) {
-        inRecord = true;
-        continue;
-      }
-      if (!inRecord) continue;
-      const indent = line.length - line.trimStart().length;
-      if (line.trim() === '') continue;
-      // 退回到与 record 同级或更浅的键 → 本段结束。
-      if (inPayload && indent === 0) break;
-      const kv = line.match(/^\s*([A-Za-z0-9_-]+)\s*:\s*(\S+)\s*$/);
-      if (!kv) continue;
-      const key = kv[1];
-      const value = kv[2];
-      if (key === 'kind') {
-        if (value !== 'grant') return null;
-        continue;
-      }
-      if (key === 'payload') {
-        inPayload = true;
-        continue;
-      }
-      if (inPayload && key === 'version') {
-        versionOk = value === '1';
-        continue;
-      }
-      if (inPayload && key === 'secret') {
-        if (!versionOk) return null;
-        if (!/^[A-Za-z0-9_-]+$/.test(value)) return null;
-        const decoded = Buffer.from(value.replaceAll('-', '+').replaceAll('_', '/'), 'base64');
-        return decoded.byteLength === SECRET_BYTES ? decoded : null;
-      }
-    }
-    return null;
+    return readSessionSecretFromText(fs.readFileSync(file, 'utf8'));
   } catch {
     return null;
   }
