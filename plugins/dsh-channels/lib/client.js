@@ -1990,21 +1990,7 @@ window.__ModuleLoader__.load({
         }
       }, []);
 
-      // 顶部状态灯优先读 /bootstrap 的实时六项（qq-bridge / bili-scheduler / douyin-behavior），
-      // 它们才有真正的 ok/detail；/doctor 的 channels 结构对不上（灰灯根因），只作兜底。
       const chResult = (name) => {
-        const keyMap = { qq: 'qq-bridge', bili: 'bili-scheduler', douyin: 'douyin-behavior' };
-        const key = keyMap[name];
-        if (boot && boot.items && key) {
-          for (let i = 0; i < boot.items.length; i += 1) {
-            const it = boot.items[i];
-            if (it.key === key) {
-              const detail = String(it.detail === undefined ? '' : it.detail).slice(0, 120);
-              const skipped = detail.indexOf('未开启') >= 0;
-              return { channel: name, ready: it.ok === true || skipped, detail: detail };
-            }
-          }
-        }
         if (!doctor) return null;
         if (!doctor.channels) return null;
         for (let i = 0; i < doctor.channels.length; i += 1) {
