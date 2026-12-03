@@ -831,17 +831,17 @@ window.__ModuleLoader__.load({
 
     // emotion-card:begin
     /**
-     * 「当前情绪」卡片（2026-12-03，语音页签）。
+     * 「当前情绪」卡片（2026-12-03，语音页签；架构独立化 Phase A 后改调本插件端点）。
      *
-     * 数据流：本组件 ⇄ fetch /dsh-surfcore/api/emotion ⇄ surfcore 插件 ⇄ <surfcore>/state/emotion.json。
-     * 桥接回合结束自动写（auto-turn）；这里手动 set / clear（source=manual）。
-     * 语音合成（桥接 synthesizeVoiceText 与 dsh-channels test-tts）读同一份文件决定情绪风格。
+     * 数据流：本组件 ⇄ fetch /dsh-channels/api/emotion ⇄ lib/emotion-state.js
+     * ⇄ ~/.dsh/surfcore/channels-emotion.json（channels.json 同级）。
+     * 桥接回合结束自动写（auto-turn，经 POST /emotion 推给本插件）；这里手动 set / clear
+     * （source=manual）。语音合成（桥接 synthesizeVoiceText 与 dsh-channels test-tts）
+     * 按同一套 mood → 风格 id 映射决定情绪念法。
      *
-     * **不能用 api() 助手**：它给路径加 /dsh-channels/api 前缀；情绪接口在 /dsh-surfcore/api 下
-     * （与 DispatchCard 的 DISPATCH_API 同一模式）。
-     * 降级：surfcore 未装 → 显示「未检测到 SurfCore 控制台」，不白屏。
+     * 保留独立 emotionRequest 助手（带降级文案，不白屏）；走 /dsh-channels/api 同源。
      */
-    const EMOTION_API = "/dsh-surfcore/api/emotion";
+    const EMOTION_API = "/dsh-channels/api/emotion";
 
     async function emotionRequest(body) {
       let res = null;
@@ -998,17 +998,15 @@ window.__ModuleLoader__.load({
 
     // memory-v2-card:begin
     /**
-     * 「记忆关联（dsh-memory-v2）」卡片（2026-12-03，总览页）。
+     * 「记忆关联（dsh-memory-v2）」卡片（2026-12-03，总览页；架构独立化 Phase A 后
+     * 改调本插件端点，功能主权归 dsh-channels）。
      *
-     * 数据流：本组件 ⇄ fetch /dsh-surfcore/api/memory-v2 ⇄ SurfCore 插件 ⇄ 桥接
-     * config.json 的 socialV2.memoryV2 段。开关只写配置；桥接侧在下次重启桥接/DSH
-     * 后才会读到新开关（这里不代重启，界面会说明）。
-     * **不能用 api() 助手**：它给路径加 /dsh-channels/api 前缀；memory-v2 接口在
-     * /dsh-surfcore/api 下（与 EmotionCard 的 EMOTION_API、DispatchCard 同一模式）。
-     * 降级：SurfCore 未装/404 → 显示「未检测到 SurfCore 控制台」，不白屏。
-     * 零跨包依赖：只 fetch，不 import SurfCore 任何模块。
+     * 数据流：本组件 ⇄ fetch /dsh-channels/api/memory-v2 ⇄ lib/memory-v2-link.js
+     * ⇄ dsh-memory-v2 工厂 API。开关存本插件 channels.json 顶层 memoryV2Enabled；
+     * surfcore 桥接经 /memory-v2/context 与 /memory-v2/remember HTTP 回调拿上下文/写记忆。
+     * 保留独立 memoryV2Request 助手（带降级文案，不白屏）；零跨包依赖：只 fetch。
      */
-    const MEMORY_V2_API = "/dsh-surfcore/api/memory-v2";
+    const MEMORY_V2_API = "/dsh-channels/api/memory-v2";
 
     async function memoryV2Request(body) {
       let res = null;
@@ -1076,7 +1074,7 @@ window.__ModuleLoader__.load({
       }
 
       const rows = [];
-      rows.push(h("p", null, "开启后 QQ 聊天会按关键词从 memory-v2 自动召回相关记忆、结合当前心情组织上下文（只挂在系统上下文里，不动你的原话）；人格稳定内容会存进加密关键层，召回时只回键名不回明文。开关保存后，桥接侧在下次重启桥接/DSH 时生效。"));
+      rows.push(h("p", null, "开启后 QQ 聊天会按关键词从 memory-v2 自动召回相关记忆、结合当前心情组织上下文（只挂在系统上下文里，不动你的原话）；人格稳定内容会存进加密关键层，召回时只回键名不回明文。开关保存后，宿主重启时桥接的 HTTP 回调即按新开关生效。"));
       if (status === "loading") {
         rows.push(h("div", { className: "cqw-hint", style: { marginTop: "6px" } }, "读取记忆关联状态中…"));
       }
@@ -1085,7 +1083,7 @@ window.__ModuleLoader__.load({
         if (moduleFound === false) {
           rows.push(h("div", { className: "cqw-msg cqw-warn" }, "⚠ 没找到 dsh-memory-v2 插件模块：就算开着，聊天里也不会注入任何东西（安全降级，不影响正常聊天）。"));
         }
-        rows.push(h(Field, { label: "启用记忆关联", hint: "写入桥接 config.json 的 socialV2.memoryV2.enabled；桥接重启后生效" },
+        rows.push(h(Field, { label: "启用记忆关联", hint: "写入 channels.json 顶层 memoryV2Enabled；宿主重启后桥接回调生效" },
           h(Check, { checked: enabled, onChange: (e) => { void toggleEnabled(e.target.checked); } })));
         if (msg !== null) {
           const cls = msg.kind === "ok" ? "cqw-msg cqw-ok" : "cqw-msg cqw-err";

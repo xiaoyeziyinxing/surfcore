@@ -23,6 +23,12 @@
  *   POST /bili/qr/start   开 B站 扫码会话 → {id, image(base64 png)}（主人闸门）
  *   GET  /bili/qr/poll?id=xxx  轮询扫码状态 pending/scanned/expired/success（主人闸门）
  *   POST /bili/qr/cancel  取消扫码会话（主人闸门）
+ *   GET  /memory-v2       记忆关联状态（enabled + v2 统计，若可读）
+ *   POST /memory-v2       写记忆关联开关（action:set + enabled，存本插件 channels.json）
+ *   POST /memory-v2/context    surfcore 桥接运行时回调：{ text, key, sessionId } → { context }
+ *   POST /memory-v2/remember   surfcore 桥接运行时回调：{ text, mood, intensity, sessionId } → 写 shallow + 心境
+ *   GET  /emotion         当前情绪（读本插件自己的 channels-emotion.json）
+ *   POST /emotion         set/clear（沿用旧 /dsh-surfcore/api/emotion 语义；source 可选 auto-turn）
  *
  * ## 安全
  *
@@ -46,10 +52,14 @@ import * as voice from './voice.js';
 import { envCheck, formatEnvCheck } from './env-check.mjs';
 import { envInstall, formatInstall } from './env-install.mjs';
 import { json, readBody } from './http-guard-lite.js';
-// 情绪状态（2026-12-03）：读 surfcore 的 state/emotion.json（同一份文件，桥接写、这里读）。
-// 读取实现在 lib/voice.js（本包内，零跨包 import）。
+// 情绪状态（2026-12-03 架构独立化 Phase A）：本插件自己的 lib/emotion-state.js，
+// 落盘 ~/.dsh/surfcore/channels-emotion.json（channels.json 同级）。 surfcore 桥接的
+// auto-turn 情绪经 POST /emotion 推进来；语音风格映射与 lib/voice.js 同一套 id。
+// memory-v2 关联（Phase A）：本插件自己的 lib/memory-v2-link.js（借鉴重写，零跨包 import）。
 // B站 扫码：本包内独立模块（lib/ 零跨包 import），与 surfcore 共用同一份凭据文件。
 import { startQrLogin, pollQrLogin, cancelQrLogin, expectedAccount } from './bili-qr-login.mjs';
+import { currentEmotion, recordEmotion, clearEmotion, emotionHistory, moodToStyleId, knownMoods, EMOTION_FILE } from './emotion-state.js';
+import { createMemoryV2Link, defaultV2ModulePath } from './memory-v2-link.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -970,6 +980,258 @@ export function createChannelsApiHandler(guards) {
     });
   }
 
+  /* ── 记忆关联 + 情绪（2026-12-03 架构独立化 Phase A）───────────────────── */
+
+  /** 降级日志（进 DSH 日志 [dsh-channels] 行，失败可见）。 */
+  function linkLog(msg) {
+    try { console.log(`[dsh-channels] ${msg}`); } catch { /* 日志失败不影响主链路 */ }
+  }
+
+  /** 关联层实例：开关变化（channels.json 的 memoryV2Enabled）时重建，其余复用。 */
+  let memoryV2Instance = null;
+  let memoryV2EnabledSeen = null;
+  function memV2() {
+    const cfg = readChannels();
+    const flag = cfg.memoryV2Enabled === true;
+    if (memoryV2Instance === null) {
+      memoryV2EnabledSeen = flag;
+      memoryV2Instance = createMemoryV2Link({ config: cfg, log: linkLog });
+      return memoryV2Instance;
+    }
+    if (flag !== memoryV2EnabledSeen) {
+      memoryV2EnabledSeen = flag;
+      memoryV2Instance = createMemoryV2Link({ config: cfg, log: linkLog });
+    }
+    return memoryV2Instance;
+  }
+
+  /** GET/POST /memory-v2 —— 「记忆关联」卡的读写端点。开关存本插件 channels.json
+   *  顶层 memoryV2Enabled（沿用旧 socialV2.memoryV2.enabled 的语义）。 */
+  async function onMemoryV2(req, res) {
+    if (req.method === 'GET') {
+      if ((await guard(req, res, false)) === false) return;
+      try {
+        const cfg = readChannels();
+        const block = (cfg && typeof cfg.memoryV2 === 'object' && cfg.memoryV2 !== null && !Array.isArray(cfg.memoryV2)) ? cfg.memoryV2 : {};
+        const customPath = typeof block.v2ModulePath === 'string' ? block.v2ModulePath.trim() : '';
+        const modulePath = customPath ? customPath : defaultV2ModulePath();
+        let moduleFound = false;
+        try { moduleFound = fs.existsSync(modulePath); } catch { moduleFound = false; }
+        let stats = null;
+        if (cfg.memoryV2Enabled === true) {
+          try { stats = await memV2().v2Stats(); } catch { stats = null; }
+        }
+        json(res, 200, {
+          ok: true,
+          enabled: cfg.memoryV2Enabled === true,
+          module: maskPathIn(modulePath),
+          moduleFound,
+          v2Stats: stats,
+          note: cfg.memoryV2Enabled === true
+            ? '已开启：宿主重启后桥接回调即可拿到记忆上下文'
+            : '已关闭：开启后聊天会按关键词自动召回 memory-v2 相关记忆',
+        });
+        return;
+      } catch (error) {
+        json(res, 500, { ok: false, code: 'MEMORY_V2_READ', error: `读 memory-v2 配置失败：${String(error ? error.message : error)}`, hint: '检查 channels.json 是否可读，然后重试' });
+        return;
+      }
+    }
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'MEMORY_V2_METHOD', error: '只支持 GET / POST', hint: 'GET 读状态；POST 传 { action: set, enabled: true|false }' });
+      return;
+    }
+    if ((await guard(req, res)) === false) return;
+    let body = {};
+    try {
+      body = JSON.parse((await readBody(req)) || '{}');
+    } catch {
+      json(res, 400, { ok: false, code: 'MEMORY_V2_BODY', error: '请求体不是合法 JSON', hint: 'POST /memory-v2 传 JSON：{ action: set, enabled: true }' });
+      return;
+    }
+    const bodyObj = (body && typeof body === 'object' && !Array.isArray(body)) ? body : {};
+    const action = typeof bodyObj.action === 'string' ? bodyObj.action : '';
+    if (action !== 'set') {
+      json(res, 400, { ok: false, code: 'MEMORY_V2_ACTION', error: `不支持的动作：${action === '' ? '（空）' : action}`, hint: '可用动作：set（传 enabled 布尔）' });
+      return;
+    }
+    if (typeof bodyObj.enabled !== 'boolean') {
+      json(res, 400, { ok: false, code: 'MEMORY_V2_ENABLED', error: 'enabled 必须是布尔', hint: '传 { action: set, enabled: true } 或 false' });
+      return;
+    }
+    try {
+      const current = readChannels();
+      const saved = writeChannels({ ...current, memoryV2Enabled: bodyObj.enabled });
+      if (!saved.ok) {
+        json(res, 500, { ok: false, code: saved.code ? saved.code : 'MEMORY_V2_SET', error: `保存 memory-v2 开关失败：${saved.error ? saved.error : '写 channels.json 失败'}`, hint: saved.hint ? saved.hint : '检查 ~/.dsh/surfcore 目录权限' });
+        return;
+      }
+      // 开启时补跑人格关键层写入（keyGet 判重；失败只进日志，不拦开关保存）。
+      let persona = null;
+      if (bodyObj.enabled === true) {
+        try { persona = await memV2().ensurePersonaKeysOnce({}); } catch { persona = null; }
+      }
+      json(res, 200, {
+        ok: true,
+        enabled: bodyObj.enabled,
+        persona,
+        note: bodyObj.enabled
+          ? '已开启：宿主重启后桥接回调即可拿到记忆上下文；人格稳定内容已尝试写入加密关键层'
+          : '已关闭：桥接回调拿不到记忆上下文（安全降级，不影响正常聊天）',
+      });
+      return;
+    } catch (error) {
+      json(res, 500, { ok: false, code: 'MEMORY_V2_SET', error: `保存 memory-v2 开关失败：${String(error ? error.message : error)}`, hint: '检查 ~/.dsh/surfcore 目录权限，然后重试' });
+      return;
+    }
+  }
+
+  /** POST /memory-v2/context —— surfcore 桥接运行时回调（鉴权同其他端点）。
+   *  返回 { ok, context }：context 为要注入的上下文块字符串；关闭/空文本/召回空都给 ''。 */
+  async function onMemoryV2Context(req, res) {
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'MEMORY_V2_CONTEXT_METHOD', error: '只支持 POST', hint: 'POST /memory-v2/context 传 JSON：{ text, key, sessionId }' });
+      return;
+    }
+    if ((await guard(req, res)) === false) return;
+    let body = {};
+    try {
+      body = JSON.parse((await readBody(req)) || '{}');
+    } catch {
+      json(res, 400, { ok: false, code: 'MEMORY_V2_CONTEXT_BODY', error: '请求体不是合法 JSON', hint: 'POST /memory-v2/context 传 JSON：{ text, key, sessionId }' });
+      return;
+    }
+    const text = typeof body.text === 'string' ? body.text : '';
+    if (!text.trim()) {
+      json(res, 200, { ok: true, context: '', reason: 'empty-text' });
+      return;
+    }
+    const inst = memV2();
+    if (inst.enabled !== true) {
+      json(res, 200, { ok: true, context: '', enabled: false, reason: 'disabled' });
+      return;
+    }
+    try {
+      // 人格关键层：宿主进程内只补跑一次（keyGet 判重）；失败不影响本次上下文。
+      try { await inst.ensurePersonaKeysOnce({}); } catch { /* 降级不拦上下文 */ }
+      const context = await inst.buildContext({ text, key: typeof body.key === 'string' ? body.key : '', sessionId: typeof body.sessionId === 'string' ? body.sessionId : '' });
+      json(res, 200, { ok: true, context, enabled: true });
+      return;
+    } catch (error) {
+      // 召回失败对桥接表现为「无上下文」，但日志要留下原因（失败可见）。
+      linkLog(`⚠️ /memory-v2/context 召回失败，返回空上下文：${String(error ? error.message : error).slice(0, 160)}`);
+      json(res, 200, { ok: true, context: '', enabled: true, reason: 'recall-failed' });
+      return;
+    }
+  }
+
+  /** POST /memory-v2/remember —— surfcore 桥接运行时回调：写 emotional/shallow + 心境层。
+   *  返回 { ok, saved }：节流 / 关闭 / 敏感词 / 空文本都是 saved=false（不是错误）。 */
+  async function onMemoryV2Remember(req, res) {
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'MEMORY_V2_REMEMBER_METHOD', error: '只支持 POST', hint: 'POST /memory-v2/remember 传 JSON：{ text, mood, intensity, sessionId }' });
+      return;
+    }
+    if ((await guard(req, res)) === false) return;
+    let body = {};
+    try {
+      body = JSON.parse((await readBody(req)) || '{}');
+    } catch {
+      json(res, 400, { ok: false, code: 'MEMORY_V2_REMEMBER_BODY', error: '请求体不是合法 JSON', hint: 'POST /memory-v2/remember 传 JSON：{ text, mood, intensity, sessionId }' });
+      return;
+    }
+    const text = typeof body.text === 'string' ? body.text : '';
+    if (!text.trim()) {
+      json(res, 200, { ok: true, saved: false, reason: 'empty-text' });
+      return;
+    }
+    const inst = memV2();
+    if (inst.enabled !== true) {
+      json(res, 200, { ok: true, saved: false, reason: 'disabled' });
+      return;
+    }
+    try {
+      const saved = await inst.rememberChat({
+        text,
+        mood: body.mood,
+        intensity: body.intensity,
+        sessionId: typeof body.sessionId === 'string' ? body.sessionId : '',
+      });
+      json(res, 200, { ok: true, saved: saved === true });
+      return;
+    } catch (error) {
+      linkLog(`⚠️ /memory-v2/remember 写入失败：${String(error ? error.message : error).slice(0, 160)}`);
+      json(res, 200, { ok: true, saved: false, reason: 'write-failed' });
+      return;
+    }
+  }
+
+  /** GET/POST /emotion —— 「当前情绪」卡的读写端点（数据在本插件 channels-emotion.json）。
+   *  POST 语义沿用旧 /dsh-surfcore/api/emotion：action set / clear；额外接受 source
+   *  （桥接 auto-turn 推送传 source: auto-turn，设置页不传按 manual 处理）。 */
+  async function onEmotion(req, res) {
+    if (req.method === 'GET') {
+      if ((await guard(req, res, false)) === false) return;
+      try {
+        const cur = currentEmotion();
+        // 只回 styleId（不返回 instructions 文案）：风格表在本包 lib/voice.js，前端自己查文案。
+        const styleId = cur ? moodToStyleId(cur.mood) : '';
+        json(res, 200, {
+          ok: true,
+          current: cur,
+          history: emotionHistory(10),
+          knownMoods: knownMoods(),
+          styleId,
+          file: maskPathIn(EMOTION_FILE),
+        });
+        return;
+      } catch (error) {
+        json(res, 500, { ok: false, code: 'EMOTION_READ', error: `读情绪状态失败：${String(error ? error.message : error)}`, hint: '看 DSH 日志 [dsh-channels] 行；不影响语音功能本体' });
+        return;
+      }
+    }
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'EMOTION_METHOD', error: '只支持 GET / POST', hint: 'GET 读当前情绪；POST set/clear' });
+      return;
+    }
+    if ((await guard(req, res)) === false) return;
+    let body = {};
+    try {
+      body = JSON.parse((await readBody(req)) || '{}');
+    } catch {
+      json(res, 400, { ok: false, code: 'EMOTION_BODY', error: '请求体不是合法 JSON', hint: 'POST /emotion 传 JSON：{ action: set, mood } 或 { action: clear }' });
+      return;
+    }
+    const action = typeof body.action === 'string' ? body.action : '';
+    if (action === 'clear') {
+      try {
+        clearEmotion();
+        json(res, 200, { ok: true, action, note: '已清空当前情绪，恢复自动跟随（下次 AI 回复结束会重新推断）' });
+        return;
+      } catch (error) {
+        json(res, 500, { ok: false, code: 'EMOTION_CLEAR', error: `清空失败：${String(error ? error.message : error)}`, hint: '检查 channels-emotion.json 所在目录的写权限' });
+        return;
+      }
+    }
+    if (action !== 'set') {
+      json(res, 400, { ok: false, code: 'EMOTION_ACTION', error: `不支持的动作：${action === '' ? '（空）' : action}`, hint: '可用动作：set / clear' });
+      return;
+    }
+    try {
+      const r = recordEmotion({
+        mood: body.mood,
+        intensity: body.intensity,
+        text: body.text,
+        source: body.source === 'auto-turn' ? 'auto-turn' : 'manual',
+      });
+      json(res, 200, { ok: true, action, current: r.entry });
+      return;
+    } catch (error) {
+      json(res, 400, { ok: false, code: error && error.code ? error.code : 'EMOTION_SET', error: `设置失败：${String(error ? error.message : error)}`, hint: 'mood 是中文情绪词（如 开心 / 疲惫 / 傲娇）；intensity 0~1 可选' });
+      return;
+    }
+  }
+
   /* ── 总路由 ─────────────────────────────────────────────────── */
   return async function handler(req, res) {
     let url;
@@ -1007,7 +1269,11 @@ export function createChannelsApiHandler(guards) {
       if (pathname === '/voice/test-send') { await onVoiceTestSend(req, res); return; }
       if (pathname === '/env-check') { await onEnvCheck(req, res); return; }
       if (pathname === '/env-install') { await onEnvInstall(req, res); return; }
-      json(res, 404, { ok: false, code: 'UNKNOWN_API', error: `未知接口：${pathname}`, hint: 'config / doctor / setup / test-send / voice / voice/test-tts / voice/test-send / env-check / env-install' });
+      if (pathname === '/memory-v2') { await onMemoryV2(req, res); return; }
+      if (pathname === '/memory-v2/context') { await onMemoryV2Context(req, res); return; }
+      if (pathname === '/memory-v2/remember') { await onMemoryV2Remember(req, res); return; }
+      if (pathname === '/emotion') { await onEmotion(req, res); return; }
+      json(res, 404, { ok: false, code: 'UNKNOWN_API', error: `未知接口：${pathname}`, hint: 'config / doctor / setup / test-send / voice / voice/test-tts / voice/test-send / env-check / env-install / memory-v2 / memory-v2/context / memory-v2/remember / emotion' });
     } catch (error) {
       try { json(res, 500, { ok: false, code: 'API_THREW', error: String(error ? error.message : error), hint: '看 DSH 日志里 [dsh-channels] 行' }); } catch { /* socket 已断 */ }
     }

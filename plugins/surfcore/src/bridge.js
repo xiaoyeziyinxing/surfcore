@@ -37,7 +37,9 @@ import { ImportError } from './voice-pack-import.js';
 import { discoverSnowLumaConnection, persistSnowLumaEndpoint, persistToken } from './snowluma-conn.js';
 import { synthesizeToFile } from './voice-tts.js';
 import { currentEmotion, moodToStyleId, recordEmotion, autoEmotionFromText } from './emotion-state.js';
-import { createMemoryV2Bridge } from './memory-v2-bridge.js';
+// 旧关联桥的 import 已随架构独立化 Phase B 移除（2026-12-03）：关联逻辑整体搬进
+// dsh-channels 插件（lib/memory-v2-link.js），桥接经 HTTP 回调（见 main 里 callChannelsApi）。
+// emotion-state.js 保留：语音链路高频读的轻量情绪副本（state/emotion.json），仅语音用。
 import { resolveFfmpeg } from './voice-core.js';
 import { classifyVoiceError, pickFallbackRoute } from './voice-diagnostics.js';
 import { hardenDir, manualDirCommand } from './state-acl.mjs';
@@ -2160,20 +2162,41 @@ async function main() {
   acquireLock();
   loadState();
 
-  // memory-v2 关联（2026-12-03）：默认关闭，配置开启才接。任何失败都降级为空。
-  const memoryV2 = createMemoryV2Bridge({ config: cfg, log });
-  if (memoryV2.enabled) {
+  // ── memory-v2 关联（2026-12-03 架构独立化 Phase B）────────────────────────
+  // 功能主权已搬进 dsh-channels 插件（lib/memory-v2-link.js + client-api 端点）：
+  // 开关存 channels.json 顶层 memoryV2Enabled；桥接只做 HTTP 回调，不再持有任何
+  // 关联逻辑。失败一律降级为空（上下文不注入 / 记忆不写），绝不影响 QQ 主链路。
+  // 语音例外见文件头 import 注释（emotion-state 副本只服务语音风格映射）。
+
+  /**
+   * 调 dsh-channels 的设置页 API（同机 DSH web server，回环）。
+   * 鉴权复用 api（NodeApiClient）的 DSH 会话 cookie（_doFetchWithAuth：铸造/
+   * launch token 两条路 + 401 自动重试）。2 秒超时；任何失败返回 null，调用方降级。
+   * @param {string} path 形如 '/memory-v2/context'（自动加 /dsh-channels/api 前缀）
+   * @param {object|null} body POST JSON 体；传 null 发 GET
+   * @returns {Promise<object|null>} 解析出的 JSON；失败/超时/非 2xx → null
+   */
+  async function callChannelsApi(path, body) {
     try {
-      let personaText = '';
-      try { personaText = readPersonaLayerText('core'); } catch { /* 读不到就空着，ensurePersonaKeys 会自己兜底 */ }
-      let characterId = '';
-      try {
-        const curCharacter = readCurrentCharacter();
-        if (curCharacter) characterId = curCharacter.id;
-      } catch { /* 没有角色系统就空着 */ }
-      await memoryV2.ensurePersonaKeys({ personaText, characterId });
-    } catch (memoryV2Error) {
-      log(`⚠️ memory-v2 人格关键层初始化失败，已降级：${memoryV2Error?.message ?? memoryV2Error}`);
+      const base = String(cfg.dsh.baseUrl ? cfg.dsh.baseUrl : '').replace(/\/+$/, '');
+      if (!base) return null;
+      const init = {
+        method: body === null ? 'GET' : 'POST',
+        headers: { accept: 'application/json' },
+        signal: AbortSignal.timeout(2000),
+      };
+      if (body !== null) {
+        init.headers['content-type'] = 'application/json';
+        init.body = JSON.stringify(body);
+      }
+      const res = await api._doFetchWithAuth(`${base}/dsh-channels/api${path}`, init, false);
+      if (!res || !res.ok) return null;
+      const text = await res.text();
+      if (!text) return null;
+      return JSON.parse(text);
+    } catch (error) {
+      log(`⚠️ dsh-channels 回调 ${path} 失败，已降级：${String(error?.message ?? error).slice(0, 160)}`);
+      return null;
     }
   }
 
@@ -14998,10 +15021,11 @@ let dispatchTimer = null;
         log(`[reserved2] 本轮合并 ${mergedMedia.length} 个图片/表情，随文同批送达 ${key}`);
       }
     }
-    // memory-v2 关联（2026-12-03）：按本轮消息关键词自动召回相关记忆，结合当前心情
-    // 组成上下文块，挂在黑话表之后（仍在「非主人发言」标记内）。关闭/失败/无候选时
-    // 返回空串，不塞空块，绝不影响投递。
-    const memoryBlock = await memoryV2.buildContext({ text: promptText, key, sessionId });
+    // memory-v2 关联（2026-12-03 Phase B）：经 HTTP 回调 dsh-channels /memory-v2/context
+    // 召回相关记忆（含当前心情），挂在黑话表之后（仍在「非主人发言」标记内）。
+    // 关闭/失败/无候选时给空串，不塞空块，绝不影响投递。
+    const memoryV2Reply = await callChannelsApi('/memory-v2/context', { text: promptText, key, sessionId });
+    const memoryBlock = memoryV2Reply !== null && typeof memoryV2Reply.context === 'string' ? memoryV2Reply.context : '';
     let content = [{ type: 'text', text: withAlignmentContext(key, withSlangContext(promptText, key, memoryBlock)) }];
     if (Array.isArray(opts.media) && opts.media.length > 0) {
       const imageParts = await resolveMediaList(opts.media);
@@ -18892,8 +18916,10 @@ let dispatchTimer = null;
       }
       throw error;
     }
-    // memory-v2 关联（2026-12-03）：同 deliverPromptNow，召回块挂在黑话表之后。
-    const memoryBlock = await memoryV2.buildContext({ text: promptText, key, sessionId });
+    // memory-v2 关联（2026-12-03 Phase B）：同 deliverPromptNow，经 HTTP 回调召回，
+    // 召回块挂在黑话表之后；失败给空串（不注入）。
+    const memoryV2Reply = await callChannelsApi('/memory-v2/context', { text: promptText, key, sessionId });
+    const memoryBlock = memoryV2Reply !== null && typeof memoryV2Reply.context === 'string' ? memoryV2Reply.context : '';
     let content = [{ type: 'text', text: withAlignmentContext(key, withSlangContext(promptText, key, memoryBlock)) }];
     if (Array.isArray(mediaList) && mediaList.length > 0) {
       const imageParts = await resolveMediaList(mediaList);
@@ -19590,9 +19616,12 @@ let dispatchTimer = null;
                 try {
                   const emo = autoEmotionFromText(plain);
                   recordEmotion({ mood: emo.mood, intensity: emo.intensity, text: plain.slice(0, 60), source: 'auto-turn' });
-                  // memory-v2 关联（2026-12-03）：本回合回复写入 emotional/shallow + 心境层，
-                  // 同一会话 60 秒节流；关闭/失败都只静默降级，不影响发送。
-                  await memoryV2.rememberChat({ text: plain, mood: emo.mood, intensity: emo.intensity, sessionId: frame.sessionId, key });
+                  // memory-v2 关联（2026-12-03 Phase B）：写 emotional/shallow + 心境层、推
+                  // auto-turn 情绪，都走 dsh-channels HTTP 回调（节流/开关在那一侧）。
+                  // 不 await：不让回调往返（最多 2s×2）拖慢本回合发送；callChannelsApi
+                  // 内部已捕获并记日志，失败只是不写记忆/不推情绪。
+                  void callChannelsApi('/emotion', { action: 'set', mood: emo.mood, intensity: emo.intensity, text: plain.slice(0, 60), source: 'auto-turn' });
+                  void callChannelsApi('/memory-v2/remember', { text: plain, mood: emo.mood, intensity: emo.intensity, sessionId: frame.sessionId });
                 } catch (emoError) {
                   log(`⚠️ 情绪自动记录失败：${emoError?.message ?? emoError}`);
                 }
