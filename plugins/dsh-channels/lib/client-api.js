@@ -1814,7 +1814,10 @@ export function createChannelsApiHandler(guards) {
   /** GET /bootstrap → 运行时状态；POST /bootstrap → start-all / status（主人闸门） */
   async function onBootstrap(req, res) {
     if (req.method === 'GET') {
-      json(res, 200, getBootstrap(linkLog).snapshot());
+      // GET 实时重探：每次打开设置页/刷新状态都看到当前真实状态，而非启动早期的旧失败。
+      // startAll 逐项重跑、单项失败不影响其他、detail 不泄密；只读语义不变（探测不写配置）。
+      const fresh = await getBootstrap(linkLog).startAll();
+      json(res, 200, fresh);
       return;
     }
     if (req.method !== 'POST') {

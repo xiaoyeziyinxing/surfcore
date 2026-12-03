@@ -10,6 +10,8 @@
  *   5. 恢复成功后 failCount 清零
  *   6. runtimeStatus 摘要不含凭据（token/cookie 不出现）
  *   7. 静态：bootstrap/supervisor 无 && || ??；路由与前端卡已注册
+ *   8. GET /bootstrap 实时重探：GET 分支调 startAll()，不再返回旧 snapshot()
+ *   9. supervisor 瞬时 service-unavailable/unavailable/gateway 错误不计连败
  *
  * 全程隔离 env + 假 store，不连 DSH、不碰真实 ~/.dsh。
  */
@@ -162,6 +164,43 @@ console.log('组 2c：QQ 桥已连时只探活、不重连（防每分钟双 WS�
   check('每次都调 probe() 探活', qqFn.includes('await bridge.probe()'));
 }
 
+console.log('组 2d：瞬时 service-unavailable 错误不计入连败');
+{
+  const cfg = { supervisor: { enabled: false, intervalMs: 60000, autoStartOnBoot: false } };
+  const store = { readChannels: () => cfg, writeChannels: () => ({ ok: true }) };
+  const transientSup = createSupervisor({
+    bootstrap: { order: ['dsh'] },
+    store,
+    log: () => {},
+    now: () => 200000,
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {},
+    setTimeout: () => ({ unref() {} }),
+    clearTimeout: () => {},
+  });
+  const cases = [
+    'session/list failed: gateway/service-unavailable: sessionController is unavailable',
+    'SESSION CONTROLLER UNAVAILABLE',
+    'gateway timeout',
+  ];
+  for (let i = 0; i < cases.length; i += 1) {
+    transientSup.markFailure('dsh', cases[i]);
+    const st = transientSup.view().statuses.dsh;
+    check(`瞬时错误 ${i + 1} failCount 不增`, st.failCount === 0, `failCount=${st.failCount}`);
+    check(`瞬时错误 ${i + 1} autoStopped=false`, st.autoStopped === false);
+    check(`瞬时错误 ${i + 1} lastError 已记录`, st.lastError.length > 0, st.lastError);
+  }
+  transientSup.markFailure('dsh', '真失败：cookie 已过期');
+  let real = transientSup.view().statuses.dsh;
+  check('真失败 failCount 仍从 0 起算为 1', real.failCount === 1, `failCount=${real.failCount}`);
+  transientSup.markFailure('dsh', '真失败 2');
+  real = transientSup.view().statuses.dsh;
+  const secondRealOk = real.failCount === 2;
+  if (real.autoStopped !== false) secondRealOk = false;
+  check('第二次真失败 failCount=2、仍未停', secondRealOk);
+  transientSup.dispose();
+}
+
 console.log('组 3：静态断言（路由 / 前端卡 / 编码约定）');
 const bootSrc = fs.readFileSync(path.join(LIB, 'bootstrap.js'), 'utf8');
 const supSrc = fs.readFileSync(path.join(LIB, 'supervisor.js'), 'utf8');
@@ -177,6 +216,11 @@ for (const [label, src] of [['bootstrap.js', bootSrc], ['supervisor.js', supSrc]
   check(`${label} 无 && / || / ??`, ops.length === 0, ops.slice(0, 2).join(' | '));
 }
 check('client-api 注册 /bootstrap 路由', apiSrc.includes("pathname === '/bootstrap'"));
+// GET /bootstrap 实时重探：从 onBootstrap 函数体里切出 GET 分支，钉住它调 startAll() 而非旧 snapshot()。
+const bootstrapFn = apiSrc.slice(apiSrc.indexOf('async function onBootstrap'), apiSrc.indexOf('async function onSupervisor'));
+const getBranch = bootstrapFn.slice(0, bootstrapFn.indexOf("if (req.method !== 'POST')"));
+check('GET /bootstrap 分支调 startAll() 实时重探', getBranch.indexOf('.startAll()') >= 0, getBranch.replace(/\s+/g, ' ').slice(0, 220));
+check('GET /bootstrap 不再只返回旧 snapshot()', getBranch.indexOf('.snapshot()') < 0);
 check('client-api 注册 /supervisor 路由', apiSrc.includes("pathname === '/supervisor'"));
 check('client-api 有 start-all / check-now 动作', apiSrc.includes("'start-all'") && apiSrc.includes("'check-now'"));
 check('client.js 有 BootstrapCard 且挂总览', clientSrc.includes('function BootstrapCard()') && clientSrc.indexOf('h(BootstrapCard)') > clientSrc.indexOf('tab === "overview"'));

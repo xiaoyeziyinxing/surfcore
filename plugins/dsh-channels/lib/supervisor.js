@@ -145,12 +145,24 @@ export function createSupervisor(opts) {
     return status[name];
   }
 
+  /** 启动窗口期的瞬时错误：只记 lastError/lastCheck，不计入连败，保持重试。 */
+  function isTransientUnavailable(text) {
+    const lower = String(text ? text : '').toLowerCase();
+    if (lower.indexOf('service-unavailable') >= 0) return true;
+    if (lower.indexOf('unavailable') >= 0) return true;
+    if (lower.indexOf('gateway') >= 0) return true;
+    return false;
+  }
+
   function markFailure(name, detail) {
     const one = ensure(name);
-    one.failCount += 1;
+    const message = redact(String(detail ? detail : '')).slice(0, 160);
+    // 瞬时的「服务未就绪」不算真失败：只记状态与错误文案，failCount 不增，避免启动窗口期 3 连败卡死。
+    const transient = isTransientUnavailable(message);
+    if (transient !== true) one.failCount += 1;
     one.ok = false;
     one.lastCheck = nowIso();
-    one.lastError = redact(String(detail ? detail : '')).slice(0, 160);
+    one.lastError = message;
     one.detail = one.lastError;
     if (one.failCount >= MAX_FAILS) {
       one.autoStopped = true;
