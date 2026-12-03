@@ -214,19 +214,30 @@ check('桥接 readChatBinding 缓存优先（chat 段数据源随迁）', bridge
 check('桥接有 /api/dispatch-report 回报端点', bridgeSrc.includes("'/api/dispatch-report'"), 'sendToQQ 只在桥接进程');
 check('派发运行时由 host.js 启动', engineHost.includes('getDispatchService(plog)') ? engineHost.includes('svc.start()') : false, '宿主进程内 60 秒 poll');
 
-// ── 9. 卡片有工作区下拉 + 会话下拉（两个子区块 + 通道卡）──────────────────
+// ── 9. 卡片有工作区下拉 + 会话下拉（2026-12-03 级联下拉改造）───────────────
+// 说明：级联改造后，清单数据源从 GET /dispatch 的 r.sessions 改为独立只读端点
+// GET /sessions-list 的 r.items（对应断言「会话下拉选项来自服务端清单」）；会话项
+// 只带 sessionId/title/cwd，没有 updatedAt，标签去掉时间（对应「会话项显示」断言）；
+// 选中会话时 cwd 由共用组件 WorkspaceSessionPicker 查清单后回传，卡片不再自己
+// 遍历 sessions 找 picked，故 patch.workspacePath = cwd（对应「选中会话会写」断言）。
+// 这三条旧断言钉住的是被替换的实现结构，按新口径同步更新，行为契约不变。
 const selectCount = countOf(cardCode, 'h("select"');
 check('卡片有下拉框（工作区 + 会话）', selectCount >= 2, `h("select") 命中 ${selectCount} 次`);
+check('共用级联组件 WorkspaceSessionPicker 存在', cardCode.includes('function WorkspaceSessionPicker('), '两张卡共用一个组件');
+check('两张卡都挂了级联组件（>=2 处）', countOf(cardCode, 'h(WorkspaceSessionPicker,') >= 2, '全局卡两段 + 通道卡');
 check('工作区下拉选项来自服务端清单', cardCode.includes('workspaceOptions') ? cardCode.includes('dispatchWorkspaces(r.workspaces)') : false, 'workspaces');
-check('会话下拉选项来自服务端清单', cardCode.includes('sessionOptions') ? cardCode.includes('dispatchSessions(r.sessions)') : false, 'sessions');
+check('会话下拉选项来自只读清单端点（r.items）', cardCode.includes('sessionOptions') ? cardCode.includes('dispatchSessions(r.items)') : false, 'sessions-list');
+check('会话清单端点路径正确', cardCode.includes('const SESSIONS_LIST_API = "/dsh-channels/api/sessions-list"'), '只读 GET');
+check('未选工作区时不渲染会话区块', cardCode.includes('const sessionVisible = currentPath !== ""') ? cardCode.includes('sessionVisible ? h(Field, { label: "绑定会话"') : false, '级联隐藏');
+check('有「刷新列表」按钮重拉清单', cardCode.includes('刷新列表'), 'DSH 刚起清单为空时用');
 check('工作区下拉含「自动创建」项', cardCode.includes('自动创建（state/dispatch/'), '第一项');
 check('chat 区块第一项是「不绑定（聊天维持现状）」', cardCode.includes('不绑定（聊天维持现状）'), 'chat 首项');
 check('工作区下拉含「手动填写路径」项', cardCode.includes('手动填写路径'), '最后一项');
 check('会话下拉含「自动新建会话」项', cardCode.includes('自动新建会话'), '第一项');
 check('会话下拉含「不绑定会话」项', cardCode.includes('不绑定会话'), '第二项');
 check('会话按当前工作区过滤（宽松路径比较）', cardCode.includes('dispatchPathKey(one.cwd) === dispatchPathKey(currentPath)'), 'cwd 匹配');
-check('会话项显示 标题·时间·短码', cardCode.includes('one.title + " · " + dispatchTimeLabel(one.updatedAt) + " · " + one.sessionId.slice(-8)'), '标签格式');
-check('选中会话会写 sessionId + 工作区', cardCode.includes('const patch = { sessionId: value };') ? cardCode.includes('patch.workspacePath = picked.cwd') : false, 'set-binding');
+check('会话项显示 标题·短码（新端点无 updatedAt）', cardCode.includes('one.title + " · " + one.sessionId.slice(-8)'), '标签格式');
+check('选中会话会写 sessionId + 工作区（cwd 由级联组件回传）', cardCode.includes('const patch = { sessionId: value };') ? cardCode.includes('patch.workspacePath = cwd') : false, 'set-binding');
 
 // ── 10. GET 返回 workspaces / sessions / tasks ───────────────────────────
 check('GET 返回 workspaces', handlerRegion.includes('workspaces: dispatchWorkspacesFrom(items)'), 'workspaces');
@@ -237,6 +248,15 @@ check('清单来自 session/list（dispatch-service）', dispatchService.include
 check('工作区由会话 cwd 去重聚合', handlerRegion.includes('dispatchSessionCwd(item)') ? handlerRegion.includes('sessionCount') : false, 'cwd 去重');
 check('会话按 updatedAt 倒序且限量', handlerRegion.includes('out.sort((a, b) => b.updatedAt - a.updatedAt)') ? handlerRegion.includes('DISPATCH_SESSION_LIMIT') : false, '倒序 + 300 条上限');
 check('清单读不到时不炸（回空数组 + listError）', handlerRegion.includes('listError'), 'listError');
+
+// ── 10b. 新增只读端点 GET /sessions-list（2026-12-03 级联下拉）────────────
+check('注册 /sessions-list 路由', channelsApi.includes("pathname === '/sessions-list'"), 'GET 只读端点');
+check('新端点复用 dispatch-service 的 listSessions（只调用不改）', channelsApi.includes('const listed = await svc.listSessions();'), 'listSessions');
+check('新端点回 ok/items/workspaces', channelsApi.includes('json(res, 200, { ok: true, items, workspaces });'), '约定响应体');
+check('DSH 不可用时回 ok:false + error + hint（不崩）', channelsApi.includes("code: 'SESSIONS_LIST_DSH'") ? channelsApi.includes('SESSIONS_LIST_FAILED') : false, '结构化降级');
+check('新端点 GET 不过写闸门（无 guard）', region(channelsApi, 'async function onSessionsList', '/* ── 总路由').includes('guard(') === false, '口径同 /bootstrap、/supervisor');
+check('工作区 title 取最后一个路径段', region(channelsApi, 'async function onSessionsList', '/* ── 总路由').includes('const parts = one.path.split(/[\\\\/]+/)'), '短标签');
+check('新端点不回显凭据', ['accessToken', 'cookie', 'password'].every((w) => region(channelsApi, 'async function onSessionsList', '/* ── 总路由').toLowerCase().includes(w) === false), '无 token/cookie');
 
 // ── 11. 引擎侧对齐 ──────────────────────────────────────────────────────
 check('引擎按 cwd 建会话（主人挑的工作区）', engineDispatch.includes('cwd: workspacePath'), 'sessions.create({ cwd })');

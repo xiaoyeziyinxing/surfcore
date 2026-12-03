@@ -680,14 +680,117 @@ function defaultLog(msg) {
   try { console.log(`[dsh-channels] ${msg}`); } catch { /* 日志失败不影响主链路 */ }
 }
 
-async function createDispatchService(log) {
+/**
+ * 创建派发服务。opts 可注入（仅冒烟用）：
+ *   { discoverImpl, fetchImpl, secret, now }
+ * 默认 discoverImpl = discoverDshBaseUrl，now = Date.now。
+ * getDispatchService(log) 签名不变，仍按默认参数创建单例。
+ */
+export async function createDispatchService(log, opts) {
+  let o = {};
+  if (typeof opts === 'object') {
+    if (opts !== null) o = opts;
+  }
+  const discoverImpl = typeof o.discoverImpl === 'function' ? o.discoverImpl : discoverDshBaseUrl;
+  const fetchImpl = typeof o.fetchImpl === 'function' ? o.fetchImpl : undefined;
+  const injectedSecret = Buffer.isBuffer(o.secret) ? o.secret : undefined;
+  const now = typeof o.now === 'function' ? o.now : Date.now;
+  const DISCOVER_RETRY_MS = 60 * 1000;
+  const PLACEHOLDER_BASE = 'http://127.0.0.1:0';
+
   ensureBindingsMigrated(log);
 
-  const baseUrl = await discoverDshBaseUrl();
-  if (!baseUrl) {
-    log('[派发] 未发现正在运行的 DSH（回环探测为空）：引擎仍创建，宿主调用会失败并留日志');
+  const initialBase = await discoverImpl();
+  if (!initialBase) {
+    log('[派发] 未发现正在运行的 DSH（回环探测为空）：客户端以占位地址创建，后续调用自动重发现');
   }
-  const client = createDshClient({ baseUrl: baseUrl === null ? 'http://127.0.0.1:0' : baseUrl });
+
+  function buildClient(base) {
+    return createDshClient({ baseUrl: base, fetchImpl: fetchImpl, secret: injectedSecret });
+  }
+
+  let activeBase = initialBase === null ? PLACEHOLDER_BASE : initialBase;
+  let activeClient = buildClient(activeBase);
+  let lastDiscoverFailAt = 0;
+
+  /* selfheal:begin — 可重建的委托壳：占位客户端在 DSH 就绪后自愈，不永久 fetch failed */
+  function isPlaceholder(base) {
+    if (base === null) return true;
+    if (base === '') return true;
+    if (base === PLACEHOLDER_BASE) return true;
+    return false;
+  }
+
+  /** 需要时重发现 DSH 地址并整只重建客户端。
+   *  force=true：activeBase 是真实地址但连接失败，也允许尝试（callUnary 失败路径调）。
+   *  防抖对两种路径一视同仁：上次发现失败后 60 秒内不再全量扫端口。 */
+  async function rediscoverIfNeeded(force) {
+    if (isPlaceholder(activeBase) === false) {
+      if (force !== true) return false;
+    }
+    const at = now();
+    if (lastDiscoverFailAt > 0) {
+      const since = at - lastDiscoverFailAt;
+      if (since < DISCOVER_RETRY_MS) return false;
+    }
+    let found = null;
+    try {
+      found = await discoverImpl();
+    } catch {
+      found = null;
+    }
+    if (found) {
+      activeBase = found;
+      activeClient = buildClient(found);
+      lastDiscoverFailAt = 0;
+      log(`[派发] DSH 地址重发现成功：客户端已切换到 ${found}`);
+      return true;
+    }
+    activeBase = null;
+    lastDiscoverFailAt = at;
+    log('[派发] DSH 地址重发现失败：保留占位客户端，60 秒后重试（不阻塞调用方）');
+    return false;
+  }
+
+  function isConnectionFailure(message) {
+    if (message.indexOf('fetch failed') >= 0) return true;
+    if (message.indexOf('HTTP 0') >= 0) return true;
+    if (message.indexOf('HTTP 5') >= 0) return true;
+    return false;
+  }
+
+  /** 所有宿主调用走这里：每次先按需重发现，连接类失败再强制重发现并重试一次。 */
+  async function callUnary(method, payload) {
+    await rediscoverIfNeeded(false);
+    try {
+      return await activeClient.callUnary(method, payload);
+    } catch (error) {
+      const message = String(error === undefined ? '' : (error.message === undefined ? error : error.message));
+      if (isConnectionFailure(message) === false) throw error;
+      activeBase = null; // 下次调用重试 discover（受 60 秒防抖约束）
+      const healed = await rediscoverIfNeeded(true);
+      if (healed === false) throw error;
+      return activeClient.callUnary(method, payload);
+    }
+  }
+
+  const api = {
+    callUnary,
+    workspace: {
+      create: (payload) => callUnary('workspace/create', payload),
+      rename: (payload) => callUnary('workspace/rename', payload),
+    },
+    sessions: {
+      create: (payload) => callUnary('session/create', payload),
+      prompt: (payload) => callUnary('session/prompt', payload),
+    },
+    events: {
+      follow: (sessionId) => {
+        if (sessionId) activeClient.events.follow(sessionId);
+      },
+    },
+  };
+  /* selfheal:end */
 
   // readCfg/writeCfg：把 channels.json 的 bindings 段适配成引擎的 socialV2 视图。
   const readCfg = () => bindingsToCfgView(readChannels().bindings);
@@ -709,7 +812,7 @@ async function createDispatchService(log) {
   };
 
   const dispatcher = createTaskDispatcher({
-    api: client,
+    api: api,
     log,
     unwrap,
     stateDir: DISPATCH_STATE_DIR,
@@ -769,7 +872,7 @@ async function createDispatchService(log) {
   let sessionCache = [];
   async function listSessions() {
     try {
-      const response = await client.callUnary('session/list', {});
+      const response = await api.callUnary('session/list', {});
       const value = unwrap(response, 'session/list');
       const items = Array.isArray(value?.items) ? value.items : [];
       sessionCache = items;
@@ -805,7 +908,7 @@ async function createDispatchService(log) {
     bindingsView: () => normalizeBindings(readChannels().bindings),
     writeBindingPatch: writeCfg,
     reportToSurfcore: (report) => reportToSurfcore(report, log),
-    dshBaseUrl: () => (baseUrl === null ? '' : baseUrl),
+    dshBaseUrl: () => (isPlaceholder(activeBase) ? '' : activeBase),
   };
 }
 

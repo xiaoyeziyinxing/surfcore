@@ -1892,6 +1892,59 @@ export function createChannelsApiHandler(guards) {
     json(res, 200, { ok: true, action, view: sup.reset(name) });
   }
 
+  /** GET /sessions-list —— 设置页「工作区 → 会话」级联下拉的只读清单（2026-12-03）。
+   *  口径同 GET /bootstrap、GET /supervisor：只读不过写闸门；复用 dispatch-service 的
+   *  listSessions（只 import 调用，不改 dispatch-service.js）。DSH 不可用时回 ok:false
+   *  + code + error + hint，不抛异常；不回显任何凭据。 */
+  async function onSessionsList(req, res) {
+    if (req.method !== 'GET') {
+      json(res, 405, { ok: false, code: 'SESSIONS_LIST_METHOD', error: '只支持 GET', hint: 'GET /sessions-list 读工作区与会话清单' });
+      return;
+    }
+    try {
+      const svc = await getDispatchService(linkLog);
+      if (!svc) {
+        json(res, 200, { ok: false, code: 'SESSIONS_LIST_SERVICE', error: '派发服务还没就绪', hint: '看 DSH 日志 [dsh-channels] 行，稍后点「刷新列表」重试' });
+        return;
+      }
+      const listed = await svc.listSessions();
+      if (listed.ok !== true) {
+        json(res, 200, { ok: false, code: 'SESSIONS_LIST_DSH', error: '读不到 DSH 会话清单', hint: typeof listed.error === 'string' ? listed.error : '确认 DSH 在线后点「刷新列表」重试' });
+        return;
+      }
+      const items = [];
+      const rawItems = Array.isArray(listed.items) ? listed.items : [];
+      for (const item of rawItems) {
+        const sessionId = typeof item?.sessionId === 'string' ? item.sessionId.trim() : '';
+        if (sessionId === '') continue;
+        const cwd = dispatchSessionCwd(item);
+        let title = dispatchSessionTitle(item);
+        if (title === '未命名会话') {
+          const parts = cwd.split(/[\\/]+/);
+          let last = '';
+          for (const part of parts) {
+            if (part !== '') last = part;
+          }
+          title = last === '' ? cwd : last;
+        }
+        items.push({ sessionId, title, cwd });
+      }
+      const workspaces = [];
+      const grouped = dispatchWorkspacesFrom(items);
+      for (const one of grouped) {
+        const parts = one.path.split(/[\\/]+/);
+        let last = '';
+        for (const part of parts) {
+          if (part !== '') last = part;
+        }
+        workspaces.push({ path: one.path, sessionCount: one.sessionCount, title: last === '' ? one.path : last });
+      }
+      json(res, 200, { ok: true, items, workspaces });
+    } catch (error) {
+      json(res, 200, { ok: false, code: 'SESSIONS_LIST_FAILED', error: '会话清单读取失败', hint: String(error ? error.message : error) });
+    }
+  }
+
   /* ── 总路由 ─────────────────────────────────────────────────── */
   return async function handler(req, res) {
     let url;
@@ -1939,6 +1992,7 @@ export function createChannelsApiHandler(guards) {
       if (pathname === '/douyin-behavior') { await onDouyinBehavior(req, res); return; }
       if (pathname === '/bootstrap') { await onBootstrap(req, res); return; }
       if (pathname === '/supervisor') { await onSupervisor(req, res); return; }
+      if (pathname === '/sessions-list') { await onSessionsList(req, res); return; }
       json(res, 404, { ok: false, code: 'UNKNOWN_API', error: `未知接口：${pathname}`, hint: 'config / doctor / setup / test-send / voice / voice/test-tts / voice/test-send / env-check / env-install / memory-v2 / memory-v2/context / memory-v2/remember / emotion / dispatch / qq-bridge / bili-scheduler / douyin-behavior / bootstrap / supervisor' });
     } catch (error) {
       try { json(res, 500, { ok: false, code: 'API_THREW', error: String(error ? error.message : error), hint: '看 DSH 日志里 [dsh-channels] 行' }); } catch { /* socket 已断 */ }
