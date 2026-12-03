@@ -1257,6 +1257,209 @@ window.__ModuleLoader__.load({
     // qq-bridge-card:end
 
     /**
+     * 「B站调度器（独立）」卡片（2026-12-03，总览页；架构独立化 Phase E）。
+     * 数据流：本组件 ⇄ fetch /dsh-channels/api/bili-scheduler ⇄ lib/bili/scheduler.js。
+     * 开关/四类时段存 channels.json 顶层 biliScheduler 段；频控硬顶（评论每小时 ≤2、
+     * 动态每类每日 ≤1）写在调度器里，配置只许更严。失败文案带下一步。
+     */
+    const BILI_SCHEDULER_API = "/dsh-channels/api/bili-scheduler";
+
+    async function biliSchedulerRequest(body) {
+      let res = null;
+      try {
+        const init = { headers: { accept: "application/json" } };
+        if (body !== null) {
+          init.method = "POST";
+          init.headers["content-type"] = "application/json";
+          init.body = JSON.stringify(body);
+        }
+        res = await fetch(BILI_SCHEDULER_API, init);
+      } catch (error) {
+        return { ok: false, code: "BILI_SCHEDULER_NETWORK", error: "连不上 dsh-channels 接口", hint: "确认 dsh-channels 插件已启用，然后刷新本页" };
+      }
+      let text = "";
+      try { text = await res.text(); } catch { text = ""; }
+      let data = null;
+      try { data = text === "" ? null : JSON.parse(text); } catch { data = null; }
+      if (typeof data !== "object") data = null;
+      if (data === null) {
+        return { ok: false, code: "BILI_SCHEDULER_UNAVAILABLE", error: "B站 调度器接口不可用", hint: "确认 dsh-channels 插件已启用后刷新本页" };
+      }
+      return data;
+    }
+
+    function BiliSchedulerCard() {
+      const [status, setStatus] = useState("loading");
+      const [cfg, setCfg] = useState({ enabled: false, dynamics: {}, todaySent: {}, dueNow: [], commentsLastHour: 0, commentQuotaPerHour: 2, credPresent: false, credName: "", lastRun: "", lastError: "", note: "" });
+      const [busy, setBusy] = useState("");
+      const [msg, setMsg] = useState(null);
+
+      const load = useCallback(async () => {
+        const r = await biliSchedulerRequest(null);
+        if (r.ok === true) {
+          setCfg(r);
+          setStatus("ready");
+          return;
+        }
+        setStatus("unavailable");
+        setMsg({ kind: "err", text: (r.error ? r.error : "B站 调度器接口不可用") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
+      }, []);
+
+      useEffect(() => { void load(); }, [load]);
+
+      const setEnabled = useCallback(async (next) => {
+        setBusy("save");
+        const r = await biliSchedulerRequest({ action: "set", enabled: next === true });
+        setBusy("");
+        if (r.ok === true) {
+          await load();
+          setMsg({ kind: "ok", text: "✓ " + (next === true ? "已开启（重启 DSH 后常驻；SurfCore 的 B站 调度必须先关掉）" : "已关闭") });
+          return;
+        }
+        setMsg({ kind: "err", text: (r.error ? r.error : "保存失败") + "\n→ " + (r.hint ? r.hint : "重试一次") });
+      }, [load]);
+
+      const runOnce = useCallback(async (kind) => {
+        setBusy(kind ? `run-${kind}` : "run");
+        const body = kind ? { action: "run-once", kind } : { action: "run-once" };
+        const r = await biliSchedulerRequest(body);
+        setBusy("");
+        if (r.ok === true) {
+          await load();
+          const res = r.result ? r.result : {};
+          const why = res.why ? `（${res.why}）` : "";
+          const warn = res.ok === false;
+          setMsg({ kind: warn ? "warn" : "ok", text: `✓ 手动一轮完成${why}；状态行已刷新` });
+          return;
+        }
+        setMsg({ kind: "err", text: (r.error ? r.error : "触发失败") + "\n→ " + (r.hint ? r.hint : "确认 DSH 在线、B站 绑定会话存在、cookie 有效") });
+      }, [load]);
+
+      const badge = status === "ready" ? (cfg.enabled === true ? "已开启" : "已关闭") : (status === "loading" ? "加载中" : "不可用");
+      const kindLabels = { best: "一类·精选", game: "二类·游戏", anime: "三类·动画", gaming: "四类·游戏区" };
+      const rows = [
+        h("p", { className: "cqw-note", key: "note" },
+          "开启前先在 SurfCore 设置里关掉它的 B站 调度（两套同跑会重复发动态/超频）。"
+          + "频控硬顶：评论每小时 ≤2、动态每类每日 ≤1、私信回复间隔 ≥60 秒；过点不补。"),
+        status === "ready"
+          ? h("div", { key: "grid" },
+              h(Field, { label: "启用独立调度器", hint: "写入 channels.json 顶层 biliScheduler.enabled；重启 DSH 后常驻" },
+                h(Btn, { kind: cfg.enabled === true ? "ghost" : "primary", onClick: () => setEnabled(cfg.enabled !== true), disabled: busy === "save" },
+                  busy === "save" ? "保存中…" : (cfg.enabled === true ? "关闭" : "开启"))),
+              h(Field, { label: "四类动态时段", hint: `配额：评论 ${cfg.commentsLastHour}/${cfg.commentQuotaPerHour}（近 1 小时）；到点：${Array.isArray(cfg.dueNow) ? (cfg.dueNow.length ? cfg.dueNow.join(" / ") : "无") : "无"}` },
+                h("div", null, ["best", "game", "anime", "gaming"].map((k) => {
+                  const dyn = cfg.dynamics ? (cfg.dynamics[k] ? cfg.dynamics[k] : "-") : "-";
+                  const sent = cfg.todaySent ? (cfg.todaySent[k] === true ? "✓已发" : "·未发") : "·未发";
+                  return `${kindLabels[k]} ${dyn} ${sent}`;
+                }).join("　"))),
+              h(Field, { label: "凭据 / 状态", hint: cfg.lastError ? `上次错误：${cfg.lastError}` : "cookie 存在即代表可发；凭据本身永不回显" },
+                h("div", null, `${cfg.credPresent === true ? `✓ cookie 有效${cfg.credName ? `（${cfg.credName}）` : ""}` : "✗ 凭据缺失：先在通道页完成 B站 登录"}${cfg.lastRun ? `　最近一轮：${cfg.lastRun.slice(0, 19).replace("T", " ")}` : ""}`)))
+          : null,
+        msg ? h("div", { className: msg.kind === "err" ? "cqw-err" : "cqw-ok", key: "msg" }, msg.text) : null,
+        status === "ready"
+          ? h("div", { style: { marginTop: "10px" }, key: "actions" },
+              h(Btn, { onClick: () => runOnce(""), disabled: busy.startsWith("run") }, busy === "run" ? "触发中…" : "手动跑一轮（按当前时段）"),
+              " ",
+              h(Btn, { onClick: () => runOnce("best"), disabled: busy.startsWith("run") }, "跑一类"),
+              " ",
+              h(Btn, { onClick: () => runOnce("game"), disabled: busy.startsWith("run") }, "跑二类"),
+              " ",
+              h(Btn, { onClick: () => runOnce("anime"), disabled: busy.startsWith("run") }, "跑三类"),
+              " ",
+              h(Btn, { onClick: () => runOnce("gaming"), disabled: busy.startsWith("run") }, "跑四类"))
+          : null,
+      ];
+      return h("div", { className: "cqw-card" },
+        h("h4", null, "B站调度器（独立）", h("span", { className: "cqw-badge" }, badge)),
+        ...rows);
+    }
+
+    /**
+     * 「抖音行为（独立）」卡片（2026-12-03，总览页；架构独立化 Phase E）。
+     * 开关存 channels.json 顶层 douyinBehavior 段；dsh-douyin-watch 插件缺失时
+     * 开关开着也不跑（available=false 强制 disabled），卡片给出安装提示。
+     */
+    const DOUYIN_BEHAVIOR_API = "/dsh-channels/api/douyin-behavior";
+
+    async function douyinBehaviorRequest(body) {
+      let res = null;
+      try {
+        const init = { headers: { accept: "application/json" } };
+        if (body !== null) {
+          init.method = "POST";
+          init.headers["content-type"] = "application/json";
+          init.body = JSON.stringify(body);
+        }
+        res = await fetch(DOUYIN_BEHAVIOR_API, init);
+      } catch (error) {
+        return { ok: false, code: "DOUYIN_BEHAVIOR_NETWORK", error: "连不上 dsh-channels 接口", hint: "确认 dsh-channels 插件已启用，然后刷新本页" };
+      }
+      let text = "";
+      try { text = await res.text(); } catch { text = ""; }
+      let data = null;
+      try { data = text === "" ? null : JSON.parse(text); } catch { data = null; }
+      if (typeof data !== "object") data = null;
+      if (data === null) {
+        return { ok: false, code: "DOUYIN_BEHAVIOR_UNAVAILABLE", error: "抖音行为接口不可用", hint: "确认 dsh-channels 插件已启用后刷新本页" };
+      }
+      return data;
+    }
+
+    function DouyinBehaviorCard() {
+      const [status, setStatus] = useState("loading");
+      const [cfg, setCfg] = useState({ enabled: false, available: false, effectiveEnabled: false, intervalMinutes: 60, lastRun: "", wroteCount: 0, lastError: "", note: "" });
+      const [busy, setBusy] = useState("");
+      const [msg, setMsg] = useState(null);
+
+      const load = useCallback(async () => {
+        const r = await douyinBehaviorRequest(null);
+        if (r.ok === true) {
+          setCfg(r);
+          setStatus("ready");
+          return;
+        }
+        setStatus("unavailable");
+        setMsg({ kind: "err", text: (r.error ? r.error : "抖音行为接口不可用") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
+      }, []);
+
+      useEffect(() => { void load(); }, [load]);
+
+      const setEnabled = useCallback(async (next) => {
+        setBusy("save");
+        const r = await douyinBehaviorRequest({ action: "set", enabled: next === true });
+        setBusy("");
+        if (r.ok === true) {
+          await load();
+          setMsg({ kind: "ok", text: "✓ " + (next === true ? "已开启（插件缺失时不会跑；重启 DSH 后常驻）" : "已关闭") });
+          return;
+        }
+        setMsg({ kind: "err", text: (r.error ? r.error : "保存失败") + "\n→ " + (r.hint ? r.hint : "重试一次") });
+      }, [load]);
+
+      const badge = status === "ready"
+        ? (cfg.effectiveEnabled === true ? "运行中" : (cfg.available === true ? "已关闭" : "插件缺失"))
+        : (status === "loading" ? "加载中" : "不可用");
+      const rows = [
+        h("p", { className: "cqw-note", key: "note" },
+          "精简版只做「每小时整理一次刷到内容进 memory-v2」+ 私信收发（复用内置 douyin-send），不做自动发帖。"
+          + "开启前先在 SurfCore 设置里关掉它的抖音行为（两套同跑会重复）。"),
+        status === "ready"
+          ? h("div", { key: "grid" },
+              h(Field, { label: "启用独立抖音行为", hint: cfg.available === true ? `插件已探测到；每 ${cfg.intervalMinutes} 分钟一轮` : "dsh-douyin-watch 插件没探测到：装好插件并重启 DSH 后再打开开关" },
+                h(Btn, { kind: cfg.enabled === true ? "ghost" : "primary", onClick: () => setEnabled(cfg.enabled !== true), disabled: busy === "save" },
+                  busy === "save" ? "保存中…" : (cfg.enabled === true ? "关闭" : "开启"))),
+              h(Field, { label: "插件探测", hint: cfg.lastError ? `上次错误：${cfg.lastError}` : "探测不到时开关开着也强制不跑" },
+                h("div", null, `${cfg.available === true ? "✓ dsh-douyin-watch 已安装" : "✗ 未探测到 dsh-douyin-watch"}${cfg.wroteCount ? `　已写记忆 ${cfg.wroteCount} 条` : ""}${cfg.lastRun ? `　最近：${cfg.lastRun.slice(0, 19).replace("T", " ")}` : ""}`)))
+          : null,
+        msg ? h("div", { className: msg.kind === "err" ? "cqw-err" : "cqw-ok", key: "msg" }, msg.text) : null,
+      ];
+      return h("div", { className: "cqw-card" },
+        h("h4", null, "抖音行为（独立）", h("span", { className: "cqw-badge" }, badge)),
+        ...rows);
+    }
+
+
+    /**
      * B站 扫码绑定弹窗（照搬 SurfCore BiliQrModal 交互）。
      * 显示二维码 → 轮询 → 已扫码提示 → 成功刷新 → 取消/重新生成。
      * 二维码 img 固定白底（background #ffffff），否则扫不出来。
@@ -1771,6 +1974,8 @@ window.__ModuleLoader__.load({
           h(DispatchCard, { channel: "", scope: "global" }),
           h(MemoryV2Card),
           h(QqBridgeCard),
+          h(BiliSchedulerCard),
+          h(DouyinBehaviorCard),
           h("div", { className: "cqw-card" },
             h("h4", null, "首次运行向导"),
             h("p", null, "一条命令把三通道的凭据自动探测出来写进 channels.json（SnowLuma token、B站 cookie 文件、抖音 home）。换电脑后先跑这个。"),

@@ -68,6 +68,10 @@ import { getDispatchService, normalizeBindings } from './dispatch-service.js';
 // 独立 QQ 桥（2026-12-03 架构独立化 Phase D）：bridge-lite 运行时在 lib/qq-bridge.js，
 // 开关/端点/白名单存 channels.json 顶层 qqBridge 段；本文件只做读写 + 探活的薄壳。
 import { getQqBridge, bridgeStatusView, readBridgeConfig, normalizeWhitelist } from './qq-bridge.js';
+// B站 行为调度器 + 抖音行为（2026-12-03 架构独立化 Phase E）：运行时单例在
+// lib/behavior-runtime.js；本文件只做配置读写 + run-once 的薄壳（凭据永不回显）。
+import { getBiliScheduler, getDouyinBehavior, buildBiliApiFactory, biliCredFile } from './behavior-runtime.js';
+import { DYNAMIC_KINDS } from './bili/scheduler.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -1648,6 +1652,162 @@ export function createChannelsApiHandler(guards) {
     json(res, 400, { ok: false, code: 'QQ_BRIDGE_ACTION', error: `不支持的动作：${action === '' ? '（空）' : action}`, hint: '可用动作：set / set-token / status' });
   }
 
+  /* ── B站 行为调度器 + 抖音行为（2026-12-03 架构独立化 Phase E）──────────────
+   * GET  /bili-scheduler  { enabled, dynamics, todaySent, quota, dueNow, lastRun, lastError, credPresent }
+   * POST /bili-scheduler  action: set（enabled/dynamics/commentQuotaPerHour/graceMinutes/dmPollMinutes）
+   *                              | run-once（手动触发一轮，调试；不重试轰炸）
+   * GET  /douyin-behavior { enabled, available, effectiveEnabled, lastRun, note }
+   * POST /douyin-behavior action: set（enabled/intervalMinutes）
+   * 走同一套主人闸门（guard）；凭据（cookie/csrf）永不回显。 */
+
+  function writeBehaviorPatch(key, patch) {
+    const current = readChannels();
+    const block = plainObjectOf(current[key]) ? { ...current[key] } : {};
+    for (const k of Object.keys(patch)) block[k] = patch[k];
+    const saved = writeChannels({ ...current, [key]: block });
+    if (saved.ok !== true) {
+      throw new Error(String(saved.error === undefined ? '写 channels.json 失败' : saved.error));
+    }
+    return readChannels();
+  }
+
+  async function onBiliScheduler(req, res) {
+    if (req.method === 'GET') {
+      if ((await guard(req, res, false)) === false) return;
+      try {
+        const scheduler = getBiliScheduler(linkLog);
+        const status = scheduler.status();
+        const cred = buildBiliApiFactory(biliCredFile()).credView();
+        json(res, 200, {
+          ok: true,
+          ...status,
+          credPresent: cred.present === true,
+          credName: cred.present === true ? String(cred.name ? cred.name : '') : '',
+          note: status.enabled !== true
+            ? '调度器未开启；开启前先在 SurfCore 设置里关掉它的 B站 调度（两套同跑会重复发动态/超频）'
+            : '调度器已开启：四类动态到点自动发； SurfCore 的 B站 调度必须已关闭',
+        });
+        return;
+      } catch (error) {
+        json(res, 500, { ok: false, code: 'BILI_SCHEDULER_READ', error: `读调度器状态失败：${String(error ? error.message : error)}`, hint: '检查 channels.json 是否可读，然后刷新本页' });
+        return;
+      }
+    }
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'BILI_SCHEDULER_METHOD', error: '只支持 GET / POST', hint: 'GET 读状态；POST 传 { action: set | run-once }' });
+      return;
+    }
+    if ((await guard(req, res)) === false) return;
+    let body = {};
+    try {
+      const rawBody = await readBody(req);
+      body = JSON.parse(rawBody === '' ? '{}' : rawBody);
+    } catch {
+      json(res, 400, { ok: false, code: 'BILI_SCHEDULER_BODY', error: '请求体不是合法 JSON', hint: 'POST /bili-scheduler 传 JSON：{ action, ... }' });
+      return;
+    }
+    const bodyObj = plainObjectOf(body) ? body : {};
+    const action = typeof bodyObj.action === 'string' ? bodyObj.action : '';
+    if (action === 'set') {
+      const patch = {};
+      if (typeof bodyObj.enabled === 'boolean') patch.enabled = bodyObj.enabled;
+      if (plainObjectOf(bodyObj.dynamics)) {
+        const dyn = {};
+        for (const kind of DYNAMIC_KINDS) {
+          if (typeof bodyObj.dynamics[kind] === 'string') dyn[kind] = bodyObj.dynamics[kind].trim();
+        }
+        if (Object.keys(dyn).length > 0) patch.dynamics = dyn;
+      }
+      if (bodyObj.commentQuotaPerHour !== undefined) patch.commentQuotaPerHour = bodyObj.commentQuotaPerHour;
+      if (bodyObj.graceMinutes !== undefined) patch.graceMinutes = bodyObj.graceMinutes;
+      if (bodyObj.dmPollMinutes !== undefined) patch.dmPollMinutes = bodyObj.dmPollMinutes;
+      if (Object.keys(patch).length === 0) {
+        json(res, 400, { ok: false, code: 'BILI_SCHEDULER_NOTHING', error: '没有可保存的字段', hint: '可写：enabled（布尔）、dynamics（四类时段）、commentQuotaPerHour / graceMinutes / dmPollMinutes（数字）' });
+        return;
+      }
+      try {
+        writeBehaviorPatch('biliScheduler', patch);
+        const scheduler = getBiliScheduler(linkLog);
+        json(res, 200, { ok: true, status: scheduler.status(), note: '已保存（tick 每分钟重读配置，运行中改动即时生效；重启后 start 常驻）' });
+        return;
+      } catch (error) {
+        json(res, 500, { ok: false, code: 'BILI_SCHEDULER_SET', error: `保存调度器配置失败：${String(error ? error.message : error)}`, hint: '检查 ~/.dsh/surfcore 目录权限，然后重试' });
+        return;
+      }
+    }
+    if (action === 'run-once') {
+      try {
+        const scheduler = getBiliScheduler(linkLog);
+        const kind = typeof bodyObj.kind === 'string' ? bodyObj.kind : '';
+        if (kind !== '') {
+          if (DYNAMIC_KINDS.indexOf(kind) < 0) {
+            json(res, 400, { ok: false, code: 'BILI_SCHEDULER_KIND', error: `不认识的动态类：${kind}`, hint: `可选：${DYNAMIC_KINDS.join(' / ')}` });
+            return;
+          }
+          const cfg = scheduler.status();
+          const result = await scheduler.runAwaken(kind, { enabled: true, dynamics: cfg.dynamics, commentQuotaPerHour: cfg.commentQuotaPerHour, graceMinutes: cfg.graceMinutes, dmPollMinutes: cfg.dmPollMinutes });
+          json(res, 200, { ok: result.ok === true, result });
+          return;
+        }
+        const result = await scheduler.tick();
+        json(res, 200, { ok: true, result });
+        return;
+      } catch (error) {
+        json(res, 200, { ok: false, code: 'BILI_SCHEDULER_RUN', error: `手动触发失败：${String(error ? error.message : error)}`, hint: '确认 B站 绑定会话存在、DSH 在线、cookie 有效，再重试一次' });
+        return;
+      }
+    }
+    json(res, 400, { ok: false, code: 'BILI_SCHEDULER_ACTION', error: `不支持的动作：${action === '' ? '（空）' : action}`, hint: '可用动作：set / run-once' });
+  }
+
+  async function onDouyinBehavior(req, res) {
+    if (req.method === 'GET') {
+      if ((await guard(req, res, false)) === false) return;
+      try {
+        const behavior = getDouyinBehavior(linkLog);
+        json(res, 200, { ok: true, ...behavior.status() });
+        return;
+      } catch (error) {
+        json(res, 500, { ok: false, code: 'DOUYIN_BEHAVIOR_READ', error: `读抖音行为状态失败：${String(error ? error.message : error)}`, hint: '检查 channels.json 是否可读，然后刷新本页' });
+        return;
+      }
+    }
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'DOUYIN_BEHAVIOR_METHOD', error: '只支持 GET / POST', hint: 'GET 读状态；POST 传 { action: set }' });
+      return;
+    }
+    if ((await guard(req, res)) === false) return;
+    let body = {};
+    try {
+      const rawBody = await readBody(req);
+      body = JSON.parse(rawBody === '' ? '{}' : rawBody);
+    } catch {
+      json(res, 400, { ok: false, code: 'DOUYIN_BEHAVIOR_BODY', error: '请求体不是合法 JSON', hint: 'POST /douyin-behavior 传 JSON：{ action, ... }' });
+      return;
+    }
+    const bodyObj = plainObjectOf(body) ? body : {};
+    const action = typeof bodyObj.action === 'string' ? bodyObj.action : '';
+    if (action === 'set') {
+      const patch = {};
+      if (typeof bodyObj.enabled === 'boolean') patch.enabled = bodyObj.enabled;
+      if (bodyObj.intervalMinutes !== undefined) patch.intervalMinutes = bodyObj.intervalMinutes;
+      if (Object.keys(patch).length === 0) {
+        json(res, 400, { ok: false, code: 'DOUYIN_BEHAVIOR_NOTHING', error: '没有可保存的字段', hint: '可写：enabled（布尔）、intervalMinutes（数字，15~240）' });
+        return;
+      }
+      try {
+        writeBehaviorPatch('douyinBehavior', patch);
+        const behavior = getDouyinBehavior(linkLog);
+        json(res, 200, { ok: true, status: behavior.status(), note: '已保存（重启 DSH 后 start 常驻；插件缺失时开关开着也不会跑）' });
+        return;
+      } catch (error) {
+        json(res, 500, { ok: false, code: 'DOUYIN_BEHAVIOR_SET', error: `保存抖音行为配置失败：${String(error ? error.message : error)}`, hint: '检查 ~/.dsh/surfcore 目录权限，然后重试' });
+        return;
+      }
+    }
+    json(res, 400, { ok: false, code: 'DOUYIN_BEHAVIOR_ACTION', error: `不支持的动作：${action === '' ? '（空）' : action}`, hint: '可用动作：set' });
+  }
+
   /* ── 总路由 ─────────────────────────────────────────────────── */
   return async function handler(req, res) {
     let url;
@@ -1691,7 +1851,9 @@ export function createChannelsApiHandler(guards) {
       if (pathname === '/emotion') { await onEmotion(req, res); return; }
       if (pathname === '/dispatch') { await onDispatch(req, res); return; }
       if (pathname === '/qq-bridge') { await onQqBridge(req, res); return; }
-      json(res, 404, { ok: false, code: 'UNKNOWN_API', error: `未知接口：${pathname}`, hint: 'config / doctor / setup / test-send / voice / voice/test-tts / voice/test-send / env-check / env-install / memory-v2 / memory-v2/context / memory-v2/remember / emotion / dispatch / qq-bridge' });
+      if (pathname === '/bili-scheduler') { await onBiliScheduler(req, res); return; }
+      if (pathname === '/douyin-behavior') { await onDouyinBehavior(req, res); return; }
+      json(res, 404, { ok: false, code: 'UNKNOWN_API', error: `未知接口：${pathname}`, hint: 'config / doctor / setup / test-send / voice / voice/test-tts / voice/test-send / env-check / env-install / memory-v2 / memory-v2/context / memory-v2/remember / emotion / dispatch / qq-bridge / bili-scheduler / douyin-behavior' });
     } catch (error) {
       try { json(res, 500, { ok: false, code: 'API_THREW', error: String(error ? error.message : error), hint: '看 DSH 日志里 [dsh-channels] 行' }); } catch { /* socket 已断 */ }
     }
