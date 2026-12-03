@@ -169,7 +169,14 @@ export async function discoverDshBaseUrl(opts) {
   const envRaw = typeof o.envUrl === 'string' ? o.envUrl : String(process.env.DSH_WEB_URL === undefined ? '' : process.env.DSH_WEB_URL);
   const fromEnv = envRaw.trim().replace(/\/+$/, '');
   if (fromEnv !== '') {
-    if (await probeDshBaseUrlAuth(fromEnv, authOpts)) return fromEnv;
+    // env.DSH_WEB_URL 是宿主 webServer 端口钉入的权威地址（见 host.js pinDshWebUrlFromWebServer）。
+    // 在插件进程内对其做鉴权探测会因宿主沙箱的 fetch 行为而假失败，导致整个 discover 落空。
+    // 直接信任 env URL；真实连接失败交给 createDshClient 的 401 重试/自愈处理。
+    if (o.requireEnvAuth === true) {
+      if (await probeDshBaseUrlAuth(fromEnv, authOpts)) return fromEnv;
+    } else {
+      return fromEnv;
+    }
   }
 
   const platform = typeof o.platform === 'string' ? o.platform : process.platform;

@@ -148,6 +148,7 @@ console.log('组 3：DSH_WEB_URL 优先逻辑保留（环境变量准就用它�
     fetchImpl: f,
     secret: FAKE_SECRET,
     timeoutMs: 2500,
+    requireEnvAuth: true,
   });
   check('环境变量错端口被淘汰 → 回退到通过验证的候选', picked === RIGHT, String(picked));
 }
