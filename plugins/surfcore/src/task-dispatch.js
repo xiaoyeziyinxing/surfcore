@@ -185,8 +185,68 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
   }
 
   // ── 配置 ──────────────────────────────────────────────────────────────────
+  /**
+   * 全局绑定（2026-12-03 拆分 chat/work）：socialV2.globalBinding =
+   * { enabled, chat:{…}, work:{…} }。派发只关心 work 段（聊天会话归属在 chat 段，
+   * 由桥接侧 ensureSession 处理，与派发无关）。开关字段名是 enabled。
+   * 兼容旧格式：顶层直接是 workspacePath/sessionId（旧的全局绑定本来就是派发用的）
+   * → 当 work 段读；新格式写盘后顶层旧字段消失（迁移在 bridge.js loadConfig 做一次）。
+   */
+  function readGlobalBinding() {
+    const empty = { workspacePath: '', workspaceId: '', sessionId: '', enabled: false, agentPreset: '', isGlobal: true };
+    let cfg = null;
+    try { cfg = readCfg(); } catch { return empty; }
+    if (!cfg || typeof cfg !== 'object') return empty;
+    const social = cfg.socialV2;
+    if (!social || typeof social !== 'object') return empty;
+    const raw = social.globalBinding;
+    if (!raw || typeof raw !== 'object') return empty;
+    // 新格式读 work 段；没有 work 段（旧格式/裸对象）→ 顶层就是派发字段。
+    let work = raw.work;
+    if (!work || typeof work !== 'object' || Array.isArray(work)) work = raw;
+    return {
+      workspacePath: str(work.workspacePath),
+      workspaceId: str(work.workspaceId),
+      sessionId: str(work.sessionId),
+      enabled: raw.enabled === true,
+      agentPreset: str(work.agentPreset),
+      isGlobal: true,
+    };
+  }
+
+  /**
+   * 全局派发是否生效：enabled 且 work 段至少指定了会话或工作区之一。
+   * 生效时所有通道共用这一份绑定（优先级高于通道绑定）。
+   * chat 段（对话工作区）不参与这个判定——聊天会话归属与派发互不影响。
+   */
+  function globalActive() {
+    const g = readGlobalBinding();
+    if (g.enabled !== true) return false;
+    if (g.sessionId !== '') return true;
+    if (g.workspaceId !== '') return true;
+    if (g.workspacePath !== '') return true;
+    return false;
+  }
+
+  /**
+   * 读某通道生效的绑定：
+   *   1. 全局绑定生效（enabled 且有会话/工作区）→ 用全局绑定，dispatchEnabled 恒为 true；
+   *   2. 否则用该通道自己的绑定（向后兼容）。
+   * isGlobal 标记告诉 persistBinding 回写时写到哪一份。
+   */
   function readBinding(channel) {
-    const empty = { workspacePath: '', workspaceId: '', sessionId: '', dispatchEnabled: false, agentPreset: '' };
+    if (globalActive()) {
+      const g = readGlobalBinding();
+      return {
+        workspacePath: g.workspacePath,
+        workspaceId: g.workspaceId,
+        sessionId: g.sessionId,
+        dispatchEnabled: true,
+        agentPreset: g.agentPreset,
+        isGlobal: true,
+      };
+    }
+    const empty = { workspacePath: '', workspaceId: '', sessionId: '', dispatchEnabled: false, agentPreset: '', isGlobal: false };
     let cfg = null;
     try { cfg = readCfg(); } catch { return empty; }
     if (!cfg || typeof cfg !== 'object') return empty;
@@ -202,12 +262,17 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
       sessionId: str(raw.sessionId),
       dispatchEnabled: raw.dispatchEnabled === true,
       agentPreset: str(raw.agentPreset),
+      isGlobal: false,
     };
   }
 
+  /** 回写绑定：全局生效时写回 socialV2.globalBinding 的 work 段（bridge.js 侧 writeGlobalBinding
+   *  只把 target='global' 的 patch 并进 work 段，chat 段原样保留），否则写回该通道自己的绑定。
+   *  writeCfg 由桥接注入，target 是 'global' 或通道名。 */
   function persistBinding(channel, patch) {
     try {
-      writeCfg(channel, patch);
+      const target = globalActive() ? 'global' : channel;
+      writeCfg(target, patch);
     } catch (error) {
       note(`${channelLabel(channel)} 绑定写回配置失败：${shortError(error)}`);
     }
@@ -530,13 +595,21 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
     };
   }
 
-  /** 重置绑定：清空 sessionId / workspaceId（不动 workspacePath 和开关）。 */
-  function resetBinding(channel) {
-    persistBinding(channel, { workspaceId: '', sessionId: '' });
+  /** 重置绑定：清空 sessionId / workspaceId（不动 workspacePath 和开关）。
+   *  scope='global' 时清的是 socialV2.globalBinding 的 work 段（保留 enabled 与 chat 段）；
+   *  缺省清该通道绑定。 */
+  function resetBinding(channel, scope) {
+    const patch = { workspaceId: '', sessionId: '' };
+    const target = scope === 'global' ? 'global' : channel;
+    try {
+      writeCfg(target, patch);
+    } catch (error) {
+      note(`${channelLabel(channel)} 绑定写回配置失败：${shortError(error)}`);
+    }
     return { ok: true };
   }
 
   loadTasks();
 
-  return { ensureSession, dispatch, poll, list, resetBinding, readBinding, isLongTask };
+  return { ensureSession, dispatch, poll, list, resetBinding, readBinding, readGlobalBinding, isLongTask, globalActive };
 }

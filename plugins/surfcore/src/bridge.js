@@ -1534,18 +1534,56 @@ function loadConfig() {
   // 只做外层 spread 的话，新加的通道会取到 undefined，读绑定的人就得自己兜底。
   cfg.socialV2.channelBindings = normalizeChannelBindings(cfg.socialV2?.channelBindings);
 
-  // socialV2.globalBinding（2026-12-03）：全局派发绑定，绑定一次三个通道共用。
-  // 结构与通道绑定相同，开关字段名是 enabled。旧配置没有这一段必须落默认值，
-  // 否则引擎侧读到的会是 undefined、全局派发永远开不起来。
+  // socialV2.globalBinding（2026-12-03 拆分）：全局绑定分两段——
+  //   chat = 日常聊天会话住的工作区（桥接侧 ensureSession 建/重建聊天会话时读）；
+  //   work = 长任务派发跑的工作区（task-dispatch 建派发会话时读）。
+  // 旧格式（顶层直接是 workspacePath/sessionId，本来就是派发用的）启动时迁移到 work 段，
+  // chat 段留空；检测到旧字段就立刻把拆分后的结构写回配置文件（只做一次，顶层旧字段随之消失）。
   {
     const rawGlobal = cfg.socialV2?.globalBinding;
     const safeGlobal = (rawGlobal && typeof rawGlobal === 'object' && !Array.isArray(rawGlobal)) ? rawGlobal : {};
+    const hasWorkPart = (safeGlobal.work && typeof safeGlobal.work === 'object' && !Array.isArray(safeGlobal.work)) ? true : false;
+    const hasChatPart = (safeGlobal.chat && typeof safeGlobal.chat === 'object' && !Array.isArray(safeGlobal.chat)) ? true : false;
+    // 新格式没带 work 段时兜底读顶层（等价于旧格式，一并迁走）。
+    const workSrc = hasWorkPart ? safeGlobal.work : safeGlobal;
+    const chatSrc = hasChatPart ? safeGlobal.chat : {};
+    const partShape = (src) => ({
+      workspacePath: typeof src?.workspacePath === 'string' ? src.workspacePath : '',
+      workspaceId: typeof src?.workspaceId === 'string' ? src.workspaceId : '',
+      sessionId: typeof src?.sessionId === 'string' ? src.sessionId : '',
+    });
     cfg.socialV2.globalBinding = {
-      workspacePath: typeof safeGlobal.workspacePath === 'string' ? safeGlobal.workspacePath : '',
-      workspaceId: typeof safeGlobal.workspaceId === 'string' ? safeGlobal.workspaceId : '',
-      sessionId: typeof safeGlobal.sessionId === 'string' ? safeGlobal.sessionId : '',
       enabled: safeGlobal.enabled === true,
+      chat: partShape(chatSrc),
+      work: partShape(workSrc),
     };
+    if (hasWorkPart === false) {
+      if (hasChatPart === false) {
+        // 旧格式检测：顶层至少有 workspacePath / workspaceId / sessionId 之一 → 写盘迁移。
+        let legacy = false;
+        if (typeof safeGlobal.workspacePath === 'string') legacy = true;
+        if (typeof safeGlobal.workspaceId === 'string') legacy = true;
+        if (typeof safeGlobal.sessionId === 'string') legacy = true;
+        if (legacy) {
+          try {
+            const configFile = path.join(ROOT, 'config.json');
+            const file = readConfigObject(configFile);
+            const social = (file.socialV2 && typeof file.socialV2 === 'object' && !Array.isArray(file.socialV2)) ? file.socialV2 : {};
+            social.globalBinding = {
+              enabled: safeGlobal.enabled === true,
+              chat: partShape({}),
+              work: partShape(safeGlobal),
+            };
+            file.socialV2 = social;
+            atomicWriteJson(configFile, file);
+            log(`socialV2.globalBinding 旧格式已迁移为 chat/work 两段（work 继承原绑定，chat 留空）`);
+          } catch (error) {
+            // 内存里已经是新结构，这次写盘失败不影响本次运行；下次保存配置时会自然带上新结构。
+            log(`⚠️ globalBinding 旧格式迁移写盘失败（不影响本次运行）：${error?.message ?? error}`);
+          }
+        }
+      }
+    }
   }
 
   // socialV2.history：上线补历史消息。旧 config.json 没有这一段时必须落默认值（默认开启），
@@ -3676,6 +3714,31 @@ let dispatchTimer = null;
   // 跑完由 60 秒定时器发现并回报。任务表落 state/dispatch-tasks.json，
   // 桥接重启后接着监控（否则在跑的任务会变成永远没人收的孤儿）。
   const dispatchConfigFile = path.join(ROOT, 'config.json');
+  /**
+   * 全局绑定归一（2026-12-03 拆分）：读盘上的任意形状，收敛成
+   * { enabled, chat:{workspacePath,workspaceId,sessionId}, work:{…} }。
+   * 旧格式（顶层直接是 workspacePath/sessionId，本来就是派发用的）按 work 段读，
+   * chat 段留空——loadConfig 的迁移写盘与这里的写回都依赖同一份口径。
+   */
+  function normalizeGlobalBindingShape(raw) {
+    const safe = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
+    const partShape = (src) => {
+      const one = (src && typeof src === 'object' && !Array.isArray(src)) ? src : {};
+      return {
+        workspacePath: typeof one.workspacePath === 'string' ? one.workspacePath : '',
+        workspaceId: typeof one.workspaceId === 'string' ? one.workspaceId : '',
+        sessionId: typeof one.sessionId === 'string' ? one.sessionId : '',
+      };
+    };
+    const hasWorkPart = (safe.work && typeof safe.work === 'object' && !Array.isArray(safe.work)) ? true : false;
+    const hasChatPart = (safe.chat && typeof safe.chat === 'object' && !Array.isArray(safe.chat)) ? true : false;
+    return {
+      enabled: safe.enabled === true,
+      chat: partShape(hasChatPart ? safe.chat : {}),
+      work: partShape(hasWorkPart ? safe.work : safe),
+    };
+  }
+
   function writeChannelBinding(channel, patch) {
     const file = readConfigObject(dispatchConfigFile);
     const social = (file.socialV2 && typeof file.socialV2 === 'object' && !Array.isArray(file.socialV2))
@@ -3690,33 +3753,32 @@ let dispatchTimer = null;
   }
 
   /**
-   * 全局绑定写回（2026-12-03）：写 socialV2.globalBinding，结构与通道绑定相同，
-   * 开关字段名是 enabled。target 由 task-dispatch 的 persistBinding / resetBinding
-   * 决定：'global' 写全局，'qq'/'bili'/'douyin' 写各自通道（向后兼容）。
+   * 全局绑定写回（2026-12-03 拆分）：写 socialV2.globalBinding，
+   * 结构是 { enabled, chat:{…}, work:{…} }。派发引擎（task-dispatch 的
+   * persistBinding / resetBinding）只关心 work 段——target='global' 时 patch
+   * 并进 work 段，chat 段原样保留（chat 是聊天会话归属，派发写回不许碰）。
+   * part='chat' 仅供将来桥接侧需要写 chat 段时使用；'both' 两段都并（重置用）。
    */
-  function writeGlobalBinding(patch) {
+  function writeGlobalBinding(patch, part) {
     const file = readConfigObject(dispatchConfigFile);
     const social = (file.socialV2 && typeof file.socialV2 === 'object' && !Array.isArray(file.socialV2))
       ? file.socialV2
       : {};
-    const raw = (social.globalBinding && typeof social.globalBinding === 'object' && !Array.isArray(social.globalBinding))
-      ? social.globalBinding
-      : {};
-    const known = {
-      workspacePath: typeof raw.workspacePath === 'string' ? raw.workspacePath : '',
-      workspaceId: typeof raw.workspaceId === 'string' ? raw.workspaceId : '',
-      sessionId: typeof raw.sessionId === 'string' ? raw.sessionId : '',
-      enabled: raw.enabled === true,
-    };
-    const next = { ...known, ...patch };
+    const known = normalizeGlobalBindingShape(social.globalBinding);
+    const next = { enabled: known.enabled, chat: { ...known.chat }, work: { ...known.work } };
+    const patchObj = (patch && typeof patch === 'object' && !Array.isArray(patch)) ? patch : null;
+    if (patchObj !== null) {
+      const touchChat = (part === 'chat') ? true : ((part === 'both') ? true : false);
+      if (part !== 'chat') next.work = { ...next.work, ...patchObj };
+      if (touchChat) next.chat = { ...next.chat, ...patchObj };
+    }
     social.globalBinding = next;
     file.socialV2 = social;
     atomicWriteJson(configFile, file);
     cfg.socialV2.globalBinding = {
-      workspacePath: typeof next.workspacePath === 'string' ? next.workspacePath : '',
-      workspaceId: typeof next.workspaceId === 'string' ? next.workspaceId : '',
-      sessionId: typeof next.sessionId === 'string' ? next.sessionId : '',
       enabled: next.enabled === true,
+      chat: { ...next.chat },
+      work: { ...next.work },
     };
   }
 
@@ -12153,6 +12215,32 @@ let dispatchTimer = null;
     return 'failed';
   }
 
+  /**
+   * 读对话工作区绑定（2026-12-03 拆分 chat/work）：只取 enabled 与 chat 段。
+   * chat 段为空时聊天行为与从前完全一致（不换目录、不换会话）。
+   * cfg.socialV2.globalBinding 在 loadConfig 里已归一成 { enabled, chat, work }；
+   * 这里再兜底一次，防测试/外部直接塞旧结构进来时读崩。
+   */
+  function readChatBinding() {
+    const out = { enabled: false, workspacePath: '', sessionId: '' };
+    if (!cfg) return out;
+    const socialCfg = cfg.socialV2;
+    if (!socialCfg) return out;
+    if (typeof socialCfg !== 'object') return out;
+    if (Array.isArray(socialCfg)) return out;
+    const raw = socialCfg.globalBinding;
+    if (!raw) return out;
+    if (typeof raw !== 'object') return out;
+    if (Array.isArray(raw)) return out;
+    out.enabled = raw.enabled === true;
+    const chat = (raw.chat && typeof raw.chat === 'object' && !Array.isArray(raw.chat)) ? raw.chat : null;
+    if (chat !== null) {
+      if (typeof chat.workspacePath === 'string') out.workspacePath = chat.workspacePath;
+      if (typeof chat.sessionId === 'string') out.sessionId = chat.sessionId;
+    }
+    return out;
+  }
+
   async function ensureSession(key) {
     const epoch = sessionEpoch;
     const policy = sessionPolicy(key);
@@ -12177,8 +12265,6 @@ let dispatchTimer = null;
     }
     if (sessionPromises.has(key)) return sessionPromises.get(key);
     const promise = (async () => {
-      const dir = cfg.sessionCwd ? String(cfg.sessionCwd) : path.join(STATE_DIR, 'agents');
-      fs.mkdirSync(dir, { recursive: true });
       let sessionId;
       let lastError = null;
       const preset = modePreset(key, currentMode, cfg);
@@ -12191,33 +12277,75 @@ let dispatchTimer = null;
         const wanted = currentMode === 'reserved2' ? (cfg.socialV2?.agentPreset || cfg.agentPreset) : cfg.agentPreset;
         throw new Error(`拒绝为 ${key} 创建会话：模式 ${currentMode} 需要 preset "${wanted}"，但它不在 DSH 可用清单中（${dshPresetIds.join(', ') || '未知'}）。回退到 DSH 默认 preset 会把本地工具暴露给 QQ 群；请先运行 node scripts/setup-dsh.mjs 并重启 DSH。`);
       }
-      // 归组：所有 QQ 会话挂到同一个 workspace（幂等创建），GUI 里不再散落「未分组」
-      // 创建顺序有安全含义：
-      //   1) workspace + agentPreset —— 正常路径；
-      //   2) workspace 无 preset     —— 仅 closed-agent 允许的降级（那里本就是完整工具面）；
-      //      群聊模式绝不走这一步：DSH 会给「无 preset 会话」套上默认 preset（standard）。
-      for (const withPreset of strictPreset ? [true] : [true, false]) {
-        try {
-          const wsValue = unwrap(await api.workspace.create({ path: dir }), 'workspace.create');
-          if (wsValue.created && cfg.workspaceTitle) {
-            await api.workspace.rename({ workspaceId: wsValue.workspace.workspaceId, title: cfg.workspaceTitle });
+      // ── 对话工作区绑定（2026-12-03 拆分 chat/work）─────────────────────────
+      // enabled 且挑了具体会话：主人私聊（重）建会话时优先复用绑定的那个会话；
+      // 该会话失效（session/not-found）→ 在绑定工作区里重建（走下面正常创建）。
+      // 只对主人私聊生效：群聊/别人的对话绝不复用一个可能带完整工具面的会话（防提权），
+      // 它们只继承目录。绑定的会话已被别的对话占用时也不抢（reverse 里查得到）。
+      const chatB = readChatBinding();
+      let adoptId = '';
+      if (chatB.enabled === true) {
+        if (chatB.sessionId !== '') {
+          const ownerKey = cfg.ownerQQ ? `private:${String(cfg.ownerQQ)}` : '';
+          if (ownerKey !== '') {
+            if (key === ownerKey) {
+              const wantedId = chatB.sessionId;
+              const holder = reverse.get(wantedId);
+              if (holder === undefined) {
+                try {
+                  const st = await api.callUnary('session/state', { sessionId: wantedId });
+                  unwrap(st, 'session/state');
+                  adoptId = wantedId;
+                } catch (error) {
+                  const message = String(error?.message ?? error);
+                  if (/not.?found|unknown session|no such session/i.test(message) === false) throw error;
+                  log(`对话工作区绑定的会话 ${wantedId} 已失效，将在绑定工作区里重建`);
+                }
+              }
+            }
           }
-          const params = { workspaceId: wsValue.workspace.workspaceId };
-          if (withPreset && preset) params.agentPreset = preset;
-          const value = unwrap(await api.sessions.create(params), 'session.create');
-          sessionId = value.sessionId;
-          if (withPreset && preset) {
-            log(`会话 ${key} 已挂载 preset ${preset}`);
-          } else if (preset) {
-            log(`⚠️ 会话 ${key} 未能挂载 preset ${preset}（${lastError?.message ?? '未知原因'}），已降级为无 preset 会话；请检查 ~/.dsh/.agent-presets/${preset} 后重启 DSH`);
-          }
-          break;
-        } catch (error) {
-          lastError = error;
         }
       }
-      if (!sessionId) {
-        throw new Error(`无法为 ${key} 创建 DSH 会话（模式 ${currentMode}，preset ${preset ?? '无'}）：${lastError?.message ?? '未知原因'}。已拒绝退化为 DSH 默认 preset 会话——那会把本地工具暴露给 QQ 群。`);
+      if (adoptId !== '') {
+        sessionId = adoptId;
+        log(`会话 ${key} 复用对话工作区绑定的会话 ${sessionId}`);
+      } else {
+        // 目录：对话工作区绑定（chat.workspacePath）> cfg.sessionCwd > state/agents。
+        // chat 段为空时目录行为与从前完全一致。这里只影响「会话住哪」，
+        // 派发判定（maybeDispatch / isLongTask）在 task-dispatch 侧，完全不受影响。
+        let dir = cfg.sessionCwd ? String(cfg.sessionCwd) : path.join(STATE_DIR, 'agents');
+        if (chatB.enabled === true) {
+          if (chatB.workspacePath.trim() !== '') dir = chatB.workspacePath.trim();
+        }
+        fs.mkdirSync(dir, { recursive: true });
+        // 归组：所有 QQ 会话挂到同一个 workspace（幂等创建），GUI 里不再散落「未分组」
+        // 创建顺序有安全含义：
+        //   1) workspace + agentPreset —— 正常路径；
+        //   2) workspace 无 preset     —— 仅 closed-agent 允许的降级（那里本就是完整工具面）；
+        //      群聊模式绝不走这一步：DSH 会给「无 preset 会话」套上默认 preset（standard）。
+        for (const withPreset of strictPreset ? [true] : [true, false]) {
+          try {
+            const wsValue = unwrap(await api.workspace.create({ path: dir }), 'workspace.create');
+            if (wsValue.created && cfg.workspaceTitle) {
+              await api.workspace.rename({ workspaceId: wsValue.workspace.workspaceId, title: cfg.workspaceTitle });
+            }
+            const params = { workspaceId: wsValue.workspace.workspaceId };
+            if (withPreset && preset) params.agentPreset = preset;
+            const value = unwrap(await api.sessions.create(params), 'session.create');
+            sessionId = value.sessionId;
+            if (withPreset && preset) {
+              log(`会话 ${key} 已挂载 preset ${preset}`);
+            } else if (preset) {
+              log(`⚠️ 会话 ${key} 未能挂载 preset ${preset}（${lastError?.message ?? '未知原因'}），已降级为无 preset 会话；请检查 ~/.dsh/.agent-presets/${preset} 后重启 DSH`);
+            }
+            break;
+          } catch (error) {
+            lastError = error;
+          }
+        }
+        if (!sessionId) {
+          throw new Error(`无法为 ${key} 创建 DSH 会话（模式 ${currentMode}，preset ${preset ?? '无'}）：${lastError?.message ?? '未知原因'}。已拒绝退化为 DSH 默认 preset 会话——那会把本地工具暴露给 QQ 群。`);
+        }
       }
       // 新版 DSH 事件流需要显式 follow 该会话，否则收不到 turn 事件。
       api.events.follow(sessionId);

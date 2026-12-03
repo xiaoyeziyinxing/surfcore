@@ -270,9 +270,327 @@ window.__ModuleLoader__.load({
       return out;
     }
 
+    /** 只收普通对象；数组 / null / 其它类型一律回 null。 */
+    function dispatchObj(value) {
+      if (typeof value !== "object") return null;
+      if (value === null) return null;
+      if (Array.isArray(value)) return null;
+      return value;
+    }
+
+    /** 全局绑定收形（2026-12-03 拆分）：{ enabled, chat:{…}, work:{…} }。
+     *  chat = 对话工作区（日常聊天会话住的地方），work = 工作工作区（工作工作区：与记忆 work 域配套，派发长任务的归属目录）。
+     *  旧格式（顶层直接带 workspacePath / sessionId）按 work 段理解——旧的全局绑定本来就是派发用的，
+     *  服务端落盘后顶层旧字段消失，这里只是为了读旧配置时不崩。 */
+    function dispatchGlobalBinding(raw) {
+      const g = dispatchObj(raw);
+      const top = g === null ? {} : g;
+      const part = (src) => {
+        const one = dispatchObj(src);
+        const safe = one === null ? {} : one;
+        return {
+          workspacePath: typeof safe.workspacePath === "string" ? safe.workspacePath : "",
+          workspaceId: typeof safe.workspaceId === "string" ? safe.workspaceId : "",
+          sessionId: typeof safe.sessionId === "string" ? safe.sessionId : "",
+        };
+      };
+      let workSrc = dispatchObj(top.work);
+      if (workSrc === null) {
+        let legacy = false;
+        if (typeof top.workspacePath === "string") legacy = true;
+        if (typeof top.workspaceId === "string") legacy = true;
+        if (typeof top.sessionId === "string") legacy = true;
+        if (legacy) workSrc = top;
+      }
+      const chatSrc = dispatchObj(top.chat);
+      return {
+        enabled: top.enabled === true,
+        chat: part(chatSrc),
+        work: part(workSrc),
+      };
+    }
+
+    /**
+     * 全局绑定卡（2026-12-03 拆分）：一张卡里上下两个子区块——
+     * 「对话工作区（chat）」对话工作区：与记忆 emotional 域配套，日常聊天会话的归属目录，「工作工作区（work）」工作工作区：与记忆 work 域配套，派发长任务的归属目录；
+     * 顶部共用一个「启用全局绑定」开关（enabled，不带 part 只改开关），两个区块各自独立保存
+     * （set-binding 带 part，写 socialV2.globalBinding 的对应段）。
+     */
+    function GlobalBindingCard() {
+      const [status, setStatus] = useState("loading");
+      const [enabled, setEnabled] = useState(false);
+      const [chat, setChat] = useState({ workspacePath: "", workspaceId: "", sessionId: "" });
+      const [work, setWork] = useState({ workspacePath: "", workspaceId: "", sessionId: "" });
+      const [workspaces, setWorkspaces] = useState([]);
+      const [sessions, setSessions] = useState([]);
+      const [listError, setListError] = useState("");
+      const [drafts, setDrafts] = useState({ chat: "", work: "" });
+      const [manual, setManual] = useState({ chat: false, work: false });
+      const [busy, setBusy] = useState(false);
+      const [msg, setMsg] = useState(null);
+      const savingRef = useRef(false);
+
+      const load = useCallback(async () => {
+        const r = await dispatchRequest(null);
+        if (r.ok === true) {
+          const g = dispatchGlobalBinding(r.global);
+          setEnabled(g.enabled);
+          setChat(g.chat);
+          setWork(g.work);
+          setDrafts({ chat: g.chat.workspacePath, work: g.work.workspacePath });
+          setWorkspaces(dispatchWorkspaces(r.workspaces));
+          setSessions(dispatchSessions(r.sessions));
+          let err = "";
+          if (typeof r.listError === "object") {
+            if (r.listError !== null) err = typeof r.listError.error === "string" ? r.listError.error : "";
+          }
+          setListError(err);
+          setStatus("ready");
+          return;
+        }
+        setStatus("unavailable");
+        setMsg({ kind: "err", text: (r.error ? r.error : "未检测到 SurfCore 控制台，任务派发不可用") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
+      }, []);
+
+      useEffect(() => { void load(); }, [load]);
+
+      /** 统一的写绑定：落盘 + 刷新界面 + 报错可见（part 决定写 chat 段还是 work 段）。 */
+      const savePart = useCallback(async (part, patch, okText) => {
+        if (savingRef.current) return false;
+        savingRef.current = true;
+        setBusy(true);
+        const r = await dispatchRequest({ action: "set-binding", scope: "global", part, patch });
+        savingRef.current = false;
+        setBusy(false);
+        if (r.ok === true) {
+          const g = dispatchGlobalBinding(r.binding);
+          setEnabled(g.enabled);
+          setChat(g.chat);
+          setWork(g.work);
+          setDrafts((prev) => ({ chat: g.chat.workspacePath, work: g.work.workspacePath }));
+          setMsg({ kind: "ok", text: okText });
+          return true;
+        }
+        setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "保存失败") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
+        return false;
+      }, []);
+
+      /** 顶部共用开关：不带 part、只带 enabled（服务端只改顶层 enabled）。 */
+      const toggleEnabled = useCallback(async (value) => {
+        setBusy(true);
+        const r = await dispatchRequest({ action: "set-binding", scope: "global", enabled: value });
+        setBusy(false);
+        if (r.ok === true) {
+          const g = dispatchGlobalBinding(r.binding);
+          setEnabled(g.enabled);
+          setMsg({ kind: "ok", text: g.enabled ? "✓ 已启用全局绑定" : "✓ 已关闭全局绑定（聊天与派发都回到各自默认）" });
+          return;
+        }
+        setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "切换失败") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
+      }, []);
+
+      /** 区块重置：带 part，清该段 sessionId（保留工作区路径）。 */
+      const resetPart = useCallback(async (part, okText) => {
+        setBusy(true);
+        const r = await dispatchRequest({ action: "reset-binding", scope: "global", part });
+        setBusy(false);
+        if (r.ok === true) {
+          const g = dispatchGlobalBinding(r.binding);
+          setChat(g.chat);
+          setWork(g.work);
+          setMsg({ kind: "ok", text: okText });
+          return;
+        }
+        setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "重置失败") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
+      }, []);
+
+      /** 卡片级重置（不带 part）：清两段 workspaceId + sessionId，保留 workspacePath 与 enabled。 */
+      const resetAll = useCallback(async () => {
+        setBusy(true);
+        const r = await dispatchRequest({ action: "reset-binding", scope: "global" });
+        setBusy(false);
+        if (r.ok === true) {
+          setManual({ chat: false, work: false });
+          setMsg({ kind: "ok", text: "✓ 绑定已重置，下次派发会自动重建工作区和会话" });
+          await load();
+          return;
+        }
+        setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "重置失败") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
+      }, [load]);
+
+      /** 工作区下拉：清空 / 挑一个现成目录 / 手动填路径（按 part 写对应段）。 */
+      const pickWorkspace = useCallback(async (part, value) => {
+        if (value === "") {
+          setManual((prev) => ({ chat: prev.chat, work: prev.work, [part]: false }));
+          await savePart(part, { workspacePath: "", workspaceId: "", sessionId: "" },
+            part === "chat" ? "✓ 对话工作区已清空：聊天维持现状" : "✓ 工作工作区已清空：派发回到自动创建");
+          return;
+        }
+        if (value === DISPATCH_MANUAL) {
+          setManual((prev) => ({ chat: prev.chat, work: prev.work, [part]: true }));
+          setMsg({ kind: "warn", text: "填一个目录绝对路径，失焦或点「保存路径」后生效" });
+          return;
+        }
+        setManual((prev) => ({ chat: prev.chat, work: prev.work, [part]: false }));
+        await savePart(part, { workspaceId: value, workspacePath: value, sessionId: "" }, "✓ 工作区已切到 " + value);
+      }, [savePart]);
+
+      /** 手动路径：失焦或点按钮都提交一次。 */
+      const saveManualPath = useCallback(async (part) => {
+        const next = drafts[part].trim();
+        if (next === "") {
+          setMsg({ kind: "warn", text: "路径不能为空；想用自动创建就回下拉选第一项" });
+          return;
+        }
+        await savePart(part, { workspacePath: next, workspaceId: next, sessionId: "" }, "✓ 工作区路径已保存：" + next);
+      }, [drafts, savePart]);
+
+      /** 会话下拉：自动新建 / 取消指定 / 指定某一个会话（按 part 写对应段）。 */
+      const pickSession = useCallback(async (part, value) => {
+        if (value === DISPATCH_SESSION_AUTO) {
+          await savePart(part, { sessionId: "" }, "✓ 已改为自动新建会话");
+          return;
+        }
+        if (value === DISPATCH_SESSION_NONE) {
+          await savePart(part, { sessionId: "" }, "✓ 已取消指定会话");
+          return;
+        }
+        let picked = null;
+        for (const one of sessions) {
+          if (one.sessionId === value) { picked = one; break; }
+        }
+        const patch = { sessionId: value };
+        if (picked !== null) {
+          if (picked.cwd !== "") {
+            patch.workspacePath = picked.cwd;
+            patch.workspaceId = picked.cwd;
+          }
+        }
+        const title = picked === null ? value : picked.title;
+        await savePart(part, patch, "✓ 已绑定会话：" + title);
+      }, [sessions, savePart]);
+
+      /** 一个子区块（chat / work）：工作区下拉 + 该工作区内会话下拉 + 独立保存。 */
+      const renderPart = (kind, title, desc) => {
+        const partBinding = kind === "chat" ? chat : work;
+        const currentPath = partBinding.workspacePath;
+        const firstOption = kind === "chat"
+          ? { value: "", label: "不绑定（聊天维持现状）" }
+          : { value: "", label: "自动创建（state/dispatch/派发）" };
+        const workspaceOptions = [firstOption];
+        for (const one of workspaces) {
+          workspaceOptions.push({ value: one.path, label: one.path + "（" + one.sessionCount + " 个会话）" });
+        }
+        workspaceOptions.push({ value: DISPATCH_MANUAL, label: "手动填写路径…" });
+        let workspaceValue = "";
+        if (currentPath !== "") {
+          let matchedPath = "";
+          for (const one of workspaceOptions) {
+            if (one.value === "") continue;
+            if (one.value === DISPATCH_MANUAL) continue;
+            if (dispatchPathKey(one.value) === dispatchPathKey(currentPath)) { matchedPath = one.value; break; }
+          }
+          workspaceValue = matchedPath === "" ? DISPATCH_MANUAL : matchedPath;
+        }
+        const manualVisible = manual[kind] ? true : workspaceValue === DISPATCH_MANUAL;
+        // 会话按本段工作区过滤（目录相同才列出来，宽松路径比较）；路径为空时不筛。
+        const matchedSessions = [];
+        for (const one of sessions) {
+          if (currentPath.trim() === "") { matchedSessions.push(one); continue; }
+          if (dispatchPathKey(one.cwd) === dispatchPathKey(currentPath)) matchedSessions.push(one);
+        }
+        const sessionOptions = [
+          { value: DISPATCH_SESSION_AUTO, label: "自动新建会话" },
+          { value: DISPATCH_SESSION_NONE, label: "不绑定会话" },
+        ];
+        for (const one of matchedSessions) {
+          const flag = one.running ? " · 运行中" : "";
+          sessionOptions.push({
+            value: one.sessionId,
+            label: one.title + " · " + dispatchTimeLabel(one.updatedAt) + " · " + one.sessionId.slice(-8) + flag,
+          });
+        }
+        if (partBinding.sessionId !== "") {
+          let known = false;
+          for (const one of sessionOptions) {
+            if (one.value === partBinding.sessionId) { known = true; break; }
+          }
+          if (!known) {
+            sessionOptions.push({ value: partBinding.sessionId, label: "已绑定（当前工作区里没找到）· " + partBinding.sessionId.slice(-8) });
+          }
+        }
+        const sessionValue = partBinding.sessionId !== "" ? partBinding.sessionId : DISPATCH_SESSION_AUTO;
+        const sessionHint = currentPath.trim() === ""
+          ? (kind === "chat"
+            ? "工作区没绑定：会话下拉先不筛；绑定工作区后这里只列该目录里的会话。"
+            : "工作区是「自动创建」，这里不筛会话；派发时引擎会在目标目录里自己建一个。")
+          : "只列「" + currentPath + "」里的会话（" + matchedSessions.length + " 个）；换工作区后这里会跟着换。";
+        const partActions = [];
+        if (manualVisible) {
+          partActions.push(h(Btn, { kind: "primary", onClick: () => { void saveManualPath(kind); }, disabled: busy === true }, "保存路径"));
+        }
+        partActions.push(h(Btn, { onClick: () => { void resetPart(kind, kind === "chat" ? "✓ 已解除对话工作区的会话绑定" : "✓ 已解除工作工作区的会话绑定"); }, disabled: busy === true }, "解除会话绑定"));
+        const workspaceHint = kind === "chat"
+          ? "下拉里是你在用过的目录；选「手动填写路径…」可以自己写一个。留空 = 聊天维持现状"
+          : "下拉里是你在用过的目录；选「手动填写路径…」可以自己写一个。留空 = 派发自动建工作区";
+        return h("div", { className: "cqw-card", style: { marginTop: "10px" } },
+          h("h5", null, title, h("span", { className: "cqw-badge" }, partBinding.sessionId === "" ? "会话未指定" : "已绑会话")),
+          h("p", null, desc),
+          h(Field, { label: "工作区", hint: workspaceHint },
+            h("select", {
+              className: "cqw-select cqw-wide", value: workspaceValue, disabled: busy === true,
+              onChange: (e) => { void pickWorkspace(kind, e.target.value); },
+            }, ...workspaceOptions.map((opt) => h("option", { key: opt.value, value: opt.value }, opt.label)))),
+          manualVisible ? h(Field, { label: "手动填写工作区路径", hint: "目录绝对路径；失焦或点「保存路径」后生效" },
+            h("input", {
+              className: "cqw-input cqw-wide", value: drafts[kind], placeholder: "例如 C:\\紫轩工作区",
+              onChange: (e) => setDrafts((prev) => ({ chat: prev.chat, work: prev.work, [kind]: e.target.value })), onBlur: () => { void saveManualPath(kind); },
+            })) : null,
+          h(Field, { label: "绑定会话", hint: sessionHint },
+            h("select", {
+              className: "cqw-select cqw-wide", value: sessionValue, disabled: busy === true,
+              onChange: (e) => { void pickSession(kind, e.target.value); },
+            }, ...sessionOptions.map((opt) => h("option", { key: opt.value, value: opt.value }, opt.label)))),
+          h("div", { className: "cqw-kv" }, h("span", null, "当前绑定"),
+            h("span", { className: "cqw-mono" },
+              (partBinding.workspaceId === "" ? "工作区未指定" : partBinding.workspaceId) + " · "
+              + (partBinding.sessionId === "" ? "会话未指定" : partBinding.sessionId))),
+          h("div", { className: "cqw-actions" }, ...partActions));
+      };
+
+      const rows = [];
+      rows.push(h("p", null, "全局绑定分两个角色：对话工作区（日常聊天会话住的地方）和工作工作区（工作工作区：与记忆 work 域配套，派发长任务的归属目录）。顶部开关一起控制，两个区块各自独立保存；全局绑定的优先级高于各通道页签里的单独绑定。"));
+      if (status === "loading") {
+        rows.push(h("div", { className: "cqw-hint", style: { marginTop: "6px" } }, "读取派发配置中…"));
+      }
+      if (status === "ready") {
+        if (listError !== "") {
+          rows.push(h("div", { className: "cqw-msg cqw-warn" }, listError + "\n→ 开关与绑定仍可用，只是下拉里暂时没有可选项。"));
+        }
+        rows.push(h(Field, { label: "启用全局绑定", hint: "关 = 一切照旧：聊天维持现状，长任务走各通道自己的绑定或正常 AI 回合" },
+          h(Check, { checked: enabled, onChange: (e) => { void toggleEnabled(e.target.checked); } })));
+        rows.push(renderPart("chat", "对话工作区", "对话工作区：与记忆 emotional 域配套，日常聊天会话的归属目录。启用全局绑定并填了路径后，新建或重建的聊天会话会固定在这个工作区（聊天本身不受影响，只是会话归属变了）；「绑定会话」只在主人私聊的会话（重）建时复用。"));
+        rows.push(renderPart("work", "工作工作区", "派发的长任务在这里执行：启用后，QQ / B站 / 抖音收到的长任务（超过 40 字，或含帮我 / 整理 / 研究 / 实现 / 修复这类任务词）都下发到这个工作区的会话独立执行，每 60 秒盯一次、完成后回报；聊天消息不受影响，照常由当前对话处理。"));
+        const cardActions = [];
+        cardActions.push(h(Btn, { onClick: () => { void load(); }, disabled: busy === true }, "刷新清单"));
+        cardActions.push(h(Btn, { onClick: () => { void resetAll(); }, disabled: busy === true }, "重置绑定（两段）"));
+        rows.push(h("div", { className: "cqw-actions" }, ...cardActions));
+      }
+      if (msg !== null) {
+        const cls = msg.kind === "ok" ? "cqw-msg cqw-ok" : (msg.kind === "warn" ? "cqw-msg cqw-warn" : "cqw-msg cqw-err");
+        rows.push(h("div", { className: cls }, msg.text));
+      }
+      const badge = status === "ready" ? (enabled ? "开" : "关") : "不可用";
+      return h("div", { className: "cqw-card" },
+        h("h4", null, "全局绑定（对话工作区 / 工作工作区）", h("span", { className: "cqw-badge" }, badge)),
+        ...rows);
+    }
+
     function DispatchCard({ channel, scope }) {
       const isGlobal = scope === "global";
-      const label = isGlobal ? "全局" : (channel === "qq" ? "QQ" : channel === "bili" ? "B站" : "抖音");
+      // 全局卡（2026-12-03 拆分）：总览页挂载点不变，渲染交给 GlobalBindingCard。
+      if (isGlobal) return h(GlobalBindingCard);
+      const label = channel === "qq" ? "QQ" : (channel === "bili" ? "B站" : "抖音");
       const [status, setStatus] = useState("loading");
       const [binding, setBinding] = useState({ workspacePath: "", workspaceId: "", sessionId: "", dispatchEnabled: false, enabled: false });
       const [workspaces, setWorkspaces] = useState([]);
@@ -287,16 +605,11 @@ window.__ModuleLoader__.load({
       const load = useCallback(async () => {
         const r = await dispatchRequest(null);
         if (r.ok === true) {
-          let next = null;
-          if (isGlobal) {
-            next = dispatchBinding(r.global);
-          } else {
-            let all = {};
-            if (typeof r.bindings === "object") {
-              if (r.bindings !== null) all = r.bindings;
-            }
-            next = dispatchBinding(all[channel]);
+          let all = {};
+          if (typeof r.bindings === "object") {
+            if (r.bindings !== null) all = r.bindings;
           }
+          const next = dispatchBinding(all[channel]);
           setBinding(next);
           setDraftPath(next.workspacePath);
           setWorkspaces(dispatchWorkspaces(r.workspaces));
@@ -311,7 +624,7 @@ window.__ModuleLoader__.load({
         }
         setStatus("unavailable");
         setMsg({ kind: "err", text: (r.error ? r.error : "未检测到 SurfCore 控制台，任务派发不可用") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
-      }, [channel, isGlobal]);
+      }, [channel]);
 
       useEffect(() => { void load(); }, [load]);
 
@@ -320,7 +633,7 @@ window.__ModuleLoader__.load({
         if (savingRef.current) return false;
         savingRef.current = true;
         setBusy(true);
-        const r = await dispatchRequest({ action: "set-binding", channel, scope: isGlobal ? "global" : "channel", patch });
+        const r = await dispatchRequest({ action: "set-binding", channel, scope: "channel", patch });
         savingRef.current = false;
         setBusy(false);
         if (r.ok === true) {
@@ -332,7 +645,7 @@ window.__ModuleLoader__.load({
         }
         setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "保存失败") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
         return false;
-      }, [channel, isGlobal]);
+      }, [channel]);
 
       /** 工作区下拉：自动创建 / 挑一个现成目录 / 手动填路径。 */
       const pickWorkspace = useCallback(async (value) => {
@@ -385,24 +698,24 @@ window.__ModuleLoader__.load({
         await saveBinding(patch, "✓ 已绑定会话：" + title);
       }, [sessions, saveBinding]);
 
-      // 开关是立即生效项：拨动就直接落盘。全局开关写 enabled，通道开关写 dispatchEnabled。
+      // 开关是立即生效项：拨动就直接落盘。通道开关写 dispatchEnabled。
       const toggleEnabled = useCallback(async (value) => {
         setBusy(true);
-        const patch = isGlobal ? { enabled: value } : { dispatchEnabled: value };
-        const r = await dispatchRequest({ action: "set-binding", channel, scope: isGlobal ? "global" : "channel", patch });
+        const patch = { dispatchEnabled: value };
+        const r = await dispatchRequest({ action: "set-binding", channel, scope: "channel", patch });
         setBusy(false);
         if (r.ok === true) {
           const one = dispatchBinding(r.binding);
           setBinding((prev) => ({ ...prev, dispatchEnabled: one.dispatchEnabled, enabled: one.enabled }));
-          setMsg({ kind: "ok", text: one.enabled ? "✓ 已启用全局派发" : "✓ 已关闭全局派发" });
+          setMsg({ kind: "ok", text: one.dispatchEnabled ? "✓ 已开启任务派发" : "✓ 已关闭任务派发" });
           return;
         }
         setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "切换失败") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
-      }, [channel, isGlobal]);
+      }, [channel]);
 
       const resetBinding = useCallback(async () => {
         setBusy(true);
-        const r = await dispatchRequest({ action: "reset-binding", channel, scope: isGlobal ? "global" : "channel" });
+        const r = await dispatchRequest({ action: "reset-binding", channel, scope: "channel" });
         setBusy(false);
         if (r.ok === true) {
           setManualMode(false);
@@ -411,11 +724,11 @@ window.__ModuleLoader__.load({
           return;
         }
         setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "重置失败") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
-      }, [channel, isGlobal, load]);
+      }, [channel, load]);
 
       // ── 下拉选项 ──────────────────────────────────────────────────────────
       const currentPath = binding.workspacePath;
-      const workspaceOptions = [{ value: "", label: isGlobal ? "自动创建（state/dispatch/<通道>）" : "自动创建（state/dispatch/" + channel + "）" }];
+      const workspaceOptions = [{ value: "", label: "自动创建（state/dispatch/" + channel + "）" }];
       for (const one of workspaces) {
         workspaceOptions.push({ value: one.path, label: one.path + "（" + one.sessionCount + " 个会话）" });
       }
@@ -461,14 +774,10 @@ window.__ModuleLoader__.load({
       }
       const sessionValue = binding.sessionId !== "" ? binding.sessionId : DISPATCH_SESSION_AUTO;
 
-      const switchOn = isGlobal ? binding.enabled : binding.dispatchEnabled;
+      const switchOn = binding.dispatchEnabled;
       const badge = status === "ready" ? (switchOn ? "开" : "关") : "不可用";
       const rows = [];
-      if (isGlobal) {
-        rows.push(h("p", null, "绑定一次，QQ / B站 / 抖音 所有社交软件共用。启用后，三个软件里收到的长任务（超过 40 字，或含帮我 / 整理 / 研究 / 实现 / 修复这类任务词）都下发给下面绑定的 DSH 会话独立执行，每 60 秒盯一次、完成后回报；聊天消息不受影响，照常由当前对话处理。全局绑定的优先级高于各通道页签里的单独绑定。"));
-      } else {
-        rows.push(h("p", null, "长任务（超过 40 字，或含帮我 / 整理 / 研究 / 实现 / 修复这类任务词）不再占用当前对话。开着时，" + label + " 里发来的这类话会甩给绑定的 DSH 会话独立执行，每 60 秒盯一次，完成后回报；正常聊天不受影响。"));
-      }
+      rows.push(h("p", null, "长任务（超过 40 字，或含帮我 / 整理 / 研究 / 实现 / 修复这类任务词）不再占用当前对话。开着时，" + label + " 里发来的这类话会甩给绑定的 DSH 会话独立执行，每 60 秒盯一次，完成后回报；正常聊天不受影响。如果总览页的全局绑定开着，则以全局绑定（工作工作区）为准，这里的单独绑定不生效。"));
       if (status === "loading") {
         rows.push(h("div", { className: "cqw-hint", style: { marginTop: "6px" } }, "读取派发配置中…"));
       }
@@ -496,7 +805,7 @@ window.__ModuleLoader__.load({
             className: "cqw-select cqw-wide", value: sessionValue, disabled: busy === true,
             onChange: (e) => { void pickSession(e.target.value); },
           }, ...sessionOptions.map((opt) => h("option", { key: opt.value, value: opt.value }, opt.label)))));
-        rows.push(h(Field, { label: isGlobal ? "启用全局派发" : "开启任务派发", hint: isGlobal ? "关 = 一切照旧，长任务也走正常 AI 回合" : "关 = 本通道一切照旧，长任务也走正常 AI 回合" },
+        rows.push(h(Field, { label: "开启任务派发", hint: "关 = 本通道一切照旧，长任务也走正常 AI 回合" },
           h(Check, { checked: switchOn, onChange: (e) => { void toggleEnabled(e.target.checked); } })));
         rows.push(h("div", { className: "cqw-kv" }, h("span", null, "当前绑定"),
           h("span", { className: "cqw-mono" },
@@ -514,9 +823,8 @@ window.__ModuleLoader__.load({
         const cls = msg.kind === "ok" ? "cqw-msg cqw-ok" : (msg.kind === "warn" ? "cqw-msg cqw-warn" : "cqw-msg cqw-err");
         rows.push(h("div", { className: cls }, msg.text));
       }
-      const cardTitle = isGlobal ? "全局任务派发（所有社交软件共用）" : "任务派发";
       return h("div", { className: "cqw-card" },
-        h("h4", null, cardTitle, h("span", { className: "cqw-badge" }, badge)),
+        h("h4", null, "任务派发", h("span", { className: "cqw-badge" }, badge)),
         ...rows);
     }
     // dispatch-card:end

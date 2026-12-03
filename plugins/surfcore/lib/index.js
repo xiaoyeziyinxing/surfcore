@@ -4156,11 +4156,16 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ${writeOut('$
   // 两个插件由同一个 DSH web server 提供、同源，所以前端直接 fetch 这个前缀即可，
   // 不产生跨包 import（dsh-channels 保持零跨包依赖）。
   //
-  //   GET  → 读三个通道的绑定（只读，不回显任何 token / cookie）
+  //   GET  → 读三个通道的绑定 + 全局绑定（{ enabled, chat, work } 两段拆分，2026-12-03）
   //          顺带回一份「可选清单」：workspaces（会话目录去重聚合）+ sessions（最近 300 条）
   //   POST → { action: 'reset-binding', channel } 清空 workspaceId / sessionId
+  //          { action: 'reset-binding', scope: 'global', part: 'chat'|'work' } 清该段 sessionId
+  //            （缺 part 时清两段的 workspaceId + sessionId，保留 workspacePath 与 enabled）
   //          { action: 'set-binding', channel, patch: { workspacePath?, workspaceId?,
   //                  sessionId?, dispatchEnabled? } }
+  //          { action: 'set-binding', scope: 'global', part: 'chat'|'work',
+  //                  patch: { workspacePath?, workspaceId?, sessionId?, enabled? } }
+  //            （scope=global 必须带 part 指明写哪一段；只切顶层开关时可省 part、只带 enabled）
   //
   // 实际的派发 / 监控 / 回报都在 QQ 桥接进程里；这个端点只改配置文件，
   // 桥接下次派发时读到空 id 就会重新创建工作区和会话。
@@ -4358,25 +4363,56 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ${writeOut('$
     return out;
   }
 
-  /** 全局绑定归一（2026-12-03）：结构与通道绑定相同，开关字段名是 enabled。
-   *  绑定一次，QQ / B站 / 抖音 共用；优先级高于通道绑定。 */
-  function normalizeGlobalBinding(input) {
+  /** 全局绑定单段归一（2026-12-03 拆分）：workspacePath / workspaceId / sessionId 三个字符串字段。 */
+  function normalizeGlobalPart(input) {
     const safe = plainObject(input) ? input : {};
     return {
       workspacePath: typeof safe.workspacePath === 'string' ? safe.workspacePath : '',
       workspaceId: typeof safe.workspaceId === 'string' ? safe.workspaceId : '',
       sessionId: typeof safe.sessionId === 'string' ? safe.sessionId : '',
+    };
+  }
+
+  /** 全局绑定归一（2026-12-03 拆分 chat/work）：enabled 在顶层，chat / work 两段各拿三字段。
+   *  chat = 对话工作区（日常聊天会话住的地方），work = 工作工作区（派发长任务跑的地方）。
+   *  旧格式（顶层直接是 workspacePath/sessionId，旧的全局绑定本来就是派发用的）→ 迁到 work 段，
+   *  chat 段留空；落盘时（writeGlobalBinding）顶层旧字段随新结构一并消失。 */
+  function normalizeGlobalBinding(input) {
+    const safe = plainObject(input) ? input : {};
+    const chatSrc = plainObject(safe.chat) ? safe.chat : null;
+    const workSrc = plainObject(safe.work) ? safe.work : null;
+    let workPart = workSrc;
+    if (workPart === null) {
+      let legacy = false;
+      if (typeof safe.workspacePath === 'string') legacy = true;
+      if (typeof safe.workspaceId === 'string') legacy = true;
+      if (typeof safe.sessionId === 'string') legacy = true;
+      if (legacy) workPart = safe;
+    }
+    if (workPart === null) workPart = {};
+    return {
       enabled: safe.enabled === true,
+      chat: normalizeGlobalPart(chatSrc === null ? {} : chatSrc),
+      work: normalizeGlobalPart(workPart),
     };
   }
 
   /** 写回全局绑定（saveQqConfig：先备份再原子落盘）。
-   *  只覆盖本次 patch 的那几个字段；返回落盘后的那一项；不含任何凭据。 */
-  function writeGlobalBinding(patch) {
+   *  part='chat'|'work'：patch 并进对应段；缺省（含 'both' 之外的空值）并进 work——
+   *  引擎回写（persistBinding）走的默认路径就是 work。'both'：两段都并（reset 不带 part 用）。
+   *  setEnabled 是布尔时同时改顶层 enabled。落盘始终是新结构（顶层旧字段随之消失）；
+   *  返回落盘后的整项；不含任何凭据。 */
+  function writeGlobalBinding(patch, part, setEnabled) {
     const current = readQqConfig().config;
     const social = plainObject(current.socialV2) ? current.socialV2 : {};
     const known = normalizeGlobalBinding(social.globalBinding);
-    const next = { ...known, ...patch };
+    const next = { enabled: known.enabled, chat: known.chat, work: known.work };
+    const patchObj = plainObject(patch) ? patch : null;
+    if (patchObj !== null) {
+      if (part !== 'chat') next.work = { ...next.work, ...patchObj };
+      if (part === 'chat' ? true : (part === 'both' ? true : false)) next.chat = { ...next.chat, ...patchObj };
+    }
+    if (typeof setEnabled === 'boolean') next.enabled = setEnabled;
     const nextSocial = { ...social, globalBinding: next };
     const saved = saveQqConfig({ ...current, socialV2: nextSocial });
     let savedSocial = {};
@@ -4467,8 +4503,16 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ${writeOut('$
     if (action === 'reset-binding') {
       // 重置只清 workspaceId / sessionId，不动工作区路径与开关。
       if (scope === 'global') {
-        const binding = writeGlobalBinding({ workspaceId: '', sessionId: '' });
-        json(res, 200, { ok: true, scope, channel, binding });
+        const part = String(typeof bodyObj.part === 'string' ? bodyObj.part : '');
+        const knownPart = part === 'chat' ? 'chat' : (part === 'work' ? 'work' : '');
+        if (knownPart === '') {
+          // 不带 part：两段会话都清（保留工作区路径 + enabled）。
+          const binding = writeGlobalBinding({ workspaceId: '', sessionId: '' }, 'both');
+          json(res, 200, { ok: true, scope, channel, part: 'both', binding });
+          return;
+        }
+        const binding = writeGlobalBinding({ workspaceId: '', sessionId: '' }, knownPart);
+        json(res, 200, { ok: true, scope, channel, part: knownPart, binding });
         return;
       }
       const binding = writeChannelBinding(channel, { workspaceId: '', sessionId: '' });
@@ -4502,14 +4546,27 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ${writeOut('$
         }
       }
       if (scope === 'global') {
-        // 全局只认自己的四个字段；dispatchEnabled 是通道字段，写进来也不落 global。
+        // 全局只认自己的三个段字段（workspacePath / workspaceId / sessionId）+ 顶层 enabled；
+        // dispatchEnabled 是通道字段，写进来也不落 global。
+        const part = String(typeof bodyObj.part === 'string' ? bodyObj.part : '');
+        const hasEnabled = typeof patchObj.enabled === 'boolean';
+        const knownPart = part === 'chat' ? 'chat' : (part === 'work' ? 'work' : '');
+        if (knownPart === '') {
+          if (hasEnabled === false) {
+            json(res, 400, { ok: false, code: 'DISPATCH_PART', error: '全局绑定必须指定 part：chat（对话工作区）或 work（工作工作区）', hint: 'body 传 { action: set-binding, scope: global, part: chat|work, patch: {…} }；只改开关时 patch 里带 enabled 即可不带 part' });
+            return;
+          }
+          // 只改顶层开关：part 可省略。
+          const binding = writeGlobalBinding({}, 'none', patchObj.enabled);
+          json(res, 200, { ok: true, scope: 'global', channel, part: '', binding });
+          return;
+        }
         const globalPatch = {};
         if (typeof next.workspacePath === 'string') globalPatch.workspacePath = next.workspacePath;
         if (typeof next.workspaceId === 'string') globalPatch.workspaceId = next.workspaceId;
         if (typeof next.sessionId === 'string') globalPatch.sessionId = next.sessionId;
-        if (typeof patchObj.enabled === 'boolean') globalPatch.enabled = patchObj.enabled;
-        const binding = writeGlobalBinding(globalPatch);
-        json(res, 200, { ok: true, scope: 'global', channel, binding });
+        const binding = writeGlobalBinding(globalPatch, part, hasEnabled ? patchObj.enabled : undefined);
+        json(res, 200, { ok: true, scope: 'global', channel, part, binding });
         return;
       }
       const binding = writeChannelBinding(channel, next);
