@@ -1098,6 +1098,164 @@ window.__ModuleLoader__.load({
     }
     // memory-v2-card:end
 
+    // qq-bridge-card:begin
+    /**
+     * 「独立 QQ 桥（bridge-lite）」卡片（2026-12-03，总览页；架构独立化 Phase D）。
+     *
+     * 数据流：本组件 ⇄ fetch /dsh-channels/api/qq-bridge ⇄ lib/qq-bridge.js
+     * （@snowluma/sdk WS 收事件 + OneBot HTTP 发回，会话投递给 DSH）。
+     * 开关/端点/白名单存 channels.json 顶层 qqBridge 段；accessToken 单独走 set-token，
+     * 界面只回显掩码。降级：fetch 失败显示不可用文案，不白屏。
+     */
+    const QQ_BRIDGE_API = "/dsh-channels/api/qq-bridge";
+
+    async function qqBridgeRequest(body) {
+      let res = null;
+      try {
+        const init = { headers: { accept: "application/json" } };
+        if (body !== null) {
+          init.method = "POST";
+          init.headers["content-type"] = "application/json";
+          init.body = JSON.stringify(body);
+        }
+        res = await fetch(QQ_BRIDGE_API, init);
+      } catch (error) {
+        return { ok: false, code: "QQ_BRIDGE_NETWORK", error: "连不上 dsh-channels 接口", hint: "确认 dsh-channels 插件已启用，然后刷新本页" };
+      }
+      let text = "";
+      try { text = await res.text(); } catch { text = ""; }
+      let data = null;
+      try { data = text === "" ? null : JSON.parse(text); } catch { data = null; }
+      if (typeof data !== "object") data = null;
+      if (data === null) {
+        return { ok: false, code: "QQ_BRIDGE_UNAVAILABLE", error: "独立 QQ 桥接口不可用", hint: "确认 dsh-channels 插件已启用后刷新本页" };
+      }
+      return data;
+    }
+
+    function QqBridgeCard() {
+      const [status, setStatus] = useState("loading");
+      const [cfg, setCfg] = useState({ enabled: false, wsUrl: "", httpUrl: "", owner: "", whitelist: [], accessTokenMasked: "", tokenPresent: false, connected: false, sessions: [], lastError: "" });
+      const [wsUrl, setWsUrl] = useState("");
+      const [httpUrl, setHttpUrl] = useState("");
+      const [whitelistText, setWhitelistText] = useState("");
+      const [tokenInput, setTokenInput] = useState("");
+      const [busy, setBusy] = useState("");
+      const [msg, setMsg] = useState(null);
+
+      const load = useCallback(async () => {
+        const r = await qqBridgeRequest(null);
+        if (r.ok === true) {
+          setCfg(r);
+          setWsUrl(typeof r.wsUrl === "string" ? r.wsUrl : "");
+          setHttpUrl(typeof r.httpUrl === "string" ? r.httpUrl : "");
+          setWhitelistText(Array.isArray(r.whitelist) ? r.whitelist.join(", ") : "");
+          setStatus("ready");
+          return;
+        }
+        setStatus("unavailable");
+        setMsg({ kind: "err", text: (r.error ? r.error : "独立 QQ 桥接口不可用") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
+      }, []);
+
+      useEffect(() => { void load(); }, [load]);
+
+      const saveConfig = useCallback(async (nextEnabled) => {
+        setBusy("save");
+        const body = { action: "set", wsUrl, httpUrl, whitelist: whitelistText };
+        if (nextEnabled !== undefined) body.enabled = nextEnabled === true;
+        const r = await qqBridgeRequest(body);
+        setBusy("");
+        if (r.ok === true) {
+          await load();
+          setMsg({ kind: "ok", text: "✓ " + (r.note ? r.note : "已保存") + (nextEnabled === true ? "；宿主重启后 bridge-lite 生效" : "") });
+          return;
+        }
+        setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "保存失败") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
+      }, [wsUrl, httpUrl, whitelistText, load]);
+
+      const saveToken = useCallback(async () => {
+        setBusy("token");
+        const r = await qqBridgeRequest({ action: "set-token", token: tokenInput });
+        setBusy("");
+        if (r.ok === true) {
+          setTokenInput("");
+          await load();
+          setMsg({ kind: "ok", text: "✓ " + (r.note ? r.note : "accessToken 已保存（只回掩码）") });
+          return;
+        }
+        setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "保存失败") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
+      }, [tokenInput, load]);
+
+      const probe = useCallback(async () => {
+        setBusy("probe");
+        const r = await qqBridgeRequest({ action: "status" });
+        setBusy("");
+        if (r.ok === true && r.probe) {
+          const p = r.probe;
+          const lines = [];
+          lines.push("WS：" + (p.ws ? p.ws : "未知") + "；HTTP：" + (p.http ? p.http : "未知"));
+          if (p.login) {
+            if (p.login.nickname) lines.push("登录号：" + p.login.nickname + (p.login.userId ? "（" + p.login.userId + "）" : ""));
+          }
+          if (p.error) lines.push("错误：" + p.error);
+          setMsg({ kind: p.ok === true ? "ok" : "err", text: (p.ok === true ? "✓ 探活通过\n" : "✗ 探活未通过\n") + lines.join("\n") + (p.ok === true ? "" : "\n→ 确认 SnowLuma 网关在跑、wsUrl/httpUrl/accessToken 填对") });
+          return;
+        }
+        setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "探活失败") + "\n→ " + (r.hint ? r.hint : "确认 SnowLuma 网关在跑") });
+      }, []);
+
+      if (status === "unavailable") {
+        return h("div", { className: "cqw-card" },
+          h("h4", null, "独立 QQ 桥（bridge-lite）", h("span", { className: "cqw-badge" }, "不可用")),
+          msg !== null ? h("div", { className: "cqw-msg cqw-err" }, msg.text) : null);
+      }
+
+      const rows = [];
+      rows.push(h("p", null, "dsh-channels 自带的精简 QQ 桥：不装 SurfCore 也能收发 QQ 消息（主人私聊必回；群聊要在白名单里且被 @ 才回）。只带时间提示、记忆关联和情绪联动，黑话表、表情包、人格卡文件这些高级功能仍在 SurfCore 桥里。"));
+      rows.push(h("div", { className: "cqw-msg cqw-warn" }, "⚠ 开启前先在 SurfCore 设置里关掉它的桥接：两个桥同时连同一个 SnowLuma 网关会重复回复。"));
+      if (status === "loading") {
+        rows.push(h("div", { className: "cqw-hint", style: { marginTop: "6px" } }, "读取独立桥状态中…"));
+      }
+      if (status === "ready") {
+        rows.push(h("div", { className: "cqw-kv" }, h("span", null, "连接"), h("span", { className: "cqw-mono" }, cfg.connected === true ? "已连接" : (cfg.enabled === true ? "已开启但未连接" : "未开启"))));
+        rows.push(h("div", { className: "cqw-kv" }, h("span", null, "accessToken"), h("span", { className: "cqw-mono" }, cfg.tokenPresent === true ? cfg.accessTokenMasked : "（未填）")));
+        if (cfg.lastError) {
+          rows.push(h("div", { className: "cqw-msg cqw-err" }, "最近错误：" + cfg.lastError));
+        }
+        if (Array.isArray(cfg.sessions)) {
+          if (cfg.sessions.length > 0) {
+            rows.push(h("div", { className: "cqw-kv" }, h("span", null, "会话绑定"), h("span", { className: "cqw-mono" }, cfg.sessions.length + " 个会话（" + cfg.sessions.slice(0, 3).join("、") + (cfg.sessions.length > 3 ? " …" : "") + "）")));
+          }
+        }
+        rows.push(h(Field, { label: "启用独立 QQ 桥", hint: "写入 channels.json 顶层 qqBridge.enabled；宿主重启后生效" },
+          h(Check, { checked: cfg.enabled === true, onChange: (e) => { void saveConfig(e.target.checked); } })));
+        rows.push(h(Field, { label: "WebSocket 地址（收消息）", hint: "SnowLuma 网关的 OneBot WebSocket，默认 ws://127.0.0.1:3001" },
+          h("input", { className: "cqw-input", value: wsUrl, onChange: (e) => setWsUrl(e.target.value), placeholder: "ws://127.0.0.1:3001" })));
+        rows.push(h(Field, { label: "HTTP 地址（发消息）", hint: "OneBot HTTP API，默认 http://127.0.0.1:3000；注意别填成 WS 端口" },
+          h("input", { className: "cqw-input", value: httpUrl, onChange: (e) => setHttpUrl(e.target.value), placeholder: "http://127.0.0.1:3000" })));
+        rows.push(h(Field, { label: "白名单", hint: "逗号分隔：private:主人QQ 之外的私聊、group:群号；主人私聊不用填，必回" },
+          h("input", { className: "cqw-input", value: whitelistText, onChange: (e) => setWhitelistText(e.target.value), placeholder: "group:123456, private:654321" })));
+        rows.push(h("div", { style: { display: "flex", gap: "8px", marginTop: "10px" } },
+          h(Btn, { onClick: () => { void saveConfig(undefined); }, disabled: busy === "save" }, busy === "save" ? "保存中…" : "保存配置"),
+          h(Btn, { onClick: () => { void probe(); }, disabled: busy === "probe" }, busy === "probe" ? "探活中…" : "探活")));
+        rows.push(h(Field, { label: "accessToken", hint: cfg.tokenPresent === true ? "已保存（" + cfg.accessTokenMasked + "）；输入新值再点保存即可重设" : "SnowLuma 网关令牌；首次启动会尝试从 SurfCore 配置迁移，读不到才需要手填" },
+          h("input", { className: "cqw-input", type: "password", value: tokenInput, onChange: (e) => setTokenInput(e.target.value), placeholder: cfg.tokenPresent === true ? "已保存（" + cfg.accessTokenMasked + "）" : "粘贴网关 accessToken" })));
+        rows.push(h("div", { style: { marginTop: "8px" } },
+          h(Btn, { onClick: () => { void saveToken(); }, disabled: busy === "token" }, busy === "token" ? "保存中…" : "保存令牌")));
+        if (msg !== null) {
+          const cls = msg.kind === "ok" ? "cqw-msg cqw-ok" : (msg.kind === "err" ? "cqw-msg cqw-err" : "cqw-msg cqw-warn");
+          rows.push(h("div", { className: cls, style: { whiteSpace: "pre-wrap" } }, msg.text));
+        }
+      }
+      const badge = status === "ready"
+        ? (cfg.connected === true ? "已连接" : (cfg.enabled === true ? "未连接" : "已关闭"))
+        : "加载中";
+      return h("div", { className: "cqw-card" },
+        h("h4", null, "独立 QQ 桥（bridge-lite）", h("span", { className: "cqw-badge" }, badge)),
+        ...rows);
+    }
+    // qq-bridge-card:end
+
     /**
      * B站 扫码绑定弹窗（照搬 SurfCore BiliQrModal 交互）。
      * 显示二维码 → 轮询 → 已扫码提示 → 成功刷新 → 取消/重新生成。
@@ -1612,6 +1770,7 @@ window.__ModuleLoader__.load({
             ) : null),
           h(DispatchCard, { channel: "", scope: "global" }),
           h(MemoryV2Card),
+          h(QqBridgeCard),
           h("div", { className: "cqw-card" },
             h("h4", null, "首次运行向导"),
             h("p", null, "一条命令把三通道的凭据自动探测出来写进 channels.json（SnowLuma token、B站 cookie 文件、抖音 home）。换电脑后先跑这个。"),

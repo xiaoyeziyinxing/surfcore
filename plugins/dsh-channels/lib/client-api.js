@@ -29,6 +29,8 @@
  *   POST /memory-v2/remember   surfcore 桥接运行时回调：{ text, mood, intensity, sessionId } → 写 shallow + 心境
  *   GET  /emotion         当前情绪（读本插件自己的 channels-emotion.json）
  *   POST /emotion         set/clear（沿用旧 /dsh-surfcore/api/emotion 语义；source 可选 auto-turn）
+ *   GET  /qq-bridge       独立 QQ 桥状态（config 掩码 + 运行时状态 + bridgeSessions 键）
+ *   POST /qq-bridge       set / set-token（凭据单独写，只回掩码）/ status（WS+HTTP 探活）
  *
  * ## 安全
  *
@@ -45,7 +47,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { readChannels, writeChannels, publicView, voiceView, maskPathIn } from './store.js';
+import { readChannels, writeChannels, publicView, voiceView, maskPathIn, maskSecret } from './store.js';
 import { doctor, send } from './index.js';
 import { setup, formatSetup } from './setup.js';
 import * as voice from './voice.js';
@@ -63,6 +65,9 @@ import { createMemoryV2Link, defaultV2ModulePath } from './memory-v2-link.js';
 // 任务派发（2026-12-03 架构独立化 Phase C）：引擎在本插件 lib/task-dispatch.js，
 // 运行时服务在 lib/dispatch-service.js（宿主进程内 poll + DSH 宿主调用 + 回报回调）。
 import { getDispatchService, normalizeBindings } from './dispatch-service.js';
+// 独立 QQ 桥（2026-12-03 架构独立化 Phase D）：bridge-lite 运行时在 lib/qq-bridge.js，
+// 开关/端点/白名单存 channels.json 顶层 qqBridge 段；本文件只做读写 + 探活的薄壳。
+import { getQqBridge, bridgeStatusView, readBridgeConfig, normalizeWhitelist } from './qq-bridge.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -1510,6 +1515,139 @@ export function createChannelsApiHandler(guards) {
     json(res, 400, { ok: false, code: 'DISPATCH_ACTION', error: `不支持的动作：${action === '' ? '（空）' : action}`, hint: '可用动作：set-binding / reset-binding / try-dispatch / poll' });
   }
 
+  /* ── 独立 QQ 桥 bridge-lite（2026-12-03 架构独立化 Phase D）─────────────────
+   * GET  /qq-bridge   状态视图（config 掩码 accessToken + 运行时状态 + bridgeSessions 键）
+   * POST /qq-bridge   action: set（开关/wsUrl/httpUrl/whitelist/owner）|
+   *                          set-token（单独写 accessToken，回执只带掩码）|
+   *                          status（实时探活：WS readyState + OneBot get_login_info）
+   * 走同一套主人闸门（guard）；凭据永不回显。 */
+
+  /** qqBridge 段写盘（只动列出的字段；accessToken 只经 set-token 写）。 */
+  function writeQqBridgePatch(patch) {
+    const current = readChannels();
+    const block = plainObjectOf(current.qqBridge) ? { ...current.qqBridge } : {};
+    for (const k of Object.keys(patch)) block[k] = patch[k];
+    const saved = writeChannels({ ...current, qqBridge: block });
+    if (saved.ok !== true) {
+      throw new Error(String(saved.error === undefined ? '写 channels.json 失败' : saved.error));
+    }
+    return readBridgeConfig();
+  }
+
+  async function onQqBridge(req, res) {
+    if (req.method === 'GET') {
+      if ((await guard(req, res, false)) === false) return;
+      try {
+        const cfg = readBridgeConfig();
+        const status = bridgeStatusView();
+        json(res, 200, {
+          ok: true,
+          enabled: cfg.enabled,
+          wsUrl: cfg.wsUrl,
+          httpUrl: cfg.httpUrl,
+          owner: cfg.owner,
+          whitelist: cfg.whitelist,
+          accessTokenMasked: maskSecret(cfg.accessToken),
+          tokenPresent: cfg.accessToken !== '',
+          connected: status.connected === true,
+          sdkLoaded: status.sdkLoaded === true,
+          lastError: status.lastError,
+          turns: status.turns,
+          merged: status.merged,
+          sessions: status.sessions,
+          note: cfg.enabled === true
+            ? '独立桥已开启：确认 SurfCore 桥接已关闭（两个桥同时连会重复回复）'
+            : '独立桥未开启：开启前先在 SurfCore 设置里关掉它的桥接（两个桥同时连会重复回复）',
+        });
+        return;
+      } catch (error) {
+        json(res, 500, { ok: false, code: 'QQ_BRIDGE_READ', error: `读独立桥状态失败：${String(error ? error.message : error)}`, hint: '检查 channels.json 是否可读，然后刷新本页' });
+        return;
+      }
+    }
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'QQ_BRIDGE_METHOD', error: '只支持 GET / POST', hint: 'GET 读状态；POST 传 { action: set | set-token | status }' });
+      return;
+    }
+    if ((await guard(req, res)) === false) return;
+    let body = {};
+    try {
+      const rawBody = await readBody(req);
+      body = JSON.parse(rawBody === '' ? '{}' : rawBody);
+    } catch {
+      json(res, 400, { ok: false, code: 'QQ_BRIDGE_BODY', error: '请求体不是合法 JSON', hint: 'POST /qq-bridge 传 JSON：{ action, ... }' });
+      return;
+    }
+    const bodyObj = plainObjectOf(body) ? body : {};
+    const action = typeof bodyObj.action === 'string' ? bodyObj.action : '';
+    if (action === 'set') {
+      const patch = {};
+      if (typeof bodyObj.enabled === 'boolean') patch.enabled = bodyObj.enabled;
+      if (typeof bodyObj.wsUrl === 'string') patch.wsUrl = bodyObj.wsUrl.trim();
+      if (typeof bodyObj.httpUrl === 'string') patch.httpUrl = bodyObj.httpUrl.trim();
+      if (typeof bodyObj.owner === 'string') patch.owner = bodyObj.owner.trim();
+      if (bodyObj.whitelist !== undefined) patch.whitelist = normalizeWhitelist(bodyObj.whitelist);
+      if (Object.keys(patch).length === 0) {
+        json(res, 400, { ok: false, code: 'QQ_BRIDGE_NOTHING', error: '没有可保存的字段', hint: '可写：enabled（布尔）、wsUrl / httpUrl / owner（字符串）、whitelist（数组或逗号分隔字符串）；accessToken 走 set-token' });
+        return;
+      }
+      try {
+        const after = writeQqBridgePatch(patch);
+        json(res, 200, {
+          ok: true,
+          config: {
+            enabled: after.enabled,
+            wsUrl: after.wsUrl,
+            httpUrl: after.httpUrl,
+            owner: after.owner,
+            whitelist: after.whitelist,
+            accessTokenMasked: maskSecret(after.accessToken),
+            tokenPresent: after.accessToken !== '',
+          },
+          note: after.enabled === true
+            ? '已保存并开启：重启 DSH 后 bridge-lite 生效（运行中改动下次启动生效）'
+            : '已保存：独立桥保持关闭',
+        });
+        return;
+      } catch (error) {
+        json(res, 500, { ok: false, code: 'QQ_BRIDGE_SET', error: `保存独立桥配置失败：${String(error ? error.message : error)}`, hint: '检查 ~/.dsh/surfcore 目录权限，然后重试' });
+        return;
+      }
+    }
+    if (action === 'set-token') {
+      const token = typeof bodyObj.token === 'string' ? bodyObj.token.trim() : '';
+      if (isMasked(token)) {
+        json(res, 200, { ok: true, unchanged: true, accessTokenMasked: maskSecret(readBridgeConfig().accessToken), note: '提交的是掩码占位，凭据未改动' });
+        return;
+      }
+      try {
+        const after = writeQqBridgePatch({ accessToken: token });
+        json(res, 200, {
+          ok: true,
+          accessTokenMasked: maskSecret(after.accessToken),
+          tokenPresent: after.accessToken !== '',
+          note: token === '' ? '已清空 accessToken（桥会保持关闭直到重新填写）' : 'accessToken 已保存（只回掩码，不回显明文）',
+        });
+        return;
+      } catch (error) {
+        json(res, 500, { ok: false, code: 'QQ_BRIDGE_TOKEN', error: `保存 accessToken 失败：${String(error ? error.message : error)}`, hint: '检查 ~/.dsh/surfcore 目录权限，然后重试' });
+        return;
+      }
+    }
+    if (action === 'status') {
+      try {
+        const bridge = getQqBridge(linkLog);
+        const probe = await bridge.probe();
+        json(res, 200, { ok: true, probe, runtime: bridge.status() });
+        return;
+      } catch (error) {
+        json(res, 200, { ok: false, code: 'QQ_BRIDGE_PROBE', error: `探活失败：${String(error ? error.message : error)}`, hint: '确认 SnowLuma 网关在跑、wsUrl/httpUrl/accessToken 填对，再点探活' });
+        return;
+      }
+    }
+    json(res, 400, { ok: false, code: 'QQ_BRIDGE_ACTION', error: `不支持的动作：${action === '' ? '（空）' : action}`, hint: '可用动作：set / set-token / status' });
+  }
+
   /* ── 总路由 ─────────────────────────────────────────────────── */
   return async function handler(req, res) {
     let url;
@@ -1552,7 +1690,8 @@ export function createChannelsApiHandler(guards) {
       if (pathname === '/memory-v2/remember') { await onMemoryV2Remember(req, res); return; }
       if (pathname === '/emotion') { await onEmotion(req, res); return; }
       if (pathname === '/dispatch') { await onDispatch(req, res); return; }
-      json(res, 404, { ok: false, code: 'UNKNOWN_API', error: `未知接口：${pathname}`, hint: 'config / doctor / setup / test-send / voice / voice/test-tts / voice/test-send / env-check / env-install / memory-v2 / memory-v2/context / memory-v2/remember / emotion / dispatch' });
+      if (pathname === '/qq-bridge') { await onQqBridge(req, res); return; }
+      json(res, 404, { ok: false, code: 'UNKNOWN_API', error: `未知接口：${pathname}`, hint: 'config / doctor / setup / test-send / voice / voice/test-tts / voice/test-send / env-check / env-install / memory-v2 / memory-v2/context / memory-v2/remember / emotion / dispatch / qq-bridge' });
     } catch (error) {
       try { json(res, 500, { ok: false, code: 'API_THREW', error: String(error ? error.message : error), hint: '看 DSH 日志里 [dsh-channels] 行' }); } catch { /* socket 已断 */ }
     }

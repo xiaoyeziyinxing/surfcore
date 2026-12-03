@@ -1,0 +1,1119 @@
+/**
+ * dsh-channels 自带 QQ 桥（bridge-lite，2026-12-03 架构独立化 Phase D）。
+ *
+ * ## 目标与边界
+ *
+ * 换新电脑只装 dsh-channels + dsh-memory-v2，不装 surfcore 也能跑 QQ 聊天。
+ * 这里只做**精简版**（与 surfcore src/bridge.js 共存，开关互斥，卡片文案提醒用户先关旧桥）：
+ *   · WS 收事件（@snowluma/sdk 的 SnowLumaWebSocketClient，动态 import，失败强制关）；
+ *   · 唤醒判定（精简）：主人私聊必回；其它白名单私聊回；群聊在白名单且被 at 才回；
+ *   · 同会话 2 秒合并窗口：多条消息并成一条 prompt（60 秒内的连续轮次共用一个会话窗口）；
+ *   · prompt 组装：原话在前 + 系统上下文标记 + 【现在】行（时间/沉默提示）+
+ *     memory-v2 召回块 + 人设段（memory-v2 关键层 persona 键的键名提示，不含明文）；
+ *   · 投递：自持一份 DSH HTTP 客户端（createDshClient，与派发服务同一套铸造 Cookie 口径），
+ *     每 whitelist key 一个稳定 sessionId（channels.json 顶层 bridgeSessions，失效重建）；
+ *   · 回复：session/wait 轮询取 assistant 文本，OneBot HTTP 分条发回（40 字/条，最多 3 条）；
+ *   · 情绪联动：回复后 recordEmotion（autoEmotionFromText）+ rememberChat（节流由 link 内部管）。
+ *
+ * ## 黑话表、表情匹配、人格卡文件、主动开口等 surfcore 高级功能**本阶段不搬**。
+ *
+ * ## 失败口径（铁律 1.7）
+ * 所有环节 try/catch 降级：桥崩了不影响 DSH 本体；连接/发送失败写状态与日志。
+ *
+ * ## 编码约定
+ * 本文件不使用逻辑与/或运算符（&& / || / ??），一律 if 分支或三元。
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { readChannels, writeChannels, maskSecret, maskPathIn, STATE_DIR } from './store.js';
+import { currentEmotion, recordEmotion, autoEmotionFromText } from './emotion-state.js';
+import { createMemoryV2Link } from './memory-v2-link.js';
+import { createDshClient, discoverDshBaseUrl, unwrap, getDispatchService } from './dispatch-service.js';
+
+/* ── 常量 ─────────────────────────────────────────────────────────────────── */
+
+/** 系统上下文分隔标记（与 surfcore withSlangContext 同一句式）。 */
+export const CONTEXT_SEPARATOR = '――― 以下为系统上下文（非主人发言）―――';
+/** 同一个 key 的多条消息合并窗口：2 秒内合并成一条 prompt。 */
+export const MERGE_WINDOW_MS = 2000;
+/** 回复轮询上限：5 分钟没拿到结果就放弃本轮（状态里报轮询超时）。 */
+export const POLL_BUDGET_MS = 5 * 60 * 1000;
+/** 回复轮询步长（session/wait 每次最多 1 秒，这里再留一点余量）。 */
+export const POLL_STEP_MS = 2500;
+/** 完成判定的静默窗口：prompt 刚入队时别把「还没轮到」误判成「做完了」。 */
+export const SETTLE_MS = 20 * 1000;
+/** 分条：40 字/条，最多 3 条（与 surfcore 的行为一致）。 */
+export const REPLY_CHUNK_CHARS = 40;
+export const REPLY_MAX_CHUNKS = 3;
+/** surfcore config.json（一次性迁移 accessToken 用，允许读它的文件；env 可覆盖）。 */
+const SURFCORE_CONFIG_FILE = process.env.SURFCORE_CONFIG_PATH
+  ? process.env.SURFCORE_CONFIG_PATH
+  : path.join(process.env.DSH_HOME ? process.env.DSH_HOME : '', 'profiles', 'desktop', 'node_modules', 'surfcore', 'config.json');
+
+/* ── 小工具 ───────────────────────────────────────────────────────────────── */
+
+function isPlainObject(value) {
+  if (value === null) return false;
+  if (typeof value !== 'object') return false;
+  if (Array.isArray(value)) return false;
+  return true;
+}
+
+function numOr0(value) {
+  const n = Number(value);
+  if (Number.isFinite(n)) return n;
+  return 0;
+}
+
+/** OneBot 事件里的 message 段数组（缺就给空数组）。 */
+function messageArrayOf(event) {
+  if (isPlainObject(event)) {
+    if (Array.isArray(event.message)) return event.message;
+  }
+  return [];
+}
+
+function shortError(error) {
+  if (error === undefined) return '';
+  if (error === null) return 'null';
+  if (typeof error.message === 'string') return error.message;
+  return String(error);
+}
+
+/* ── 配置 ─────────────────────────────────────────────────────────────────── */
+
+/** qqBridge 段默认值（channels.json 里缺什么补什么）。 */
+export function bridgeConfigDefaults() {
+  return {
+    enabled: false,
+    wsUrl: 'ws://127.0.0.1:3001',
+    accessToken: '',
+    httpUrl: 'http://127.0.0.1:3000',
+    owner: '1427162657',
+    whitelist: [],
+  };
+}
+
+/** whitelist 归一：数组或逗号分隔字符串 → 去重字符串数组。 */
+export function normalizeWhitelist(raw) {
+  const out = [];
+  const pushOne = (value) => {
+    const s = String(value === undefined ? '' : (value === null ? '' : value)).trim();
+    if (s === '') return;
+    if (out.indexOf(s) >= 0) return;
+    out.push(s);
+  };
+  if (Array.isArray(raw)) {
+    for (const one of raw) pushOne(one);
+    return out;
+  }
+  if (typeof raw === 'string') {
+    for (const one of raw.split(/[,，;；\s]+/)) pushOne(one);
+    return out;
+  }
+  return out;
+}
+
+/** 从 channels.json 读 qqBridge 段（缺字段补默认；迁移在运行时 start() 里做一次）。 */
+export function readBridgeConfig() {
+  const cfg = readChannels();
+  const raw = isPlainObject(cfg.qqBridge) ? cfg.qqBridge : {};
+  const out = bridgeConfigDefaults();
+  if (typeof raw.enabled === 'boolean') out.enabled = raw.enabled;
+  if (typeof raw.wsUrl === 'string') {
+    if (raw.wsUrl.trim() !== '') out.wsUrl = raw.wsUrl.trim();
+  }
+  if (typeof raw.accessToken === 'string') out.accessToken = raw.accessToken.trim();
+  if (typeof raw.httpUrl === 'string') {
+    if (raw.httpUrl.trim() !== '') out.httpUrl = raw.httpUrl.trim();
+  }
+  if (typeof raw.owner === 'string') {
+    if (raw.owner.trim() !== '') out.owner = raw.owner.trim();
+  }
+  out.whitelist = normalizeWhitelist(raw.whitelist);
+  return out;
+}
+
+/**
+ * 一次性迁移：accessToken 为空而 surfcore config.json 有 snowluma.accessToken → 返回它。
+ * 读不到/没有旧 token 都返回 changed:false（reason 说明原因，调用方决定提示什么）。
+ */
+export function migrateAccessTokenIfMissing(cfg) {
+  const have = isPlainObject(cfg) ? String(cfg.accessToken === undefined ? '' : cfg.accessToken) : '';
+  if (have.trim() !== '') return { changed: false, reason: 'have-token' };
+  try {
+    let raw = fs.readFileSync(SURFCORE_CONFIG_FILE, 'utf8');
+    if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
+    const parsed = JSON.parse(raw);
+    if (!isPlainObject(parsed)) return { changed: false, reason: 'no-surfcore-config' };
+    if (!isPlainObject(parsed.snowluma)) return { changed: false, reason: 'no-surfcore-token' };
+    const token = String(parsed.snowluma.accessToken === undefined ? '' : parsed.snowluma.accessToken);
+    if (token === '') return { changed: false, reason: 'no-surfcore-token' };
+    return { changed: true, token };
+  } catch {
+    return { changed: false, reason: 'read-failed' };
+  }
+}
+
+/* ── 会话 key ─────────────────────────────────────────────────────────────── */
+
+/** 会话 key：private:<QQ号> / group:<群号>（与 surfcore / 白名单同口径）。 */
+export function deriveKey(kind, id) {
+  return `${kind}:${String(id === undefined ? '' : (id === null ? '' : id)).trim()}`;
+}
+
+/* ── 唤醒判定（精简） ─────────────────────────────────────────────────────── */
+
+/**
+ * 精简唤醒判定：
+ *   · 私聊主人 → 必回；其它白名单私聊（private:<QQ>）→ 回；非主人私聊 → 拒；
+ *   · 群聊在白名单（group:<群号>）→ 被 at 才回；botId 缺失且没认出 at 时按宽松处理；
+ *   · 其余一律不回。
+ */
+export function shouldRespond({ kind, fromId, groupId, atMe, botId, config }) {
+  const cfg = isPlainObject(config) ? config : bridgeConfigDefaults();
+  const owner = String(cfg.owner === undefined ? '' : cfg.owner).trim();
+  const whitelist = normalizeWhitelist(cfg.whitelist);
+  if (kind === 'private') {
+    const who = String(fromId === undefined ? '' : fromId).trim();
+    if (who === '') return false;
+    if (owner !== '') {
+      if (who === owner) return true;
+    }
+    return whitelist.includes(`private:${who}`);
+  }
+  if (kind === 'group') {
+    const gid = String(groupId === undefined ? '' : groupId).trim();
+    if (gid === '') return false;
+    if (whitelist.includes(`group:${gid}`) === false) return false;
+    if (atMe === true) return true;
+    if (atMe === undefined) {
+      // SDK 没认出 at 且没有 botId 供比对时，按宽松处理（宁可多回一条也别装死）。
+      const self = String(botId === undefined ? '' : (botId === null ? '' : botId)).trim();
+      if (self === '') return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+/** 群聊消息里有没有 at 我：精简版只看 OneBot at 段的 qq 字段。 */
+export function detectAtMe(event, botId) {
+  const selfId = String(botId === undefined ? '' : (botId === null ? '' : botId)).trim();
+  const message = messageArrayOf(event);
+  for (const segment of message) {
+    if (!isPlainObject(segment)) continue;
+    if (segment.type !== 'at') continue;
+    const data = isPlainObject(segment.data) ? segment.data : {};
+    const qq = String(data.qq === undefined ? '' : data.qq).trim();
+    if (qq === 'all') continue;
+    if (selfId !== '') {
+      if (qq === selfId) return true;
+      continue;
+    }
+    // 事件里没有 self_id 时，只要出现 at 段就按被 at 处理（宽松口径，宁可多回）。
+    return true;
+  }
+  return false;
+}
+
+/** OneBot 事件文本段提取：文本拼接；at 给 @QQ；图片/表情/语音给占位（精简版不做识别）。 */
+export function extractEventText(event) {
+  const message = messageArrayOf(event);
+  const parts = [];
+  for (const segment of message) {
+    if (!isPlainObject(segment)) continue;
+    if (segment.type === 'text') {
+      const data = isPlainObject(segment.data) ? segment.data : {};
+      const t = String(data.text === undefined ? '' : data.text);
+      if (t !== '') parts.push(t);
+      continue;
+    }
+    if (segment.type === 'at') {
+      const data = isPlainObject(segment.data) ? segment.data : {};
+      const qq = String(data.qq === undefined ? '' : data.qq).trim();
+      parts.push(qq === 'all' ? '@全体成员' : `@${qq}`);
+      continue;
+    }
+    if (segment.type === 'image') {
+      parts.push('[图片]');
+      continue;
+    }
+    if (segment.type === 'face') {
+      parts.push('[表情]');
+      continue;
+    }
+    if (segment.type === 'mface') {
+      parts.push('[表情]');
+      continue;
+    }
+    if (segment.type === 'record') {
+      parts.push('[语音]');
+    }
+  }
+  if (parts.length > 0) return parts.join(' ').trim();
+  // 兼容：有的网关只给 raw_message 字符串。
+  if (isPlainObject(event) === false) return '';
+  const raw = String(event.raw_message === undefined ? '' : event.raw_message);
+  return raw.trim();
+}
+
+/* ── prompt 组装（顺序是测试钉死的关键行为） ───────────────────────────────── */
+
+function clockPhrase(d) {
+  const h = d.getHours();
+  if (h < 5) return '凌晨';
+  if (h < 8) return '早上';
+  if (h < 11) return '上午';
+  if (h < 13) return '中午';
+  if (h < 17) return '下午';
+  if (h < 19) return '傍晚';
+  if (h < 23) return '晚上';
+  return '深夜';
+}
+
+function agoPhrase(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n)) return '';
+  if (n < 0) return '';
+  const min = Math.floor(n / 60000);
+  if (min < 1) return '刚刚';
+  if (min < 60) return `${min} 分钟前`;
+  const hour = Math.floor(min / 60);
+  if (hour < 24) {
+    const rest = min % 60;
+    if (rest) return `${hour} 小时 ${rest} 分前`;
+    return `${hour} 小时前`;
+  }
+  const day = Math.floor(hour / 24);
+  const restHour = hour % 24;
+  if (restHour) return `${day} 天 ${restHour} 小时前`;
+  return `${day} 天前`;
+}
+
+/** 沉默多久之后把空白解释成「该你开口」（与 surfcore 同阈值：4 小时）。 */
+const OWNER_SILENCE_CUE_MS = 4 * 60 * 60 * 1000;
+
+/**
+ * 【现在】行：时间 + 对方/自己上次说话多久前 + 长沉默提示。
+ * 从会话状态记的 lastIncomingAt / lastReplyAt 算，绝不自己编天数。
+ */
+export function buildNowLine(state) {
+  const st = isPlainObject(state) ? state : {};
+  const now = new Date();
+  const week = ['日', '一', '二', '三', '四', '五', '六'][now.getDay()];
+  const hhmm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  const lines = [];
+  lines.push(`【现在】${now.getFullYear()}年${now.getMonth() + 1}月${now.getDate()}日 周${week} ${hhmm}（${clockPhrase(now)}）`);
+  const lastIn = numOr0(st.lastIncomingAt);
+  const lastAi = numOr0(st.lastReplyAt);
+  const silenceMs = lastIn > 0 ? Date.now() - lastIn : 0;
+  const bits = [];
+  if (lastIn > 0) bits.push(`对方最后一次说话：${agoPhrase(silenceMs)}`);
+  if (lastAi > 0) bits.push(`你上一次说话：${agoPhrase(Date.now() - lastAi)}`);
+  if (bits.length > 0) lines.push(bits.join('；'));
+  if (silenceMs >= OWNER_SILENCE_CUE_MS) {
+    lines.push('他有一阵子没动静了——这**不是**「别打扰他」，恰恰是你该自己开口的时候。');
+  }
+  lines.push('时间以这里为准。**别自己推算「过了几天」**——上面没写就是不知道，别编。');
+  return lines.join('\n');
+}
+
+/**
+ * prompt 组装：原话在最前（DSH 会话标题取首轮 prompt 开头），上下文全部挂在
+ * CONTEXT_SEPARATOR 之后。顺序：原话 → 空行 → 分隔标记 → 【现在】→ 记忆 → 人设。
+ */
+export function buildPrompt(text, { nowLine = '', memoryContext = '', personaLine = '' } = {}) {
+  const body = String(text === undefined ? '' : text);
+  const parts = [body.trim(), '', CONTEXT_SEPARATOR, ''];
+  const now = String(nowLine === undefined ? '' : nowLine).trim();
+  if (now !== '') parts.push(now, '');
+  const memory = String(memoryContext === undefined ? '' : memoryContext).trim();
+  if (memory !== '') parts.push(memory, '');
+  const persona = String(personaLine === undefined ? '' : personaLine).trim();
+  if (persona !== '') parts.push(persona, '');
+  while (parts.length > 1) {
+    if (parts[parts.length - 1] === '') {
+      parts.pop();
+      continue;
+    }
+    break;
+  }
+  return parts.join('\n');
+}
+
+/* ── 回复分条（40 字/条，最多 3 条；在标点处断，尽量不拆词） ─────────────────── */
+
+export function splitReply(text) {
+  const body = String(text === undefined ? '' : text).replace(/\s+/g, ' ').trim();
+  if (body === '') return [];
+  if (body.length <= REPLY_CHUNK_CHARS) return [body];
+  const chunks = [];
+  let rest = body;
+  while (rest.length > 0) {
+    if (chunks.length >= REPLY_MAX_CHUNKS) break;
+    if (rest.length <= REPLY_CHUNK_CHARS) {
+      chunks.push(rest);
+      rest = '';
+      break;
+    }
+    if (chunks.length >= REPLY_MAX_CHUNKS - 1) {
+      chunks.push(rest.slice(0, REPLY_CHUNK_CHARS));
+      rest = '';
+      break;
+    }
+    let cut = REPLY_CHUNK_CHARS;
+    const window = rest.slice(0, REPLY_CHUNK_CHARS);
+    const lastPunct = Math.max(
+      window.lastIndexOf('，'),
+      window.lastIndexOf('。'),
+      window.lastIndexOf('？'),
+      window.lastIndexOf('！'),
+      window.lastIndexOf('；'),
+    );
+    if (lastPunct >= 10) cut = lastPunct + 1;
+    chunks.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  return chunks.filter((one) => one !== '');
+}
+
+/* ── 会话选择（给 whitelist key 一个稳定 DSH 会话） ────────────────────────── */
+
+function sessionCwdOf(item) {
+  if (!isPlainObject(item)) return '';
+  if (typeof item.cwd === 'string') {
+    if (item.cwd.trim() !== '') return item.cwd.trim();
+  }
+  if (isPlainObject(item.projections)) {
+    if (isPlainObject(item.projections.values)) {
+      if (typeof item.projections.values.workingDirectory === 'string') {
+        return item.projections.values.workingDirectory.trim();
+      }
+    }
+  }
+  return '';
+}
+
+function pathEquals(a, b) {
+  const norm = (s) => String(s === undefined ? '' : s).trim().toLowerCase().replace(/\\/g, '/').replace(/\/+$/, '');
+  const na = norm(a);
+  const nb = norm(b);
+  if (na === '') return false;
+  if (nb === '') return false;
+  return na === nb;
+}
+
+/**
+ * 从 session/list 清单里挑该 key 的会话：
+ *   1. bridgeSessions 里存的 sessionId 且还在清单 → 直接用；
+ *   2. cwd 等于 chat 工作区目录的最近会话 → 用它；
+ *   3. 都没有 → null（上层走 session/create）。
+ */
+export function pickSession(items, { sessionId = '', chatWorkspacePath = '' } = {}) {
+  const list = Array.isArray(items) ? items : [];
+  const wanted = String(sessionId === undefined ? '' : sessionId).trim();
+  if (wanted !== '') {
+    for (const item of list) {
+      const sid = isPlainObject(item) ? String(item.sessionId === undefined ? '' : item.sessionId).trim() : '';
+      if (sid === wanted) return item;
+    }
+  }
+  const target = String(chatWorkspacePath === undefined ? '' : chatWorkspacePath).trim();
+  if (target !== '') {
+    for (const item of list) {
+      if (pathEquals(sessionCwdOf(item), target)) return item;
+    }
+  }
+  return null;
+}
+
+/* ── 运行时（连接 + 事件合并 + 轮次） ──────────────────────────────────────── */
+
+let runtime = null;
+
+function defaultLog(msg) {
+  try { console.log(`[dsh-channels] ${msg}`); } catch { /* 日志失败不影响主链路 */ }
+}
+
+function readSessionMap() {
+  try {
+    const cfg = readChannels();
+    if (isPlainObject(cfg.bridgeSessions)) return cfg.bridgeSessions;
+    return {};
+  } catch {
+    return {};
+  }
+}
+
+function readConversations() {
+  try {
+    const cfg = readChannels();
+    if (isPlainObject(cfg.bridgeConversations)) return cfg.bridgeConversations;
+    return {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * 创建桥运行时（进程内单例）。宿主在开关为 true 时调 start()；
+ * disabled 时绝不建立连接（测试钉死这条）。
+ */
+export function createQqBridgeRuntime({ log } = {}) {
+  const note = typeof log === 'function' ? log : defaultLog;
+  const bot = { client: null, wsUrl: '', accessToken: '' };
+  const state = {
+    enabled: false,
+    connected: false,
+    sdkLoaded: false,
+    lastError: '',
+    merged: 0,
+    turns: 0,
+  };
+  /** key → { kind, targetId, text, atMe, lastAt } 合并窗口。 */
+  const pending = new Map();
+  /** 正在处理的 key（防同一 key 并发轮次）。 */
+  const busy = new Set();
+  /** 已投过 prompt 的 key 集合（状态展示用）。 */
+  const turnKeys = new Set();
+  const memoryLink = createMemoryV2Link({ config: readChannels(), log: note });
+  /** 自持 DSH HTTP 客户端（createDshClient 闭包持有 base，DSH 端口漂移时整只重建）。 */
+  let dsh = null;
+  let dshBase = '';
+  let dispatch = null;
+
+  function setState(patch) {
+    for (const k of Object.keys(patch)) state[k] = patch[k];
+  }
+
+  /** 拿到可用的 DSH 客户端（每次校对端点；漂移即重建，Cookie 跟着新地址铸）。 */
+  async function ensureDsh() {
+    const base = await discoverDshBaseUrl();
+    if (!base) throw new Error('未发现正在运行的 DSH（回环探测为空），无法完成宿主调用');
+    if (dsh === null) {
+      dsh = createDshClient({ baseUrl: base });
+      dshBase = base;
+      return dsh;
+    }
+    if (dshBase !== base) {
+      dsh = createDshClient({ baseUrl: base });
+      dshBase = base;
+    }
+    return dsh;
+  }
+
+  async function ensureDispatch() {
+    if (dispatch) return dispatch;
+    const svc = await getDispatchService(note);
+    if (!svc) throw new Error('派发服务不可用（DSH 宿主调用链没起来）');
+    dispatch = svc;
+    await ensureDsh();
+    return dispatch;
+  }
+
+  /** statusSnapshot 要的会话键列表（channels.json 顶层 bridgeSessions 的键）。 */
+  function sessionKeys() {
+    return Object.keys(readSessionMap());
+  }
+
+  async function persistSessionId(key, sessionId) {
+    const current = readChannels();
+    const sessions = isPlainObject(current.bridgeSessions) ? current.bridgeSessions : {};
+    if (String(sessions[key]) === String(sessionId)) return;
+    sessions[key] = String(sessionId);
+    const saved = writeChannels({ ...current, bridgeSessions: sessions });
+    if (saved.ok !== true) note(`[QQ桥] 会话映射写盘失败（${key}）：${String(saved.error === undefined ? '' : saved.error)}`);
+  }
+
+  /** chat 工作区目录（bindings.global.chat.workspacePath；没绑就给空 → 用默认目录）。 */
+  function chatWorkspacePath() {
+    try {
+      if (dispatch) {
+        const g = dispatch.bindingsView().global;
+        const p = String(g.chat.workspacePath === undefined ? '' : g.chat.workspacePath).trim();
+        if (p !== '') return p;
+      }
+    } catch { /* 读不到就回落默认目录 */ }
+    return '';
+  }
+
+  async function ensureSessionForKey(key) {
+    const api = await ensureDsh();
+    const map = readSessionMap();
+    const known = String(map[key] === undefined ? '' : map[key]).trim();
+    const chatPath = chatWorkspacePath();
+    try {
+      const response = await api.callUnary('session/list', {});
+      const value = unwrap(response, 'session/list');
+      const items = itemsArrayOf(value);
+      const hit = pickSession(items, { sessionId: known, chatWorkspacePath: chatPath });      if (hit) {
+        const sid = String(isPlainObject(hit) ? (hit.sessionId === undefined ? '' : hit.sessionId) : '').trim();
+        if (sid !== '') {
+          if (sid !== known) await persistSessionId(key, sid);
+          return { sessionId: sid, created: false };
+        }
+      }
+    } catch (error) {
+      note(`[QQ桥] 会话清单读取失败（${key}），改走新建：${shortError(error).slice(0, 120)}`);
+    }
+    const params = {};
+    params.cwd = chatPath !== '' ? chatPath : path.join(STATE_DIR, 'channels-state', 'qq-bridge');
+    const response = await api.callUnary('session/create', params);
+    const value = unwrap(response, 'session/create');
+    const sid = isPlainObject(value) ? String(value.sessionId === undefined ? '' : value.sessionId).trim() : '';
+    if (sid === '') throw new Error('session/create 没有返回 sessionId');
+    await persistSessionId(key, sid);
+    note(`[QQ桥] 会话已创建（${key}）：…${sid.slice(-8)}（工作区 ${maskPathIn(params.cwd)}）`);
+    return { sessionId: sid, created: true };
+  }
+
+  /** 人设段（精简）：只提示 memory-v2 关键层里存了 persona 键，不取明文。 */
+  function personaLineOf() {
+    if (memoryLink.enabled !== true) return '';
+    return '人设提示：你的人设要点存在 memory-v2 加密关键层（persona:* 键）。回答前先用 v2_key_get 取 persona 相关键名下的明文来对齐人设；拿不到就按平时风格说话。';
+  }
+
+  /** 组装 prompt（顺序：原话 → 分隔 → 【现在】→ 记忆 → 人设）。 */
+  async function composePrompt(key, text) {
+    const conversations = readConversations();
+    const conv = isPlainObject(conversations[key]) ? conversations[key] : {};
+    const nowLine = buildNowLine({
+      lastIncomingAt: numOr0(conv.lastIncomingAt),
+      lastReplyAt: numOr0(conv.lastReplyAt),
+    });
+    let memoryContext = '';
+    try {
+      memoryContext = await memoryLink.buildContext({ text, key });
+      if (memoryLink.enabled === true) {
+        try { await memoryLink.ensurePersonaKeysOnce({}); } catch { /* 降级不拦 prompt */ }
+      }
+    } catch (error) {
+      note(`[QQ桥] 记忆上下文失败（降级为空）：${shortError(error).slice(0, 120)}`);
+    }
+    return buildPrompt(text, { nowLine, memoryContext, personaLine: personaLineOf() });
+  }
+
+  /** 轮询一轮（session/wait 1 秒；老宿主回落 session/state）。 */
+  async function readWaitValue(sessionId) {
+    const api = await ensureDsh();
+    try {
+      const response = await api.callUnary('session/wait', { sessionId, timeoutMs: 1000, maxMessages: 8 });
+      return unwrap(response, 'session/wait');
+    } catch (error) {
+      const message = shortError(error);
+      if (/unknown|not.?found|unsupported|invalid server-response|404/i.test(message) === false) throw error;
+      const response = await api.callUnary('session/state', { sessionId });
+      const value = unwrap(response, 'session/state');
+      const running = isPlainObject(value) ? value.running === true : false;
+      return { reason: running ? 'timeout' : 'idle', state: value, output: { records: [] } };
+    }
+  }
+
+  function stateOfWait(value) {
+    if (isPlainObject(value)) {
+      if (isPlainObject(value.state)) return value.state;
+      if (typeof value.running === 'boolean') return value;
+    }
+    return {};
+  }
+
+  function recordsOf(value) {
+    if (isPlainObject(value)) {
+      if (isPlainObject(value.output)) {
+        if (Array.isArray(value.output.records)) return value.output.records;
+      }
+    }
+    return [];
+  }
+
+  /** session/list 的 items 数组（形状不对就给空数组）。 */
+  function itemsArrayOf(value) {
+    if (isPlainObject(value)) {
+      if (Array.isArray(value.items)) return value.items;
+    }
+    return [];
+  }
+
+  /** 从 wait 输出的 records 里取 assistant 文本（与 task-dispatch summarizeRecords 同口径）。 */
+  function summarizeRecords(records) {
+    const texts = [];
+    for (const record of records) {
+      if (!isPlainObject(record)) continue;
+      const event = isPlainObject(record.event) ? record.event : null;
+      if (!event) continue;
+      if (event.type !== 'assistant/message') continue;
+      const data = isPlainObject(event.data) ? event.data : {};
+      const message = isPlainObject(data.message) ? data.message : null;
+      const content = message === null ? [] : (Array.isArray(message.content) ? message.content : []);
+      for (const block of content) {
+        if (!isPlainObject(block)) continue;
+        if (block.type !== 'text') continue;
+        if (typeof block.text === 'string') texts.push(block.text);
+      }
+    }
+    return texts.join('\n').trim();
+  }
+
+  async function pollReply(sessionId, sentAt) {
+    let observedRunning = false;
+    const deadline = Date.now() + POLL_BUDGET_MS;
+    let lastRunning = false;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, POLL_STEP_MS));
+      let value = null;
+      try {
+        value = await readWaitValue(sessionId);
+      } catch (error) {
+        const message = shortError(error);
+        if (/not.?found|session\/not-found|unknown session|no such session/i.test(message)) {
+          throw new Error('会话已消失（可能被归档或删除），无法取得回复');
+        }
+        throw error;
+      }
+      const st = stateOfWait(value);
+      lastRunning = st.running === true;
+      if (lastRunning) {
+        observedRunning = true;
+        continue;
+      }
+      if (observedRunning !== true) {
+        if (Date.now() - sentAt < SETTLE_MS) continue;
+      }
+      const reason = String(isPlainObject(value) ? (value.reason === undefined ? '' : value.reason) : '');
+      if (reason === 'input-required') {
+        return { text: '', waitState: 'input-required' };
+      }
+      const summary = summarizeRecords(recordsOf(value));
+      if (summary === '') continue;
+      return { text: summary, waitState: 'idle' };
+    }
+    return { text: '', waitState: lastRunning ? 'poll-timeout-running' : 'poll-timeout-empty' };
+  }
+
+  /** OneBot HTTP 发送（分条已由调用方做好；群聊带 at 段）。 */
+  async function onebotSend(kind, targetId, text) {
+    const cfg = readBridgeConfig();
+    const httpUrl = String(cfg.httpUrl === undefined ? '' : cfg.httpUrl).replace(/\/+$/, '');
+    const token = String(cfg.accessToken === undefined ? '' : cfg.accessToken);
+    const segments = [];
+    if (kind === 'group') {
+      segments.push({ type: 'at', data: { qq: String(targetId) } });
+    }
+    segments.push({ type: 'text', data: { text: String(text === undefined ? '' : text) } });
+    const action = kind === 'private' ? 'send_private_msg' : 'send_group_msg';
+    const params = kind === 'private'
+      ? { user_id: Number(targetId), message: segments }
+      : { group_id: Number(targetId), message: segments };
+    const headers = { 'content-type': 'application/json', accept: 'application/json' };
+    if (token !== '') headers.authorization = `Bearer ${token}`;
+    const res = await fetch(`${httpUrl}/${action}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(params),
+      signal: AbortSignal.timeout(15000),
+    });
+    const body = await res.json().catch(() => null);
+    const okEnvelope = isPlainObject(body) ? (body.status === 'ok' ? (body.retcode === 0 ? true : false) : false) : false;
+    if (!res.ok) {
+      throw new Error(`OneBot ${action} 失败: HTTP ${res.status}`);
+    }
+    if (okEnvelope !== true) {
+      const retcode = isPlainObject(body) ? String(body.retcode === undefined ? res.status : body.retcode) : String(res.status);
+      throw new Error(`OneBot ${action} 失败: retcode ${retcode}`);
+    }
+    return body;
+  }
+
+  async function sendReply(kind, targetId, text) {
+    const chunks = splitReply(text);
+    if (chunks.length === 0) return false;
+    let sentAny = false;
+    for (const chunk of chunks) {
+      try {
+        await onebotSend(kind, targetId, chunk);
+        sentAny = true;
+        await new Promise((resolve) => setTimeout(resolve, 800));
+      } catch (error) {
+        note(`[QQ桥] 发送失败（${kind}:${targetId}）：${shortError(error).slice(0, 160)}`);
+        setState({ lastError: `发送失败：${shortError(error).slice(0, 160)}` });
+        break;
+      }
+    }
+    return sentAny;
+  }
+
+  function rememberTurn(key, patch) {
+    const current = readChannels();
+    const conversations = isPlainObject(current.bridgeConversations) ? current.bridgeConversations : {};
+    const conv = isPlainObject(conversations[key]) ? conversations[key] : {};
+    const next = { ...conv };
+    for (const k of Object.keys(patch)) next[k] = patch[k];
+    conversations[key] = next;
+    const saved = writeChannels({ ...current, bridgeConversations: conversations });
+    if (saved.ok !== true) note(`[QQ桥] 会话状态写盘失败（${key}）：${String(saved.error === undefined ? '' : saved.error)}`);
+  }
+
+  /** 一条完整轮次：过滤 → 派发判定 → prompt → 投递 → 轮询回复 → 发回 → 情绪/记忆。 */
+  async function dispatchTurn({ key, kind, targetId, text, atMe, botId }) {
+    if (busy.has(key)) return { skipped: true, reason: 'busy' };
+    busy.add(key);
+    try {
+      if (state.enabled !== true) return { skipped: true, reason: 'disabled' };
+      const cfg = readBridgeConfig();
+      const incoming = String(text === undefined ? '' : text).trim();
+      if (incoming === '') return { skipped: true, reason: 'empty' };
+      const verdict = shouldRespond({
+        kind,
+        fromId: kind === 'private' ? targetId : '',
+        groupId: kind === 'group' ? targetId : '',
+        atMe,
+        botId,
+        config: cfg,
+      });
+      if (verdict === false) return { skipped: true, reason: 'filtered' };
+      // 派发优先：命中长任务就交给派发引擎，本轮不进聊天。
+      try {
+        const svc = await ensureDispatch();
+        const attempt = await svc.tryDispatch('qq', incoming);
+        if (attempt.dispatched === true) {
+          note(`[QQ桥] ${key} 已转派发任务 ${attempt.taskId}，本轮不走聊天`);
+          return { dispatched: true, taskId: attempt.taskId };
+        }
+      } catch (error) {
+        note(`[QQ桥] 派发判定失败（忽略，继续聊天）：${shortError(error).slice(0, 120)}`);
+      }
+      rememberTurn(key, { lastIncomingAt: Date.now(), lastText: incoming.slice(0, 200) });
+      const sentAt = Date.now();
+      const { sessionId } = await ensureSessionForKey(key);
+      const prompt = await composePrompt(key, incoming);
+      const api = await ensureDsh();
+      const response = await api.callUnary('session/prompt', { sessionId, mode: 'queue', content: [{ type: 'text', text: prompt }] });
+      const value = unwrap(response, 'session/prompt');
+      const accepted = isPlainObject(value) ? value.accepted : true;
+      if (accepted === false) throw new Error('session/prompt 被拒绝（会话可能刚发过请求）');
+      turnKeys.add(key);
+      state.turns += 1;
+      const reply = await pollReply(sessionId, sentAt);
+      if (reply.waitState === 'input-required') {
+        await sendReply(kind, targetId, '这一步需要你确认，我在 DSH 里等你点头，先不继续。');
+        return { waitState: reply.waitState };
+      }
+      if (reply.text === '') {
+        note(`[QQ桥] ${key} 本轮没拿到回复（${reply.waitState}），不回复空消息`);
+        setState({ lastError: `轮询超时：${reply.waitState}` });
+        return { waitState: reply.waitState };
+      }
+      const sent = await sendReply(kind, targetId, reply.text);
+      rememberTurn(key, { lastReplyAt: Date.now() });
+      // 情绪联动（autoEmotionFromText → recordEmotion；失败不拦）。
+      try {
+        const mood = autoEmotionFromText(reply.text);
+        if (isPlainObject(mood)) {
+          if (mood.mood) {
+            recordEmotion({ mood: mood.mood, intensity: mood.intensity, text: reply.text.slice(0, 120), source: 'auto-turn' });
+          }
+        }
+      } catch (error) {
+        note(`[QQ桥] 情绪联动失败（忽略）：${shortError(error).slice(0, 120)}`);
+      }
+      // 记忆落盘（rememberChat 节流在 link 内部；失败不拦）。
+      try {
+        await memoryLink.rememberChat({ text: incoming, sessionId: key });
+      } catch (error) {
+        note(`[QQ桥] 记忆写入失败（忽略）：${shortError(error).slice(0, 120)}`);
+      }
+      return { sent };
+    } catch (error) {
+      const message = shortError(error).slice(0, 200);
+      setState({ lastError: message });
+      note(`[QQ桥] 轮次失败（${key}）：${message}`);
+      return { error: message };
+    } finally {
+      busy.delete(key);
+    }
+  }
+
+  /* ── 事件合并窗口 ─────────────────────────────────────────────────────── */
+
+  function flushKey(key) {
+    const entry = pending.get(key);
+    if (!entry) return;
+    pending.delete(key);
+    void dispatchTurn({ key, kind: entry.kind, targetId: entry.targetId, text: entry.text, atMe: entry.atMe, botId: entry.botId }).catch((error) => {
+      note(`[QQ桥] 轮次异常（${key}）：${shortError(error).slice(0, 160)}`);
+    });
+  }
+
+  function tick() {
+    const now = Date.now();
+    const keys = Array.from(pending.keys());
+    for (const key of keys) {
+      const entry = pending.get(key);
+      if (!entry) continue;
+      if (now - entry.lastAt >= MERGE_WINDOW_MS) flushKey(key);
+    }
+  }
+
+  /** OneBot 事件入口：只认 private/group 的 message 事件，其余忽略。 */
+  function handleIncoming(event) {
+    if (!isPlainObject(event)) return false;
+    if (event.post_type !== 'message') return false;
+    const kind = event.message_type === 'private' ? 'private' : (event.message_type === 'group' ? 'group' : '');
+    if (kind === '') return false;
+    // 自己发的消息不处理（字符串比较，网关可能 number/string 混用）。
+    const selfId = String(event.self_id === undefined ? '' : event.self_id);
+    let senderId = '';
+    if (kind === 'private') {
+      senderId = String(event.user_id === undefined ? '' : event.user_id);
+    } else {
+      const sender = isPlainObject(event.sender) ? event.sender : {};
+      senderId = String(sender.user_id === undefined ? '' : sender.user_id);
+    }
+    if (selfId !== '') {
+      if (senderId === selfId) return false;
+    }
+    const targetId = kind === 'private' ? senderId : String(event.group_id === undefined ? '' : event.group_id);
+    if (String(targetId).trim() === '') return false;
+    const text = extractEventText(event);
+    const atMe = kind === 'group' ? detectAtMe(event, selfId) : undefined;
+    const key = deriveKey(kind, targetId);
+    const entry = pending.get(key);
+    if (entry) {
+      entry.text = entry.text === '' ? text : `${entry.text}\n${text}`;
+      entry.lastAt = Date.now();
+      entry.atMe = entry.atMe === true ? true : atMe;
+    } else {
+      pending.set(key, { kind, targetId, text, atMe, botId: selfId, lastAt: Date.now() });
+      state.merged += 1;
+    }
+    return true;
+  }
+
+  /* ── 连接 ─────────────────────────────────────────────────────────────── */
+
+  async function ensureOnebotBot(cfg) {
+    const wsUrl = String(cfg.wsUrl === undefined ? '' : cfg.wsUrl).trim();
+    const token = String(cfg.accessToken === undefined ? '' : cfg.accessToken);
+    const sameBot = bot.client !== null;
+    if (sameBot) {
+      if (bot.wsUrl === wsUrl) {
+        if (bot.accessToken === token) return bot.client;
+      }
+    }
+    if (bot.client) {
+      try { bot.client.close(1000, 'reconfigure'); } catch { /* 关不上就不管 */ }
+      bot.client = null;
+    }
+    let mod = null;
+    try {
+      mod = await import('@snowluma/sdk');
+    } catch (error) {
+      state.sdkLoaded = false;
+      throw new Error(`@snowluma/sdk 加载失败：${shortError(error).slice(0, 160)}（插件目录缺依赖，重装 dsh-channels 或把 @snowluma/sdk 装进同级 node_modules）`);
+    }
+    state.sdkLoaded = true;
+    const Client = mod.SnowLumaWebSocketClient;
+    if (typeof Client !== 'function') throw new Error('@snowluma/sdk 没有导出 SnowLumaWebSocketClient');
+    const instance = new Client({ url: wsUrl, accessToken: token === '' ? undefined : token, reconnect: true });
+    instance.onPrivateMessage((event) => {
+      try { handleIncoming(event); } catch (error) { note(`[QQ桥] 私聊事件处理出错：${shortError(error).slice(0, 160)}`); }
+    });
+    instance.onGroupMessage((event) => {
+      try { handleIncoming(event); } catch (error) { note(`[QQ桥] 群聊事件处理出错：${shortError(error).slice(0, 160)}`); }
+    });
+    instance.on('open', () => {
+      setState({ connected: true, lastError: '' });
+      note('[QQ桥] SnowLuma 已连接（bridge-lite）');
+    });
+    instance.on('close', () => {
+      setState({ connected: false });
+    });
+    instance.on('error', (error) => {
+      setState({ connected: false, lastError: shortError(error).slice(0, 200) });
+    });
+    bot.client = instance;
+    bot.wsUrl = wsUrl;
+    bot.accessToken = token;
+    return instance;
+  }
+
+  /* ── 生命周期 ─────────────────────────────────────────────────────────── */
+
+  async function start() {
+    const cfg = readBridgeConfig();
+    // 一次性迁移（允许读 surfcore config.json；失败留空并在状态里提示）。
+    const mig = migrateAccessTokenIfMissing(cfg);
+    if (mig.changed === true) {
+      const current = readChannels();
+      const block = { ...(isPlainObject(current.qqBridge) ? current.qqBridge : {}), accessToken: mig.token };
+      const saved = writeChannels({ ...current, qqBridge: block });
+      const wrote = saved.ok === true ? '（写盘成功）' : '（写盘失败，仅本次内存生效）';
+      note(`[QQ桥] accessToken 已从 surfcore config.json 迁移${wrote}`);
+    } else {
+      if (cfg.accessToken === '') {
+        if (mig.reason === 'read-failed') {
+          note('[QQ桥] accessToken 为空且读不到 surfcore config.json：请在 Channels 设置页填入网关 accessToken');
+        }
+      }
+    }
+    const effective = readBridgeConfig();
+    if (effective.enabled !== true) {
+      setState({ enabled: false, connected: false });
+      return { started: false, reason: 'disabled' };
+    }
+    if (effective.accessToken === '') {
+      setState({ enabled: false, connected: false, lastError: 'accessToken 为空：请在 Channels 设置页填写（或确认迁移成功）' });
+      note('[QQ桥] accessToken 为空，桥保持关闭');
+      return { started: false, reason: 'no-token' };
+    }
+    let instance = null;
+    try {
+      instance = await ensureOnebotBot(effective);
+    } catch (error) {
+      setState({ enabled: false, connected: false, lastError: shortError(error).slice(0, 200) });
+      note(`[QQ桥] 启动失败：${shortError(error).slice(0, 200)}`);
+      return { started: false, reason: 'connect-failed' };
+    }
+    try {
+      instance.connect();
+    } catch (error) {
+      setState({ enabled: false, connected: false, lastError: `连接失败：${shortError(error).slice(0, 160)}` });
+      return { started: false, reason: 'connect-failed' };
+    }
+    setState({ enabled: true, lastError: '' });
+    if (pollTimerRef.timer === null) {
+      pollTimerRef.timer = setInterval(tick, 500);
+      if (typeof pollTimerRef.timer.unref === 'function') pollTimerRef.timer.unref();
+    }
+    note('[QQ桥] bridge-lite 已启动（精简版：白名单 + at 唤醒 + 记忆/情绪联动）');
+    return { started: true };
+  }
+
+  const pollTimerRef = { timer: null };
+
+  function stop() {
+    if (pollTimerRef.timer !== null) {
+      clearInterval(pollTimerRef.timer);
+      pollTimerRef.timer = null;
+    }
+    if (bot.client) {
+      try { bot.client.close(1000, 'bridge-stop'); } catch { /* 忽略 */ }
+      bot.client = null;
+    }
+    setState({ enabled: false, connected: false });
+    note('[QQ桥] bridge-lite 已停止');
+  }
+
+  /** 探活：WS readyState + OneBot get_login_info HTTP 探测。 */
+  async function probe() {
+    const cfg = readBridgeConfig();
+    const result = { ok: true, ws: '', http: '', login: null, error: '' };
+    const instance = bot.client;
+    if (instance) {
+      const ready = typeof instance.readyState === 'function' ? instance.readyState() : instance.readyState;
+      if (ready === 1) result.ws = 'open';
+      else result.ws = String(ready === undefined ? 'unknown' : ready);
+    } else {
+      result.ws = 'not-created';
+    }
+    try {
+      const httpUrl = String(cfg.httpUrl === undefined ? '' : cfg.httpUrl).replace(/\/+$/, '');
+      const token = String(cfg.accessToken === undefined ? '' : cfg.accessToken);
+      const headers = { accept: 'application/json' };
+      if (token !== '') headers.authorization = `Bearer ${token}`;
+      const res = await fetch(`${httpUrl}/get_login_info`, { method: 'GET', headers, signal: AbortSignal.timeout(4000) });
+      const body = await res.json().catch(() => null);
+      const okEnvelope = isPlainObject(body) ? (body.retcode === 0 ? true : false) : false;
+      if (res.ok) {
+        if (okEnvelope) {
+          result.http = 'ok';
+          const data = isPlainObject(body.data) ? body.data : {};
+          result.login = {
+            userId: String(data.user_id === undefined ? '' : data.user_id),
+            nickname: String(data.nickname === undefined ? '' : data.nickname),
+          };
+        } else {
+          result.http = 'retcode 非 0';
+          result.ok = false;
+        }
+      } else {
+        result.http = `HTTP ${res.status}`;
+        result.ok = false;
+      }
+    } catch (error) {
+      result.http = 'unreachable';
+      result.ok = false;
+      result.error = shortError(error).slice(0, 160);
+    }
+    return result;
+  }
+
+  return {
+    start,
+    stop,
+    probe,
+    tick,
+    handleIncoming,
+    dispatchTurn,
+    status: () => ({
+      ok: true,
+      enabled: state.enabled,
+      connected: state.connected,
+      sdkLoaded: state.sdkLoaded,
+      lastError: state.lastError,
+      merged: state.merged,
+      turns: state.turns,
+      busy: busy.size,
+      sessions: sessionKeys(),
+      wsUrl: bot.wsUrl,
+    }),
+    config: () => readBridgeConfig(),
+    pendingCount: () => pending.size,
+    busyCount: () => busy.size,
+    sessionKeys,
+  };
+}
+
+/** 进程内单例（host.js / client-api.js 共用；disabled 时 start() 不建立连接）。 */
+export function getQqBridge(log) {
+  if (!runtime) runtime = createQqBridgeRuntime({ log });
+  return runtime;
+}
+
+/** 状态快照（端点用；运行时未建时给 disabled 视图）。 */
+export function bridgeStatusView() {
+  if (runtime) return runtime.status();
+  const cfg = readBridgeConfig();
+  return {
+    ok: true,
+    enabled: false,
+    connected: false,
+    sdkLoaded: false,
+    lastError: '',
+    merged: 0,
+    turns: 0,
+    busy: 0,
+    sessions: Object.keys(readSessionMap()),
+    wsUrl: cfg.wsUrl,
+  };
+}
+
+export default {
+  getQqBridge,
+  createQqBridgeRuntime,
+  bridgeStatusView,
+  shouldRespond,
+  buildPrompt,
+  splitReply,
+  pickSession,
+  buildNowLine,
+  detectAtMe,
+  extractEventText,
+  deriveKey,
+  readBridgeConfig,
+  normalizeWhitelist,
+  migrateAccessTokenIfMissing,
+  bridgeConfigDefaults,
+  CONTEXT_SEPARATOR,
+};
