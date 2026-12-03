@@ -25,6 +25,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { readChannels, writeChannels, maskSecret, maskPathIn, STATE_DIR } from './store.js';
 import { currentEmotion, recordEmotion, autoEmotionFromText } from './emotion-state.js';
 import { createMemoryV2Link } from './memory-v2-link.js';
@@ -45,7 +46,7 @@ export const SETTLE_MS = 20 * 1000;
 /** 分条：40 字/条，最多 3 条（与 surfcore 的行为一致）。 */
 export const REPLY_CHUNK_CHARS = 40;
 export const REPLY_MAX_CHUNKS = 3;
-/** surfcore config.json（一次性迁移 accessToken 用，允许读它的文件；env 可覆盖）。 */
+/** surfcore config.json 迁移候选 1（env SURFCORE_CONFIG_PATH 可覆盖；候选 2 见 migrateAccessTokenIfMissing）。 */
 const SURFCORE_CONFIG_FILE = process.env.SURFCORE_CONFIG_PATH
   ? process.env.SURFCORE_CONFIG_PATH
   : path.join(process.env.DSH_HOME ? process.env.DSH_HOME : '', 'profiles', 'desktop', 'node_modules', 'surfcore', 'config.json');
@@ -137,22 +138,73 @@ export function readBridgeConfig() {
 /**
  * 一次性迁移：accessToken 为空而 surfcore config.json 有 snowluma.accessToken → 返回它。
  * 读不到/没有旧 token 都返回 changed:false（reason 说明原因，调用方决定提示什么）。
+ *
+ * 有序候选路径（2026-12-03 路径回退，线上故障②的定位结论）：
+ *   候选 1：SURFCORE_CONFIG_FILE（env SURFCORE_CONFIG_PATH 可覆盖；默认
+ *           $DSH_HOME/profiles/desktop/node_modules/surfcore/config.json，向前兼容保留）；
+ *   候选 2：dsh-channels 插件自带 checkout 根的 config.json。本插件装在工作区
+ *           plugins/dsh-channels/，本文件在 lib/ 下（插件根下一层），故从本文件目录
+ *           上溯三级（lib → dsh-channels → plugins → 工作区根）即是 surfcore checkout 根。
+ *           本机实测：profile 的 node_modules/surfcore junction 里只有 package.json，
+ *           真正带 snowluma.accessToken 的是工作区根 config.json（运行中的 surfcore 桥正用它）。
+ * 逐个候选：文件存在 → 读文本 → migrateAccessTokenFromText（容错解析）；
+ * changed:true 直接返回，否则继续下一候选。全失败时：只要存在过候选文件
+ * → 'no-surfcore-token'；一个候选文件都不存在 → 'no-candidate-file'。
+ * candidatePaths 供冒烟注入临时文件（不传 = 真实两候选，无第二参行为向前兼容）。
  */
-export function migrateAccessTokenIfMissing(cfg) {
+export function migrateAccessTokenIfMissing(cfg, candidatePaths) {
   const have = isPlainObject(cfg) ? String(cfg.accessToken === undefined ? '' : cfg.accessToken) : '';
   if (have.trim() !== '') return { changed: false, reason: 'have-token' };
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  // 候选 2：插件自带 checkout 根（lib/ 在插件根 plugins/dsh-channels/ 下一层，须上溯三级）。
+  const workspaceRootConfig = path.resolve(here, '..', '..', '..', 'config.json');
+  const candidates = Array.isArray(candidatePaths) ? candidatePaths : [SURFCORE_CONFIG_FILE, workspaceRootConfig];
+  let sawAnyFile = false;
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string') continue;
+    if (fs.existsSync(candidate) === false) continue;
+    sawAnyFile = true;
+    let raw;
+    try {
+      raw = fs.readFileSync(candidate, 'utf8');
+    } catch {
+      continue;
+    }
+    const parsed = migrateAccessTokenFromText(raw);
+    if (parsed.changed === true) return parsed;
+  }
+  if (sawAnyFile === true) return { changed: false, reason: 'no-surfcore-token' };
+  return { changed: false, reason: 'no-candidate-file' };
+}
+
+/**
+ * 迁移的纯文本层（冒烟直接喂内存文本，不碰真实文件；文件版读完就调它）。
+ *
+ * 容错口径参照 surfcore src/bridge.js 读同一份 config.json 的做法（readJsonSafe 剥 BOM +
+ * 归一化文本时清控制字符）：先剥文件头 UTF-8 BOM，再清掉会让严格 JSON.parse 抛
+ * "Invalid control character" 的非法控制字符。控制字符类与 surfcore 的文本归一化一致：
+ * \u0000-\u0008、\u000B、\u000C、\u000E-\u001F、\u007F（\t \n \r 这三个 JSON 合法空白保留）。
+ *
+ * 为什么必须容错（2026-12-03 线上故障②）：surfcore 的 config.json 可能带 BOM 和
+ * 字符串字面量里的裸控制字符——surfcore 自己容错读得动、桥接正常用 token，而这里
+ * 严格 JSON.parse 一抛错整个迁移就静默失败，QQ 桥随之报「SnowLuma token 缺失」。
+ * 返回结构与文件版一致：{ changed:true, token } / { changed:false, reason }。
+ */
+export function migrateAccessTokenFromText(text) {
+  let raw = String(text === undefined ? '' : (text === null ? '' : text));
+  if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
+  raw = raw.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
+  let parsed;
   try {
-    let raw = fs.readFileSync(SURFCORE_CONFIG_FILE, 'utf8');
-    if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
-    const parsed = JSON.parse(raw);
-    if (!isPlainObject(parsed)) return { changed: false, reason: 'no-surfcore-config' };
-    if (!isPlainObject(parsed.snowluma)) return { changed: false, reason: 'no-surfcore-token' };
-    const token = String(parsed.snowluma.accessToken === undefined ? '' : parsed.snowluma.accessToken);
-    if (token === '') return { changed: false, reason: 'no-surfcore-token' };
-    return { changed: true, token };
+    parsed = JSON.parse(raw);
   } catch {
     return { changed: false, reason: 'read-failed' };
   }
+  if (!isPlainObject(parsed)) return { changed: false, reason: 'no-surfcore-config' };
+  if (!isPlainObject(parsed.snowluma)) return { changed: false, reason: 'no-surfcore-token' };
+  const token = String(parsed.snowluma.accessToken === undefined ? '' : parsed.snowluma.accessToken);
+  if (token === '') return { changed: false, reason: 'no-surfcore-token' };
+  return { changed: true, token };
 }
 
 /* ── 会话 key ─────────────────────────────────────────────────────────────── */
@@ -952,8 +1004,8 @@ export function createQqBridgeRuntime({ log } = {}) {
       note(`[QQ桥] accessToken 已从 surfcore config.json 迁移${wrote}`);
     } else {
       if (cfg.accessToken === '') {
-        if (mig.reason === 'read-failed') {
-          note('[QQ桥] accessToken 为空且读不到 surfcore config.json：请在 Channels 设置页填入网关 accessToken');
+        if (mig.reason === 'no-candidate-file') {
+          note('[QQ桥] accessToken 为空且找不到候选的 surfcore config.json（默认路径与插件自带 checkout 根都没有）：请在 Channels 设置页填入网关 accessToken');
         }
       }
     }

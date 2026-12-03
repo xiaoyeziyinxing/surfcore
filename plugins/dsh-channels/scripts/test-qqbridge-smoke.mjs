@@ -9,6 +9,12 @@
  *   1. disabled 时 start() 直接返回、不建立连接（connected=false、sdkLoaded=false、无错误）
  *   2. disabled 时 dispatchTurn 直接跳过（不投递、不发消息）
  *   3. accessToken 一次性迁移：surfcore config.json 有 token → channels.json qqBridge 落地
+ *   3b. 迁移文本层 migrateAccessTokenFromText（内存文本，不碰真实文件）：
+ *       带 BOM + 非法控制字符的 JSON 也能解析出 token（线上故障②的复现形状）；
+ *       正常 JSON / 无 snowluma 段 / token 空 / 解析不了 → reason 各归各位
+ *   3b-2. 迁移文件层 migrateAccessTokenIfMissing（注入临时候选路径，不碰真实凭据）：
+ *         候选1缺失+候选2有token → 命中候选2；两候选都不存在 → no-candidate-file；
+ *         候选1无token+候选2有token → 命中候选2；候选都在但都无token → no-surfcore-token
  *   4. prompt 组装顺序：原话在前 / 上下文标记在中间 / 记忆关联在后 / 人设最后
  *   5. 白名单过滤：非主人私聊拒、群聊非 at 拒、群聊被 at 收、主人私聊必回、白名单私聊收
  *   6. accessToken 掩码：GET /qq-bridge 只回掩码（含 ********），全响应无明文 token；
@@ -106,7 +112,7 @@ fs.writeFileSync(SURF_CONFIG_TMP, `${JSON.stringify({
 /* ── 动态 import（env 已定型）────────────────────────────────────────────── */
 
 const modUrl = (rel) => pathToFileURL(path.join(PLUGIN_ROOT, rel)).href;
-const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, CONTEXT_SEPARATOR } = await import(modUrl('lib/qq-bridge.js'));
+const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, CONTEXT_SEPARATOR } = await import(modUrl('lib/qq-bridge.js'));
 const { createChannelsApiHandler } = await import(modUrl('lib/client-api.js'));
 const { maskSecret } = await import(modUrl('lib/store.js'));
 
@@ -128,6 +134,72 @@ check('disabled：运行时无在跑轮次', st1.turns === 0, `turns=${st1.turns
 const migrated = readBridgeConfig();
 check('迁移：surfcore config.json 的 token 已落进 channels.json', migrated.accessToken === REAL_TOKEN, `token 长度=${migrated.accessToken.length}`);
 check('迁移：迁移来源日志可见（不含明文）', logs.some((m) => m.includes('accessToken 已从 surfcore config.json 迁移')), '日志有迁移行');
+
+/* ── 3b. 迁移文本层：BOM + 非法控制字符也能解析出 token（内存文本，不碰真实文件）── */
+
+const textTokenA = 'smoke-fake-token-0001';
+const textTokenC = 'smoke-fake-token-0003';
+// 线上故障②的复现形状：字符串字面量里埋裸控制字符（\u0002 / \u0003），文件头再带 BOM。
+const dirtyText = [
+  '\uFEFF{',
+  '  "snowluma": {',
+  `    "accessToken": "${textTokenA}",`,
+  '    "note": "before\u0002after\u0003end"',
+  '  },',
+  '  "dsh": { "baseUrl": "http://127.0.0.1:0" }',
+  '}',
+].join('\n');
+const ctrlOnlyText = dirtyText.slice(1);
+let strictCtrlThrew = false;
+let strictCtrlMsg = '';
+try { JSON.parse(ctrlOnlyText); } catch (error) {
+  strictCtrlThrew = true;
+  strictCtrlMsg = String(error.message ? error.message : error);
+}
+check('迁移文本：裸控制字符在严格 JSON.parse 下确实抛错（故障复现前提）', strictCtrlThrew === true, strictCtrlMsg);
+const dirtyParsed = migrateAccessTokenFromText(dirtyText);
+check('迁移文本：BOM + 非法控制字符 → 能解析出 token', dirtyParsed.changed === true, `reason=${dirtyParsed.reason}`);
+check('迁移文本：解析出的 token 与源一致（没被打脏）', dirtyParsed.token === textTokenA, '值相等');
+const cleanParsed = migrateAccessTokenFromText(JSON.stringify({ snowluma: { accessToken: textTokenC } }, null, 2));
+check('迁移文本：正常 JSON（无 BOM 无控制字符）→ 解析出 token', cleanParsed.changed === true, `reason=${cleanParsed.reason}`);
+check('迁移文本：正常 JSON 的 token 值一致', cleanParsed.token === textTokenC, '值相等');
+const noSnowlumaParsed = migrateAccessTokenFromText(JSON.stringify({ dsh: { baseUrl: 'http://127.0.0.1:0' } }));
+check('迁移文本：正常 JSON 但无 snowluma 段 → changed:false', noSnowlumaParsed.changed === false, `changed=${noSnowlumaParsed.changed}`);
+check('迁移文本：无 snowluma 段 → reason=no-surfcore-token', noSnowlumaParsed.reason === 'no-surfcore-token', `reason=${noSnowlumaParsed.reason}`);
+const emptyTokenParsed = migrateAccessTokenFromText(JSON.stringify({ snowluma: { accessToken: '' } }));
+check('迁移文本：token 为空 → changed:false', emptyTokenParsed.changed === false, `changed=${emptyTokenParsed.changed}`);
+check('迁移文本：token 为空 → reason=no-surfcore-token', emptyTokenParsed.reason === 'no-surfcore-token', `reason=${emptyTokenParsed.reason}`);
+const garbageParsed = migrateAccessTokenFromText('这根本不是 JSON');
+check('迁移文本：解析不了 → changed:false', garbageParsed.changed === false, `changed=${garbageParsed.changed}`);
+check('迁移文本：解析不了 → reason=read-failed', garbageParsed.reason === 'read-failed', `reason=${garbageParsed.reason}`);
+const haveTokenResult = migrateAccessTokenIfMissing({ accessToken: 'smoke-fake-token-already-set' });
+check('迁移：cfg 已有 token → 不迁移', haveTokenResult.changed === false, `changed=${haveTokenResult.changed}`);
+check('迁移：cfg 已有 token → reason=have-token', haveTokenResult.reason === 'have-token', `reason=${haveTokenResult.reason}`);
+
+/* ── 3b-2. 迁移文件层：有序候选路径回退（os.tmpdir 造临时文件，不碰真实凭据）── */
+
+const fbTokenB = 'smoke-fake-token-fb2';
+const fbDir = path.join(TMP, 'pathfallback');
+fs.mkdirSync(fbDir, { recursive: true });
+const candMissing1 = path.join(fbDir, 'no-such-1.json');
+const candMissing2 = path.join(fbDir, 'no-such-2.json');
+const candWithToken = path.join(fbDir, 'cand-with-token.json');
+const candNoToken1 = path.join(fbDir, 'cand-no-token-1.json');
+const candNoToken2 = path.join(fbDir, 'cand-no-token-2.json');
+fs.writeFileSync(candWithToken, `${JSON.stringify({ snowluma: { accessToken: fbTokenB } }, null, 2)}\n`, 'utf8');
+fs.writeFileSync(candNoToken1, `${JSON.stringify({ dsh: { baseUrl: 'http://127.0.0.1:0' } }, null, 2)}\n`, 'utf8');
+fs.writeFileSync(candNoToken2, `${JSON.stringify({ other: true }, null, 2)}\n`, 'utf8');
+const fbA = migrateAccessTokenIfMissing({ accessToken: '' }, [candMissing1, candWithToken]);
+check('迁移路径回退：候选1缺失+候选2有token → 迁移成功', fbA.changed === true, `reason=${fbA.reason}`);
+check('迁移路径回退：命中的 token 与候选2一致', fbA.token === fbTokenB, `token 长度=${fbA.token.length}`);
+const fbB = migrateAccessTokenIfMissing({ accessToken: '' }, [candMissing1, candMissing2]);
+check('迁移路径回退：两候选都不存在 → changed:false', fbB.changed === false, `changed=${fbB.changed}`);
+check('迁移路径回退：两候选都不存在 → reason=no-candidate-file', fbB.reason === 'no-candidate-file', `reason=${fbB.reason}`);
+const fbC = migrateAccessTokenIfMissing({ accessToken: '' }, [candNoToken1, candWithToken]);
+check('迁移路径回退：候选1无token+候选2有token → 命中候选2', fbC.changed === true, `reason=${fbC.reason}`);
+check('迁移路径回退：命中候选2的 token（不是候选1的）', fbC.token === fbTokenB, '值相等');
+const fbD = migrateAccessTokenIfMissing({ accessToken: '' }, [candNoToken1, candNoToken2]);
+check('迁移路径回退：候选文件都在但都没 token → reason=no-surfcore-token', fbD.reason === 'no-surfcore-token', `reason=${fbD.reason}`);
 
 /* ── 2. disabled 时 dispatchTurn 直接跳过 ─────────────────────────────────── */
 
@@ -228,8 +300,8 @@ check('client-api.js：掩码字段经 maskSecret 回显', clientApiSrc.includes
 const clientSrc = read(path.join(PLUGIN_ROOT, 'lib', 'client.js'));
 check('client.js：QqBridgeCard 组件存在', clientSrc.includes('function QqBridgeCard()'), 'lib/client.js');
 check('client.js：卡片 fetch 走本插件端点', clientSrc.includes('"/dsh-channels/api/qq-bridge"'), '不再指向 SurfCore');
-check('client.js：QQ页签挂载独立桥卡', clientSrc.includes('h(QqBridgeCard)') && clientSrc.indexOf('h(QqBridgeCard)') > clientSrc.indexOf('tab === "qq"'), 'qq 页签注册点');
-check('client.js：总览不再挂独立桥卡', clientSrc.indexOf('h(QqBridgeCard)') > clientSrc.indexOf('h(MemoryV2Card)'), '已移出总览');
+check('client.js：独立桥卡组件保留（端点仍可用）', clientSrc.includes('function QqBridgeCard()'), '组件定义保留，便于日后恢复');
+check('client.js：QQ页签已移除独立桥卡挂载（去重）', clientSrc.indexOf('h(QqBridgeCard)') < 0, '不再重复显示 QQ 配置');
 check('client.js：卡片有先关 SurfCore 桥的提示', clientSrc.includes('两个桥同时连'), '共存提醒文案');
 
 const hostSrc = read(path.join(PLUGIN_ROOT, 'lib', 'host.js'));

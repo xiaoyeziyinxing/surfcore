@@ -49,6 +49,85 @@ function plog(msg) {
     appendFileSync(_jp(d, 'dsh-channels.log'), line + '\n', 'utf8');
   } catch {}
 }
+
+/**
+ * 端口来源判定（2026-12-03 根治 DSH 连接探针）。
+ * DSH 宿主 webServer 服务（@deepseek-ai/dsh-host-webserver）暴露 get port()，
+ * 它返回 listenedPort —— 真实绑定端口（config.port=0 时是 OS 分配的值）。
+ * 这个端口就是 DSH GUI 的端口，也就是 discoverDshBaseUrl() 该用的唯一权威端口。
+ * 兜底顺序：ws.port → node:http 风格 ws.address().port → ws.getOrigin() 解析
+ * → ws.config.port → ctx.get('config').port。全用 if 分支，不用 && / || / ??。
+ */
+function isValidWebPort(v) {
+  if (typeof v !== 'number') return false;
+  if (v <= 0) return false;
+  if (v > 65535) return false;
+  return true;
+}
+
+function portFromOrigin(origin) {
+  if (typeof origin !== 'string') return 0;
+  const matched = /:(\d+)(?:[/]|$)/.exec(origin);
+  if (!matched) return 0;
+  const n = Number(matched[1]);
+  if (isValidWebPort(n)) return n;
+  return 0;
+}
+
+function readWebServerPort(ws, ctx) {
+  if (!ws) return 0;
+  if (isValidWebPort(ws.port)) return ws.port;
+  if (typeof ws.address === 'function') {
+    try {
+      const addr = ws.address();
+      if (addr) {
+        if (isValidWebPort(addr.port)) return addr.port;
+      }
+    } catch (e) { /* 宿主异形实现，忽略 */ }
+  }
+  if (typeof ws.getOrigin === 'function') {
+    try {
+      const fromOrigin = portFromOrigin(ws.getOrigin());
+      if (fromOrigin > 0) return fromOrigin;
+    } catch (e) { /* listen 绑定前 getOrigin() 会抛，忽略 */ }
+  }
+  if (ws.config) {
+    if (isValidWebPort(ws.config.port)) return ws.config.port;
+  }
+  if (ctx) {
+    if (typeof ctx.get === 'function') {
+      const cfg = ctx.get('config');
+      if (cfg) {
+        if (isValidWebPort(cfg.port)) return cfg.port;
+      }
+    }
+  }
+  return 0;
+}
+
+/**
+ * 把宿主 webServer 的真实端口钉进本进程 env.DSH_WEB_URL。
+ * bootstrap/supervisor 的 discoverDshBaseUrl() 第一优先读它，于是插件进程
+ * 不再走 tasklist+netstat 猜端口（那条路在插件沙箱里全程 fetch failed）。
+ * 仅当 env 未设置或不是 http(s) URL 时写；日志不含凭据，也不打印 URL。
+ * @returns {string} 写入的 URL；'' = 没写（已有值或拿不到端口）。
+ */
+function pinDshWebUrlFromWebServer(ws, ctx) {
+  const existing = process.env.DSH_WEB_URL;
+  if (typeof existing === 'string') {
+    if (existing.indexOf('http://') === 0) return '';
+    if (existing.indexOf('https://') === 0) return '';
+  }
+  const port = readWebServerPort(ws, ctx);
+  if (port === 0) return '';
+  const url = 'http://127.0.0.1:' + String(port);
+  process.env.DSH_WEB_URL = url;
+  return url;
+}
+
+// 导出仅供冒烟隔离测试（test-port-probe-smoke.mjs）；生产路径由 apply() 调用。
+export { readWebServerPort, pinDshWebUrlFromWebServer };
+
 export const name = 'dsh-channels';
 export const inject = ['tools', 'webServer', 'connection'];
 
@@ -68,6 +147,16 @@ export function apply(ctx) {
   // 设置页数据面（可选）：webServer 服务在就挂，不在就跳过。
   try {
     const ws = ctx ? (ctx.webServer ? ctx.webServer : (typeof ctx.get === 'function' ? ctx.get('webServer') : null)) : null;
+    // 端口钉死（2026-12-03）：把宿主 webServer 的真实监听端口写进 env.DSH_WEB_URL，
+    // bootstrap/supervisor 的 discoverDshBaseUrl() 第一优先就拿到它，不再猜端口。
+    try {
+      const pinned = pinDshWebUrlFromWebServer(ws, ctx);
+      if (pinned.length > 0) {
+        plog('[dsh-channels] DSH baseUrl 已从宿主 webServer 端口钉入 env（端口不打印）');
+      }
+    } catch (error) {
+      plog(`[dsh-channels] webServer 端口钉入失败（保留原探测兜底）：${String(error ? error.message : error)}`);
+    }
     const conn = ctx ? (ctx.connection ? ctx.connection : (typeof ctx.get === 'function' ? ctx.get('connection') : null)) : null;
     const canRegister = ws ? typeof ws.register === 'function' : false;
     if (!canRegister) {
