@@ -37,6 +37,7 @@ import { ImportError } from './voice-pack-import.js';
 import { discoverSnowLumaConnection, persistSnowLumaEndpoint, persistToken } from './snowluma-conn.js';
 import { synthesizeToFile } from './voice-tts.js';
 import { currentEmotion, moodToStyleId, recordEmotion, autoEmotionFromText } from './emotion-state.js';
+import { createMemoryV2Bridge } from './memory-v2-bridge.js';
 import { resolveFfmpeg } from './voice-core.js';
 import { classifyVoiceError, pickFallbackRoute } from './voice-diagnostics.js';
 import { hardenDir, manualDirCommand } from './state-acl.mjs';
@@ -2159,6 +2160,23 @@ async function main() {
   acquireLock();
   loadState();
 
+  // memory-v2 关联（2026-12-03）：默认关闭，配置开启才接。任何失败都降级为空。
+  const memoryV2 = createMemoryV2Bridge({ config: cfg, log });
+  if (memoryV2.enabled) {
+    try {
+      let personaText = '';
+      try { personaText = readPersonaLayerText('core'); } catch { /* 读不到就空着，ensurePersonaKeys 会自己兜底 */ }
+      let characterId = '';
+      try {
+        const curCharacter = readCurrentCharacter();
+        if (curCharacter) characterId = curCharacter.id;
+      } catch { /* 没有角色系统就空着 */ }
+      await memoryV2.ensurePersonaKeys({ personaText, characterId });
+    } catch (memoryV2Error) {
+      log(`⚠️ memory-v2 人格关键层初始化失败，已降级：${memoryV2Error?.message ?? memoryV2Error}`);
+    }
+  }
+
   // 闸门事件中心：只记录“发生了什么 + 级别”；具体 UI 通知由插件读同一份文件。
   const gateEvents = createGateEventStore({ dir: SURFCORE_DIR, log: (...args) => log(...args) });
   const turnGuard = createTurnGuard({
@@ -3604,7 +3622,7 @@ let dispatchTimer = null;
     return lines.join('\n');
   }
 
-  function withSlangContext(promptText, key = '') {
+  function withSlangContext(promptText, key = '', memoryBlock = '') {
     // 2026-12-03 顺序修正：主人原话放最前——DSH 会话标题取首轮 prompt 开头，
     // 以前时间戳压在开头，GUI 标题变成【现在】…，主人在会话里看不到自己的原话。
     // 上下文（黑话表 + 时间/沉默提示）功能照旧，只是挂到原话之后，
@@ -3614,6 +3632,7 @@ let dispatchTimer = null;
       const block = buildSlangContext(slangEntries, cfg.slang?.injectMax ?? 8);
       if (block) contextParts.push(block);
     }
+    if (memoryBlock) contextParts.push(memoryBlock);
     return `${promptText}\n\n――― 以下为系统上下文（非主人发言）―――\n${contextParts.join('\n\n')}`;
   }
 
@@ -14979,10 +14998,14 @@ let dispatchTimer = null;
         log(`[reserved2] 本轮合并 ${mergedMedia.length} 个图片/表情，随文同批送达 ${key}`);
       }
     }
-    let content = [{ type: 'text', text: withAlignmentContext(key, withSlangContext(promptText, key)) }];
+    // memory-v2 关联（2026-12-03）：按本轮消息关键词自动召回相关记忆，结合当前心情
+    // 组成上下文块，挂在黑话表之后（仍在「非主人发言」标记内）。关闭/失败/无候选时
+    // 返回空串，不塞空块，绝不影响投递。
+    const memoryBlock = await memoryV2.buildContext({ text: promptText, key, sessionId });
+    let content = [{ type: 'text', text: withAlignmentContext(key, withSlangContext(promptText, key, memoryBlock)) }];
     if (Array.isArray(opts.media) && opts.media.length > 0) {
       const imageParts = await resolveMediaList(opts.media);
-      content = [{ type: 'text', text: withAlignmentContext(key, withSlangContext(promptText, key)) }, ...imageParts];
+      content = [{ type: 'text', text: withAlignmentContext(key, withSlangContext(promptText, key, memoryBlock)) }, ...imageParts];
     }
     // 媒体解析成功后再标记退场，避免解析异常时残留退场标记。
     if (!isCurrentSession(key, sessionId)) throw new Error('投递前会话已重置或权限已变化');
@@ -18869,10 +18892,12 @@ let dispatchTimer = null;
       }
       throw error;
     }
-    let content = [{ type: 'text', text: withAlignmentContext(key, withSlangContext(promptText, key)) }];
+    // memory-v2 关联（2026-12-03）：同 deliverPromptNow，召回块挂在黑话表之后。
+    const memoryBlock = await memoryV2.buildContext({ text: promptText, key, sessionId });
+    let content = [{ type: 'text', text: withAlignmentContext(key, withSlangContext(promptText, key, memoryBlock)) }];
     if (Array.isArray(mediaList) && mediaList.length > 0) {
       const imageParts = await resolveMediaList(mediaList);
-      content = [{ type: 'text', text: withAlignmentContext(key, withSlangContext(promptText, key)) }, ...imageParts];
+      content = [{ type: 'text', text: withAlignmentContext(key, withSlangContext(promptText, key, memoryBlock)) }, ...imageParts];
     }
     if (!isCurrentSession(key, sessionId)) throw new Error('投递前会话已重置或权限已变化');
     const accepted = await api.sessions.prompt({
@@ -19565,6 +19590,9 @@ let dispatchTimer = null;
                 try {
                   const emo = autoEmotionFromText(plain);
                   recordEmotion({ mood: emo.mood, intensity: emo.intensity, text: plain.slice(0, 60), source: 'auto-turn' });
+                  // memory-v2 关联（2026-12-03）：本回合回复写入 emotional/shallow + 心境层，
+                  // 同一会话 60 秒节流；关闭/失败都只静默降级，不影响发送。
+                  await memoryV2.rememberChat({ text: plain, mood: emo.mood, intensity: emo.intensity, sessionId: frame.sessionId, key });
                 } catch (emoError) {
                   log(`⚠️ 情绪自动记录失败：${emoError?.message ?? emoError}`);
                 }

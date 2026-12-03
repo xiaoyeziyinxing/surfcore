@@ -4651,6 +4651,92 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ${writeOut('$
   }
   // emotion-handler:end
 
+  // ── memory-v2 关联（2026-12-03）─────────────────────────────────────────
+  // dsh-channels 总览页「记忆关联」卡 ⇄ 本端点 ⇄ 桥接 config.json 的
+  // socialV2.memoryV2 段。GET 读状态（模块路径掩码显示），POST set 开关。
+  // 不回显任何凭据；桥接侧在下次重启后才会读到新开关（这里不代重启）。
+  function memoryV2ModulePath(block) {
+    const custom = plainObject(block) ? String(block.v2ModulePath ?? '') : '';
+    if (custom.trim() !== '') return custom.trim();
+    const home = process.env.USERPROFILE || os.homedir();
+    const dshHome = process.env.DSH_HOME || path.join(home, '.dsh');
+    return path.join(dshHome, 'profiles', 'desktop', 'node_modules', 'dsh-memory-v2', 'v2.mjs');
+  }
+
+  async function handleMemoryV2(req, res) {
+    if (req.method === 'GET') {
+      try {
+        const current = readQqConfig().config;
+        const social = plainObject(current.socialV2) ? current.socialV2 : {};
+        const block = plainObject(social.memoryV2) ? social.memoryV2 : {};
+        const modulePath = memoryV2ModulePath(block);
+        let moduleFound = false;
+        try { moduleFound = fs.existsSync(modulePath); } catch { moduleFound = false; }
+        json(res, 200, {
+          ok: true,
+          enabled: block.enabled === true,
+          module: maskPath(modulePath),
+          moduleFound,
+          note: block.enabled === true
+            ? '已开启：桥接侧在下次重启桥接/DSH 后生效'
+            : '已关闭：开启后聊天会按关键词自动召回 memory-v2 相关记忆',
+        });
+        return;
+      } catch (error) {
+        json(res, 500, { ok: false, code: 'MEMORY_V2_READ', error: `读 memory-v2 配置失败：${dispatchErrorText(error)}`, hint: '检查桥接 config.json 是否可读，然后重试' });
+        return;
+      }
+    }
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'MEMORY_V2_METHOD', error: '只支持 GET / POST', hint: 'GET 读状态；POST 传 { action: set, enabled: true|false }' });
+      return;
+    }
+    let body = {};
+    try {
+      const rawBody = await readBody(req);
+      body = JSON.parse(rawBody === '' ? '{}' : rawBody);
+    } catch {
+      json(res, 400, { ok: false, code: 'MEMORY_V2_BODY', error: '请求体不是合法 JSON' });
+      return;
+    }
+    const bodyObj = plainObject(body) ? body : {};
+    const action = String(typeof bodyObj.action === 'string' ? bodyObj.action : '');
+    if (action !== 'set') {
+      json(res, 400, { ok: false, code: 'MEMORY_V2_ACTION', error: `不支持的动作：${action === '' ? '（空）' : action}`, hint: '可用动作：set（传 enabled 布尔）' });
+      return;
+    }
+    if (typeof bodyObj.enabled !== 'boolean') {
+      json(res, 400, { ok: false, code: 'MEMORY_V2_ENABLED', error: 'enabled 必须是布尔', hint: '传 { action: set, enabled: true } 或 false' });
+      return;
+    }
+    try {
+      const current = readQqConfig().config;
+      const social = plainObject(current.socialV2) ? current.socialV2 : {};
+      const block = plainObject(social.memoryV2) ? social.memoryV2 : {};
+      const nextBlock = { ...block, enabled: bodyObj.enabled };
+      const saved = saveQqConfig({ ...current, socialV2: { ...social, memoryV2: nextBlock } });
+      let savedEnabled = nextBlock.enabled;
+      if (plainObject(saved)) {
+        if (plainObject(saved.config)) {
+          if (plainObject(saved.config.socialV2)) {
+            if (plainObject(saved.config.socialV2.memoryV2)) {
+              savedEnabled = saved.config.socialV2.memoryV2.enabled === true;
+            }
+          }
+        }
+      }
+      json(res, 200, {
+        ok: true,
+        enabled: savedEnabled,
+        note: savedEnabled ? '已开启：桥接侧在下次重启桥接/DSH 后生效' : '已关闭：桥接侧在下次重启后不再注入记忆上下文',
+      });
+      return;
+    } catch (error) {
+      json(res, 500, { ok: false, code: 'MEMORY_V2_SET', error: `保存 memory-v2 开关失败：${dispatchErrorText(error)}`, hint: '检查桥接 config.json 所在目录的写权限，然后重试' });
+      return;
+    }
+  }
+
   // ── DSH 注册修复（2026-11-01）───────────────────────────────────────────
   // 用户点按钮才跑 scripts/setup-dsh.mjs（写 profile 的 bundle/MCP）。
   // 不自动执行、不自动重启 DSH：这一步会改 ~/.dsh，必须由人显式触发。
@@ -4895,6 +4981,7 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ${writeOut('$
     if (pathname === `${API_PREFIX}/platforms`) { await handlePlatforms(req, res); return; }
     if (pathname === `${API_PREFIX}/dispatch`) { await handleDispatch(req, res); return; }
     if (pathname === `${API_PREFIX}/emotion`) { await handleEmotion(req, res); return; }
+    if (pathname === `${API_PREFIX}/memory-v2`) { await handleMemoryV2(req, res); return; }
     if (pathname === `${API_PREFIX}/compat/scan`) {
       try {
         let version = '';

@@ -996,6 +996,109 @@ window.__ModuleLoader__.load({
     }
     // emotion-card:end
 
+    // memory-v2-card:begin
+    /**
+     * 「记忆关联（dsh-memory-v2）」卡片（2026-12-03，总览页）。
+     *
+     * 数据流：本组件 ⇄ fetch /dsh-surfcore/api/memory-v2 ⇄ SurfCore 插件 ⇄ 桥接
+     * config.json 的 socialV2.memoryV2 段。开关只写配置；桥接侧在下次重启桥接/DSH
+     * 后才会读到新开关（这里不代重启，界面会说明）。
+     * **不能用 api() 助手**：它给路径加 /dsh-channels/api 前缀；memory-v2 接口在
+     * /dsh-surfcore/api 下（与 EmotionCard 的 EMOTION_API、DispatchCard 同一模式）。
+     * 降级：SurfCore 未装/404 → 显示「未检测到 SurfCore 控制台」，不白屏。
+     * 零跨包依赖：只 fetch，不 import SurfCore 任何模块。
+     */
+    const MEMORY_V2_API = "/dsh-surfcore/api/memory-v2";
+
+    async function memoryV2Request(body) {
+      let res = null;
+      try {
+        const init = { headers: { accept: "application/json" } };
+        if (body !== null) {
+          init.method = "POST";
+          init.headers["content-type"] = "application/json";
+          init.body = JSON.stringify(body);
+        }
+        res = await fetch(MEMORY_V2_API, init);
+      } catch (error) {
+        return { ok: false, code: "MEMORY_V2_NETWORK", error: "连不上 SurfCore 控制台", hint: "确认 SurfCore 插件已启用，然后刷新本页" };
+      }
+      let text = "";
+      try { text = await res.text(); } catch { text = ""; }
+      let data = null;
+      try { data = text === "" ? null : JSON.parse(text); } catch { data = null; }
+      if (typeof data !== "object") data = null;
+      if (data === null) {
+        return { ok: false, code: "MEMORY_V2_UNAVAILABLE", error: "未检测到 SurfCore 控制台", hint: "安装并启用 SurfCore 插件后刷新本页" };
+      }
+      return data;
+    }
+
+    function MemoryV2Card() {
+      const [status, setStatus] = useState("loading");
+      const [enabled, setEnabled] = useState(false);
+      const [moduleLabel, setModuleLabel] = useState("");
+      const [moduleFound, setModuleFound] = useState(null);
+      const [busy, setBusy] = useState(false);
+      const [msg, setMsg] = useState(null);
+
+      const load = useCallback(async () => {
+        const r = await memoryV2Request(null);
+        if (r.ok === true) {
+          setEnabled(r.enabled === true);
+          setModuleLabel(typeof r.module === "string" ? r.module : "");
+          setModuleFound(r.moduleFound === true);
+          setStatus("ready");
+          return;
+        }
+        setStatus("unavailable");
+        setMsg({ kind: "err", text: (r.error ? r.error : "未检测到 SurfCore 控制台") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
+      }, []);
+
+      useEffect(() => { void load(); }, [load]);
+
+      const toggleEnabled = useCallback(async (next) => {
+        setBusy(true);
+        const r = await memoryV2Request({ action: "set", enabled: next === true });
+        setBusy(false);
+        if (r.ok === true) {
+          setEnabled(r.enabled === true);
+          setMsg({ kind: "ok", text: "✓ " + (r.note ? r.note : (next === true ? "已开启" : "已关闭")) });
+          return;
+        }
+        setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "保存失败") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
+      }, []);
+
+      if (status === "unavailable") {
+        return h("div", { className: "cqw-card" },
+          h("h4", null, "记忆关联（dsh-memory-v2）", h("span", { className: "cqw-badge" }, "不可用")),
+          msg !== null ? h("div", { className: "cqw-msg cqw-err" }, msg.text) : null);
+      }
+
+      const rows = [];
+      rows.push(h("p", null, "开启后 QQ 聊天会按关键词从 memory-v2 自动召回相关记忆、结合当前心情组织上下文（只挂在系统上下文里，不动你的原话）；人格稳定内容会存进加密关键层，召回时只回键名不回明文。开关保存后，桥接侧在下次重启桥接/DSH 时生效。"));
+      if (status === "loading") {
+        rows.push(h("div", { className: "cqw-hint", style: { marginTop: "6px" } }, "读取记忆关联状态中…"));
+      }
+      if (status === "ready") {
+        rows.push(h("div", { className: "cqw-kv" }, h("span", null, "v2 模块"), h("span", { className: "cqw-mono" }, moduleLabel ? moduleLabel : "未知")));
+        if (moduleFound === false) {
+          rows.push(h("div", { className: "cqw-msg cqw-warn" }, "⚠ 没找到 dsh-memory-v2 插件模块：就算开着，聊天里也不会注入任何东西（安全降级，不影响正常聊天）。"));
+        }
+        rows.push(h(Field, { label: "启用记忆关联", hint: "写入桥接 config.json 的 socialV2.memoryV2.enabled；桥接重启后生效" },
+          h(Check, { checked: enabled, onChange: (e) => { void toggleEnabled(e.target.checked); } })));
+        if (msg !== null) {
+          const cls = msg.kind === "ok" ? "cqw-msg cqw-ok" : "cqw-msg cqw-err";
+          rows.push(h("div", { className: cls }, msg.text));
+        }
+      }
+      const badge = status === "ready" ? (enabled ? "已开启" : "已关闭") : "加载中";
+      return h("div", { className: "cqw-card" },
+        h("h4", null, "记忆关联（dsh-memory-v2）", h("span", { className: "cqw-badge" }, badge)),
+        ...rows);
+    }
+    // memory-v2-card:end
+
     /**
      * B站 扫码绑定弹窗（照搬 SurfCore BiliQrModal 交互）。
      * 显示二维码 → 轮询 → 已扫码提示 → 成功刷新 → 取消/重新生成。
@@ -1509,6 +1612,7 @@ window.__ModuleLoader__.load({
               })
             ) : null),
           h(DispatchCard, { channel: "", scope: "global" }),
+          h(MemoryV2Card),
           h("div", { className: "cqw-card" },
             h("h4", null, "首次运行向导"),
             h("p", null, "一条命令把三通道的凭据自动探测出来写进 channels.json（SnowLuma token、B站 cookie 文件、抖音 home）。换电脑后先跑这个。"),
