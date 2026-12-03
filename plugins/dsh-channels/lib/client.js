@@ -1133,6 +1133,91 @@ window.__ModuleLoader__.load({
       return data;
     }
 
+    function BootstrapCard() {
+      const [boot, setBoot] = useState(null);
+      const [sup, setSup] = useState(null);
+      const [busy, setBusy] = useState("");
+      const [msg, setMsg] = useState(null);
+
+      const refresh = useCallback(async () => {
+        const [b, s] = await Promise.all([apiGet("/bootstrap"), apiGet("/supervisor")]);
+        setBoot(b);
+        setSup(s);
+      }, []);
+
+      useEffect(() => { void refresh(); }, [refresh]);
+
+      const startAll = useCallback(async () => {
+        setBusy("start-all");
+        try {
+          const r = await apiPost("/bootstrap", { action: "start-all" }, 120000);
+          if (r.ok === true) {
+            setMsg({ kind: r.result.allOk === true ? "ok" : "warn", text: r.result.allOk === true ? "全部能力已就绪" : "部分能力没起来，看下面每项的提示" });
+          } else {
+            setMsg({ kind: "err", text: `一键启动失败：${r.error ? r.error : ""} → ${r.hint ? r.hint : ""}` });
+          }
+          await refresh();
+        } catch (e) {
+          setMsg({ kind: "err", text: `一键启动异常：${e ? (e.message ? e.message : e) : e}` });
+        } finally {
+          setBusy("");
+        }
+      }, [refresh]);
+
+      const checkNow = useCallback(async () => {
+        setBusy("check-now");
+        try {
+          const r = await apiPost("/supervisor", { action: "check-now" }, 120000);
+          setMsg({ kind: r.ok === true ? "ok" : "err", text: r.ok === true ? "巡检完成，状态已刷新" : `巡检失败：${r.error ? r.error : ""}` });
+          await refresh();
+        } catch (e) {
+          setMsg({ kind: "err", text: `巡检异常：${e ? (e.message ? e.message : e) : e}` });
+        } finally {
+          setBusy("");
+        }
+      }, [refresh]);
+
+      const setAuto = useCallback(async (next) => {
+        setBusy("set-auto");
+        try {
+          const r = await apiPost("/supervisor", { action: "set", supervisor: { enabled: next, autoStartOnBoot: next } }, 30000);
+          setMsg({ kind: r.ok === true ? "ok" : "err", text: r.ok === true ? (next ? "自动启动与巡检已打开" : "自动启动与巡检已关闭") : `保存失败：${r.error ? r.error : ""}` });
+          await refresh();
+        } catch (e) {
+          setMsg({ kind: "err", text: `保存异常：${e ? (e.message ? e.message : e) : e}` });
+        } finally {
+          setBusy("");
+        }
+      }, [refresh]);
+
+      const items = boot ? (Array.isArray(boot.items) ? boot.items : []) : [];
+      const lastRun = boot ? (boot.lastRun ? boot.lastRun : "") : "";
+      const autoOn = sup ? (sup.enabled === true ? sup.autoStartOnBoot === true : false) : false;
+      const intervalSec = sup ? (Number(sup.intervalMs) > 0 ? Math.round(Number(sup.intervalMs) / 1000) : 60) : 60;
+      const statuses = sup ? (sup.statuses ? sup.statuses : {}) : {};
+      const lastCheck = sup ? (sup.lastCheck ? sup.lastCheck : "") : "";
+
+      return h("div", { className: "cqw-card", style: { borderLeft: "4px solid #22a06b" } },
+        h("h4", null, "一键启动与自动巡检"),
+        h("p", null, "按依赖顺序拉起 DSH 连接、QQ 桥、记忆、派发、B站、抖音；DSH 启动时自动跑一次，之后每 " + intervalSec + " 秒巡检，断线自动重连。凭据只在本地，卡片只看状态。"),
+        h("div", { style: { marginTop: "10px", display: "flex", gap: "8px", flexWrap: "wrap" } },
+          h(Btn, { kind: "primary", onClick: startAll, disabled: busy !== "" }, busy === "start-all" ? "启动中…" : "一键启动全部"),
+          h(Btn, { onClick: checkNow, disabled: busy !== "" }, busy === "check-now" ? "巡检中…" : "立即巡检"),
+          h(Btn, { onClick: refresh, disabled: busy !== "" }, "刷新状态"),
+          h(Check, { checked: autoOn === true, onChange: (e) => setAuto(e.target.checked) })),
+        h("span", { className: "cqw-hint" }, "自动启动 + 巡检"),
+        boot ? h("div", { className: "cqw-log", style: { marginTop: "8px" } },
+          items.map((it, i) => {
+            const st = statuses[it.key] ? statuses[it.key] : {};
+            const fail = st.failCount ? `（连败 ${st.failCount} 次${st.autoStopped === true ? "，已停自动重连" : ""}）` : "";
+            return h("div", { key: i }, `${it.ok === true ? "✓" : "✗"} ${it.name}：${it.detail ? it.detail : ""}${fail}`);
+          })
+        ) : h("p", null, "状态读取中…"),
+        lastRun ? h("p", { className: "cqw-hint" }, "上次一键启动：" + lastRun) : null,
+        lastCheck ? h("p", { className: "cqw-hint" }, "最近巡检：" + lastCheck) : null,
+        msg ? h("div", { className: "cqw-msg " + (msg.kind === "ok" ? "cqw-ok" : (msg.kind === "warn" ? "cqw-warn" : "cqw-err")) }, msg.text) : null);
+    }
+
     function QqBridgeCard() {
       const [status, setStatus] = useState("loading");
       const [cfg, setCfg] = useState({ enabled: false, wsUrl: "", httpUrl: "", owner: "", whitelist: [], accessTokenMasked: "", tokenPresent: false, connected: false, sessions: [], lastError: "" });
@@ -1955,6 +2040,7 @@ window.__ModuleLoader__.load({
         const bili = chResult("bili");
         const dy = chResult("douyin");
         body = h("div", null,
+          h(BootstrapCard),
           h("div", { className: "cqw-card" },
             h("h4", null, "通道状态"),
             h("p", null, "三个社交通道的就绪状态（凭据一律掩码，不显示明文）。点「自检」刷新。"),

@@ -72,6 +72,9 @@ import { getQqBridge, bridgeStatusView, readBridgeConfig, normalizeWhitelist } f
 // lib/behavior-runtime.js；本文件只做配置读写 + run-once 的薄壳（凭据永不回显）。
 import { getBiliScheduler, getDouyinBehavior, buildBiliApiFactory, biliCredFile } from './behavior-runtime.js';
 import { DYNAMIC_KINDS } from './bili/scheduler.js';
+// 一键启动 + 自启巡检（bootstrap/supervisor）：总览页两张新卡的数据面。
+import { getBootstrap } from './bootstrap.js';
+import { getSupervisor } from './supervisor.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -1808,6 +1811,87 @@ export function createChannelsApiHandler(guards) {
     json(res, 400, { ok: false, code: 'DOUYIN_BEHAVIOR_ACTION', error: `不支持的动作：${action === '' ? '（空）' : action}`, hint: '可用动作：set' });
   }
 
+  /** GET /bootstrap → 运行时状态；POST /bootstrap → start-all / status（主人闸门） */
+  async function onBootstrap(req, res) {
+    if (req.method === 'GET') {
+      json(res, 200, getBootstrap(linkLog).snapshot());
+      return;
+    }
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'BOOTSTRAP_METHOD', error: '只支持 GET / POST', hint: 'POST { action: start-all | status }' });
+      return;
+    }
+    const g = await guard(req, res);
+    if (!g) return;
+    const body = readJsonBody(await readBody(req));
+    let action = '';
+    if (typeof body.action === 'string') action = body.action;
+    const allowedActions = ['start-all', 'status'];
+    if (allowedActions.indexOf(action) < 0) {
+      json(res, 400, { ok: false, code: 'BOOTSTRAP_ACTION', error: `不支持的动作：${action === '' ? '（空）' : action}`, hint: '可用动作：start-all / status' });
+      return;
+    }
+    try {
+      const bootstrap = getBootstrap(linkLog);
+      const result = action === 'start-all' ? await bootstrap.startAll() : bootstrap.snapshot();
+      json(res, 200, { ok: true, action, result });
+    } catch (error) {
+      json(res, 500, { ok: false, code: 'BOOTSTRAP_FAILED', error: `一键启动失败：${String(error ? error.message : error)}`, hint: '看 DSH 日志 [dsh-channels] [bootstrap] 行' });
+    }
+  }
+
+  /** GET /supervisor → 巡检状态；POST → check-now / set / reset（主人闸门）。 */
+  async function onSupervisor(req, res) {
+    if (req.method === 'GET') {
+      const sup = getSupervisor(getBootstrap(linkLog), linkLog);
+      json(res, 200, sup.view());
+      return;
+    }
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'SUPERVISOR_METHOD', error: '只支持 GET / POST', hint: 'POST { action: check-now | set | reset }' });
+      return;
+    }
+    const g = await guard(req, res);
+    if (!g) return;
+    const body = readJsonBody(await readBody(req));
+    let action = '';
+    if (typeof body.action === 'string') action = body.action;
+    const allowedActions = ['set', 'check-now', 'reset'];
+    if (allowedActions.indexOf(action) < 0) {
+      json(res, 400, { ok: false, code: 'SUPERVISOR_ACTION', error: `不支持的动作：${action === '' ? '（空）' : action}`, hint: '可用动作：set / check-now / reset' });
+      return;
+    }
+    const sup = getSupervisor(getBootstrap(linkLog), linkLog);
+    if (action === 'set') {
+      const cfg = readChannels();
+      let src = {};
+      if (typeof body.supervisor === 'object') src = body.supervisor;
+      const next = {
+        enabled: typeof src.enabled === 'boolean' ? src.enabled : true,
+        intervalMs: Number(src.intervalMs) > 0 ? Number(src.intervalMs) : 60000,
+        autoStartOnBoot: typeof src.autoStartOnBoot === 'boolean' ? src.autoStartOnBoot : true,
+      };
+      const saved = writeChannels({ ...cfg, supervisor: next });
+      if (saved.ok !== true) {
+        json(res, 500, { ok: false, code: saved.code ? saved.code : 'SUPERVISOR_SET', error: `保存巡检配置失败：${saved.error}`, hint: '检查 ~/.dsh/surfcore 权限' });
+        return;
+      }
+      json(res, 200, { ok: true, action, supervisor: next, note: '间隔改动需重启 DSH 生效；开关下次 tick 生效' });
+      return;
+    }
+    if (action === 'check-now') {
+      const view = await sup.checkNow();
+      json(res, 200, { ok: true, action, view });
+      return;
+    }
+    const name = typeof body.name === 'string' ? body.name : '';
+    if (!name) {
+      json(res, 400, { ok: false, code: 'SUPERVISOR_NAME', error: 'reset 需要 name', hint: '传 { action: reset, name: "qq-bridge" }' });
+      return;
+    }
+    json(res, 200, { ok: true, action, view: sup.reset(name) });
+  }
+
   /* ── 总路由 ─────────────────────────────────────────────────── */
   return async function handler(req, res) {
     let url;
@@ -1853,7 +1937,9 @@ export function createChannelsApiHandler(guards) {
       if (pathname === '/qq-bridge') { await onQqBridge(req, res); return; }
       if (pathname === '/bili-scheduler') { await onBiliScheduler(req, res); return; }
       if (pathname === '/douyin-behavior') { await onDouyinBehavior(req, res); return; }
-      json(res, 404, { ok: false, code: 'UNKNOWN_API', error: `未知接口：${pathname}`, hint: 'config / doctor / setup / test-send / voice / voice/test-tts / voice/test-send / env-check / env-install / memory-v2 / memory-v2/context / memory-v2/remember / emotion / dispatch / qq-bridge / bili-scheduler / douyin-behavior' });
+      if (pathname === '/bootstrap') { await onBootstrap(req, res); return; }
+      if (pathname === '/supervisor') { await onSupervisor(req, res); return; }
+      json(res, 404, { ok: false, code: 'UNKNOWN_API', error: `未知接口：${pathname}`, hint: 'config / doctor / setup / test-send / voice / voice/test-tts / voice/test-send / env-check / env-install / memory-v2 / memory-v2/context / memory-v2/remember / emotion / dispatch / qq-bridge / bili-scheduler / douyin-behavior / bootstrap / supervisor' });
     } catch (error) {
       try { json(res, 500, { ok: false, code: 'API_THREW', error: String(error ? error.message : error), hint: '看 DSH 日志里 [dsh-channels] 行' }); } catch { /* socket 已断 */ }
     }

@@ -27,6 +27,15 @@
 import { registerChannelTools } from './tools.js';
 import { createChannelsApiHandler } from './client-api.js';
 import { isLoopbackReq, sameOrigin } from './http-guard-lite.js';
+// 派发运行时（2026-12-03 架构独立化 Phase C）：宿主进程内的引擎 + 60 秒 poll。
+import { getDispatchService } from './dispatch-service.js';
+// 独立 QQ 桥（2026-12-03 架构独立化 Phase D）：bridge-lite，开关开着才建立连接。
+import { getQqBridge } from './qq-bridge.js';
+// B站 行为调度器 + 抖音行为（2026-12-03 架构独立化 Phase E）：enabled 才跑 tick。
+import { getBiliScheduler, getDouyinBehavior } from './behavior-runtime.js';
+// 一键启动 + 健康巡检（bootstrap/supervisor）：延迟 3 秒自启，之后每 60 秒探活。
+import { getBootstrap } from './bootstrap.js';
+import { getSupervisor } from './supervisor.js';
 
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { homedir as _hd } from 'node:os';
@@ -77,7 +86,61 @@ export function apply(ctx) {
       handler,
     });
     plog(`[dsh-channels] client API 已挂载：/dsh-channels/api（设置页数据面）`);
-    if (typeof dispose === 'function') return dispose;
+    // 派发运行时（Phase C）：异步启动，不阻塞插件装配；失败只记日志（/dispatch 端点会回结构化错误）。
+    try {
+      getDispatchService(plog).then((svc) => {
+        if (svc) svc.start();
+      }).catch(() => { /* getDispatchService 内部已记日志 */ });
+    } catch (error) {
+      plog(`[dsh-channels] 派发服务启动失败：${String(error ? error.message : error)}`);
+    }
+    // 独立 QQ 桥（Phase D）：qqBridge.enabled === true 才建连（disabled 时 start() 直接返回，
+    // 不 import SDK、不连 WS）；启动失败只记日志，不影响 DSH 本体。
+    try {
+      const bridge = getQqBridge(plog);
+      bridge.start().then((r) => {
+        if (r.started === true) plog('[dsh-channels] 独立 QQ 桥已启动（bridge-lite，精简版）');
+      }).catch((error) => {
+        plog(`[dsh-channels] 独立 QQ 桥启动异常：${String(error ? error.message : error)}`);
+      });
+    } catch (error) {
+      plog(`[dsh-channels] 独立 QQ 桥初始化失败：${String(error ? error.message : error)}`);
+    }
+    // B站 行为调度器（Phase E）：60 秒 tick；enabled=false 时 tick 直接跳过，不建连不发请求。
+    try {
+      const scheduler = getBiliScheduler(plog);
+      scheduler.start();
+      plog('[dsh-channels] B站 行为调度器已挂载（60 秒 tick；enabled=false 时跳过）');
+    } catch (error) {
+      plog(`[dsh-channels] B站 行为调度器初始化失败：${String(error ? error.message : error)}`);
+    }
+    // 抖音行为（Phase E）：每小时跟随记忆；插件缺失/开关关时 tick 直接跳过。
+    try {
+      const behavior = getDouyinBehavior(plog);
+      behavior.start();
+      plog('[dsh-channels] 抖音行为已挂载（每小时跟随记忆；不可用时跳过）');
+    } catch (error) {
+      plog(`[dsh-channels] 抖音行为初始化失败：${String(error ? error.message : error)}`);
+    }
+    // 自启 + 巡检（bootstrap/supervisor）：延迟 3 秒等 DSH 就绪，之后每 60 秒健康探活。
+    // dispose 时连同巡检定时器一起清掉，避免重载插件后双实例。
+    let supervisor = null;
+    try {
+      supervisor = getSupervisor(getBootstrap(plog), plog);
+      supervisor.start();
+    } catch (error) {
+      plog(`[dsh-channels] 自启巡检挂载失败：${String(error ? error.message : error)}`);
+    }
+    if (typeof dispose === 'function') {
+      const originalDispose = dispose;
+      return () => {
+        try { if (supervisor) supervisor.dispose(); } catch { /* 清理失败不影响注销 */ }
+        return originalDispose();
+      };
+    }
+    if (supervisor) {
+      return () => { supervisor.dispose(); };
+    }
   } catch (error) {
     plog(`[dsh-channels] client API 挂载失败：${String(error ? error.message : error)}`);
   }
