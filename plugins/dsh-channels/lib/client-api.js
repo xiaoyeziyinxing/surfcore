@@ -46,6 +46,8 @@ import * as voice from './voice.js';
 import { envCheck, formatEnvCheck } from './env-check.mjs';
 import { envInstall, formatInstall } from './env-install.mjs';
 import { json, readBody } from './http-guard-lite.js';
+// 情绪状态（2026-12-03）：读 surfcore 的 state/emotion.json（同一份文件，桥接写、这里读）。
+// 读取实现在 lib/voice.js（本包内，零跨包 import）。
 // B站 扫码：本包内独立模块（lib/ 零跨包 import），与 surfcore 共用同一份凭据文件。
 import { startQrLogin, pollQrLogin, cancelQrLogin, expectedAccount } from './bili-qr-login.mjs';
 
@@ -277,6 +279,7 @@ export function createChannelsApiHandler(guards) {
     if (v.outDir !== undefined) item.outDir = String(v.outDir).trim();
     if (v.styleId !== undefined) item.styleId = String(v.styleId).trim();
     if (v.styleInstructions !== undefined) item.styleInstructions = String(v.styleInstructions).trim();
+    if (v.emotionFollow !== undefined) item.emotionFollow = v.emotionFollow === true;
     if (v.voicesDir !== undefined) item.voicesDir = String(v.voicesDir).trim();
     return { ok: true, patch: item };
   }
@@ -430,14 +433,26 @@ export function createChannelsApiHandler(guards) {
     const cfg = readChannels();
     const say = String(body.text === undefined ? '' : body.text).trim();
     const text = say ? say : '通道层语音测试，这是一句话。';
-    // 情绪：styleId/styleInstructions 在 voice 段里，synthesize 自己解析（空 = 原行为）。
-    const r = await voice.synthesize(cfg.voice, { text });
+    // 情绪（2026-12-03）：styleId/styleInstructions 都为空且 emotionFollow 开启时，
+    // 用当前情绪（state/emotion.json）映射风格注入；有用户配置就走用户配置（优先级见 resolveInstructionsWithEmotion）。
+    let emo = null;
+    let emoStyleId = '';
+    if (!String(cfg.voice.styleInstructions ? cfg.voice.styleInstructions : '').trim()) {
+      const fixed = voice.findStyle(cfg.voice.styleId);
+      if (!fixed) {
+        if (cfg.voice.emotionFollow !== false) {
+          try { emo = voice.currentEmotion(); } catch { emo = null; }
+          if (emo) emoStyleId = voice.moodToStyleId(emo.mood);
+        }
+      }
+    }
+    const r = await voice.synthesize(cfg.voice, { text, instructions: emo ? voice.resolveInstructionsWithEmotion(cfg.voice, emo, emoStyleId) : '' });
     if (!r.ok) {
       json(res, 200, { ok: false, code: r.code, error: r.error, hint: r.hint });
       return;
     }
     const st = voice.findStyle(cfg.voice.styleId);
-    const emoTag = st ? `（情绪：${st.emoji} ${st.name}）` : '';
+    const emoTag = st ? `（情绪：${st.emoji} ${st.name}）` : (emo ? `（当前心情：${emo.mood}）` : '');
     json(res, 200, { ok: true, code: 'SYNTHESIZED', detail: `合成成功${emoTag}：${Math.round(r.durationMs / 100) / 10}s（${r.cached ? '缓存命中' : '新合成'}）`, durationMs: r.durationMs });
   }
 
@@ -471,6 +486,11 @@ export function createChannelsApiHandler(guards) {
       const listed = voice.listVoices(v);
       const currentVoice = String(v.character ? v.character : '');
       const styles = voice.VOICE_STYLES.map((s) => ({ id: s.id, name: s.name, emoji: s.emoji, guidance: s.guidance, instructions: s.instructions }));
+      // 当前情绪（2026-12-03）：surfcore 的 state/emotion.json；读不到就给 null（前端显示「无记录」）。
+      let curEmotion = null;
+      try { curEmotion = voice.currentEmotion(); } catch { curEmotion = null; }
+      let emotionStyleNote = '';
+      if (curEmotion) emotionStyleNote = voice.moodStyleNoteOf(curEmotion.mood);
       json(res, 200, {
         ok: true,
         voices: listed.voices,
@@ -479,6 +499,11 @@ export function createChannelsApiHandler(guards) {
         currentVoice,
         currentStyleId: String(v.styleId ? v.styleId : ''),
         currentStyleInstructions: String(v.styleInstructions ? v.styleInstructions : ''),
+        emotionFollow: v.emotionFollow !== false,
+        emotion: curEmotion,
+        emotionStyleNote,
+        knownMoods: voice.knownMoods(),
+        emotionFile: maskPathIn(voice.emotionStateFile()),
       });
     } catch (error) {
       json(res, 500, { ok: false, code: 'VOICE_OPTIONS_FAILED', error: `读音色/情绪清单失败：${String(error ? error.message : error)}`, hint: '看 DSH 日志里 [dsh-channels] 行；音色下拉会退化显示当前音色' });

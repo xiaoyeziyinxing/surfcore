@@ -521,6 +521,173 @@ window.__ModuleLoader__.load({
     }
     // dispatch-card:end
 
+    // emotion-card:begin
+    /**
+     * 「当前情绪」卡片（2026-12-03，语音页签）。
+     *
+     * 数据流：本组件 ⇄ fetch /dsh-surfcore/api/emotion ⇄ surfcore 插件 ⇄ <surfcore>/state/emotion.json。
+     * 桥接回合结束自动写（auto-turn）；这里手动 set / clear（source=manual）。
+     * 语音合成（桥接 synthesizeVoiceText 与 dsh-channels test-tts）读同一份文件决定情绪风格。
+     *
+     * **不能用 api() 助手**：它给路径加 /dsh-channels/api 前缀；情绪接口在 /dsh-surfcore/api 下
+     * （与 DispatchCard 的 DISPATCH_API 同一模式）。
+     * 降级：surfcore 未装 → 显示「未检测到 SurfCore 控制台」，不白屏。
+     */
+    const EMOTION_API = "/dsh-surfcore/api/emotion";
+
+    async function emotionRequest(body) {
+      let res = null;
+      try {
+        const init = { headers: { accept: "application/json" } };
+        if (body !== null) {
+          init.method = "POST";
+          init.headers["content-type"] = "application/json";
+          init.body = JSON.stringify(body);
+        }
+        res = await fetch(EMOTION_API, init);
+      } catch (error) {
+        return { ok: false, code: "EMOTION_NETWORK", error: "连不上 SurfCore 控制台", hint: "确认 SurfCore 插件已启用，然后刷新本页" };
+      }
+      let text = "";
+      try { text = await res.text(); } catch { text = ""; }
+      let data = null;
+      try { data = text === "" ? null : JSON.parse(text); } catch { data = null; }
+      if (typeof data !== "object") data = null;
+      if (data === null) {
+        if (Array.isArray(data)) data = null;
+      }
+      if (data === null) {
+        return { ok: false, code: "EMOTION_UNAVAILABLE", error: "未检测到 SurfCore 控制台", hint: "安装并启用 SurfCore 插件后刷新本页" };
+      }
+      return data;
+    }
+
+    /** 情绪时间戳 → "MM-DD HH:mm"（本地时间）。 */
+    function emotionTimeLabel(ms) {
+      const n = Number(ms);
+      if (!Number.isFinite(n)) return "时间未知";
+      if (n <= 0) return "时间未知";
+      const d = new Date(n);
+      const pad = (v) => (v < 10 ? "0" + v : String(v));
+      return pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+    }
+
+    /** 手动情绪下拉选项（服务端给 knownMoods + 第一项「自动」）。 */
+    const EMOTION_AUTO = "__auto__";
+
+    function EmotionCard({ styles }) {
+      const [status, setStatus] = useState("loading");
+      const [emotion, setEmotion] = useState(null);
+      const [moods, setMoods] = useState([]);
+      const [styleId, setStyleId] = useState("");
+      const [busy, setBusy] = useState(false);
+      const [msg, setMsg] = useState(null);
+
+      const load = useCallback(async () => {
+        const r = await emotionRequest(null);
+        if (r.ok === true) {
+          setEmotion(typeof r.current === "object" && r.current !== null ? r.current : null);
+          setMoods(Array.isArray(r.knownMoods) ? r.knownMoods : []);
+          setStyleId(typeof r.styleId === "string" ? r.styleId : "");
+          setStatus("ready");
+          return;
+        }
+        setStatus("unavailable");
+        setMsg({ kind: "err", text: (r.error ? r.error : "未检测到 SurfCore 控制台") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
+      }, []);
+
+      useEffect(() => { void load(); }, [load]);
+
+      const pickEmotion = useCallback(async (value) => {
+        setBusy(true);
+        let r = null;
+        if (value === EMOTION_AUTO) {
+          r = await emotionRequest({ action: "clear" });
+        } else {
+          r = await emotionRequest({ action: "set", mood: value, text: "手动设置（设置页）" });
+        }
+        setBusy(false);
+        if (r.ok === true) {
+          setMsg({ kind: "ok", text: value === EMOTION_AUTO ? "✓ 已切回自动（跟随对话）" : "✓ 已手动设为「" + value + "」" });
+          await load();
+          return;
+        }
+        setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "设置失败") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
+      }, [load]);
+
+      if (status === "unavailable") {
+        return h("div", { className: "cqw-card" },
+          h("h4", null, "当前情绪", h("span", { className: "cqw-badge" }, "不可用")),
+          msg !== null ? h("div", { className: "cqw-msg cqw-err" }, msg.text) : null);
+      }
+
+      const rows = [];
+      rows.push(h("p", null, "语音的念法跟着这里走：AI 每次回复结束会按回复内容自动推断心情（自动跟随），也可以在下面手动定一个。手动设置后合成会一直用这个心情，直到选回「自动」。"));
+      if (status === "loading") {
+        rows.push(h("div", { className: "cqw-hint", style: { marginTop: "6px" } }, "读取情绪状态中…"));
+      }
+      if (status === "ready") {
+        const emo = emotion;
+        rows.push(h("div", { className: "cqw-kv" }, h("span", null, "当前心情"),
+          h("span", { className: "cqw-mono" }, emo
+            ? `${emo.mood}（强度 ${emo.intensity} · ${emo.source === "manual" ? "手动" : "自动"} · ${emotionTimeLabel(emo.updatedAt)}）`
+            : "（无记录，等下一次 AI 回复自动推断）")));
+        if (emo && emo.text) {
+          rows.push(h("div", { className: "cqw-hint", style: { marginTop: "4px" } }, `依据：${emo.text}`));
+        }
+        const isAuto = emotion === null;
+        const options = [{ value: EMOTION_AUTO, label: "自动（跟随对话）" }];
+        for (const one of moods) {
+          const label = one === "平静" ? "平静（自动兜底）" : one;
+          options.push({ value: one, label });
+        }
+        // 手动设了未知情绪时下拉要能回显它。
+        if (!isAuto) {
+          let known = false;
+          for (const one of moods) {
+            if (one === emotion.mood) { known = true; break; }
+          }
+          if (!known) options.push({ value: emotion.mood, label: emotion.mood + "（自定义）" });
+        }
+        rows.push(h(Field, { label: "手动设情绪", hint: "选「自动」恢复跟随；选具体情绪后语音一直用它" },
+          h("select", {
+            className: "cqw-select cqw-wide",
+            value: isAuto ? EMOTION_AUTO : emotion.mood,
+            disabled: busy === true,
+            onChange: (e) => { void pickEmotion(e.target.value); },
+          }, ...options.map((opt) => h("option", { key: opt.value, value: opt.value }, opt.label)))));
+        if (!isAuto) {
+          // 对应语音风格：服务端只回 styleId，文案用本页自己的 18 风格表查。
+          let note = "";
+          if (styleId !== "") {
+            const list = Array.isArray(styles) ? styles : [];
+            for (const one of list) {
+              if (one) {
+                if (one.id === styleId) {
+                  note = one.instructions ? `${one.emoji} ${one.name}：${one.instructions}` : `${one.emoji} ${one.name}`;
+                  break;
+                }
+              }
+            }
+          }
+          if (note !== "") {
+            rows.push(h("div", { className: "cqw-hint", style: { marginTop: "4px" } }, `对应语音风格：${note}`));
+          } else {
+            rows.push(h("div", { className: "cqw-hint", style: { marginTop: "4px" } }, "这个心情没有映射到内置语音风格，合成时按原样念。"));
+          }
+        }
+        if (msg !== null) {
+          const cls = msg.kind === "ok" ? "cqw-msg cqw-ok" : "cqw-msg cqw-err";
+          rows.push(h("div", { className: cls }, msg.text));
+        }
+      }
+      const badge = status === "ready" ? (emotion ? emotion.mood : "自动") : "加载中";
+      return h("div", { className: "cqw-card" },
+        h("h4", null, "当前情绪", h("span", { className: "cqw-badge" }, badge)),
+        ...rows);
+    }
+    // emotion-card:end
+
     /**
      * B站 扫码绑定弹窗（照搬 SurfCore BiliQrModal 交互）。
      * 显示二维码 → 轮询 → 已扫码提示 → 成功刷新 → 取消/重新生成。
@@ -699,6 +866,7 @@ window.__ModuleLoader__.load({
             outDir: r.voice.outDir ? String(r.voice.outDir) : "",
             styleId: r.voice.styleId ? String(r.voice.styleId) : "",
             styleInstructions: r.voice.styleInstructions ? String(r.voice.styleInstructions) : "",
+            emotionFollow: r.voice.emotionFollow !== false,
           });
         } else {
           setMsg({ kind: "err", text: `读配置失败：${r.error}\n→ ${r.hint}` });
@@ -908,6 +1076,7 @@ window.__ModuleLoader__.load({
             outDir: voiceForm.outDir,
             styleId: voiceForm.styleId ? String(voiceForm.styleId) : "",
             styleInstructions: voiceForm.styleInstructions ? String(voiceForm.styleInstructions) : "",
+            emotionFollow: voiceForm.emotionFollow !== false,
           },
         });
         setBusy("");
@@ -1167,6 +1336,7 @@ window.__ModuleLoader__.load({
       } else {
         // voice
         body = voiceForm ? h("div", null,
+          h(EmotionCard, { styles: voiceOptions ? voiceOptions.styles : [] }),
           h("div", { className: "cqw-card" },
             h("h4", null, "语音通道（TTS → QQ 语音条）"),
             h("p", null, "合成走本地 TTS 服务（voxd 同款协议 /v1/speak/file）；发送走 OneBot record 段（SnowLuma 自动 SILK 转码）。语音只发给主人。"),
@@ -1210,6 +1380,8 @@ window.__ModuleLoader__.load({
                   shown ? h("div", { className: "cqw-hint", style: { marginTop: "4px" } }, `会这样念：${shown}`) : null,
                   h("input", { className: "cqw-input cqw-wide", style: { marginTop: "6px" }, placeholder: "自定义情绪描述（填了优先用这个；清空则按上面选的内置情绪念）", value: voiceForm.styleInstructions, onChange: (e) => setV("styleInstructions", e.target.value) }));
               })()),
+            h(Field, { label: "情绪跟随当前心情", hint: "开着且上面没选固定情绪时，合成会按「当前情绪」自动选念法；关掉就完全不加情绪" },
+              h(Check, { checked: voiceForm.emotionFollow !== false, onChange: (e) => setV("emotionFollow", e.target.checked) })),
             h(Field, { label: "语音输出目录", hint: "合成音频的缓存目录；留空用默认（~/.dsh/surfcore/voice-tts）" },
               h("input", { className: "cqw-input cqw-wide", value: voiceForm.outDir, onChange: (e) => setV("outDir", e.target.value) })),
             h("div", { className: "cqw-actions" },

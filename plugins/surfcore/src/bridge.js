@@ -36,6 +36,7 @@ import { createVoicePacks } from './voice-packs.js';
 import { ImportError } from './voice-pack-import.js';
 import { discoverSnowLumaConnection, persistSnowLumaEndpoint, persistToken } from './snowluma-conn.js';
 import { synthesizeToFile } from './voice-tts.js';
+import { currentEmotion, moodToStyleId, recordEmotion, autoEmotionFromText } from './emotion-state.js';
 import { resolveFfmpeg } from './voice-core.js';
 import { classifyVoiceError, pickFallbackRoute } from './voice-diagnostics.js';
 import { hardenDir, manualDirCommand } from './state-acl.mjs';
@@ -1533,6 +1534,20 @@ function loadConfig() {
   // 只做外层 spread 的话，新加的通道会取到 undefined，读绑定的人就得自己兜底。
   cfg.socialV2.channelBindings = normalizeChannelBindings(cfg.socialV2?.channelBindings);
 
+  // socialV2.globalBinding（2026-12-03）：全局派发绑定，绑定一次三个通道共用。
+  // 结构与通道绑定相同，开关字段名是 enabled。旧配置没有这一段必须落默认值，
+  // 否则引擎侧读到的会是 undefined、全局派发永远开不起来。
+  {
+    const rawGlobal = cfg.socialV2?.globalBinding;
+    const safeGlobal = (rawGlobal && typeof rawGlobal === 'object' && !Array.isArray(rawGlobal)) ? rawGlobal : {};
+    cfg.socialV2.globalBinding = {
+      workspacePath: typeof safeGlobal.workspacePath === 'string' ? safeGlobal.workspacePath : '',
+      workspaceId: typeof safeGlobal.workspaceId === 'string' ? safeGlobal.workspaceId : '',
+      sessionId: typeof safeGlobal.sessionId === 'string' ? safeGlobal.sessionId : '',
+      enabled: safeGlobal.enabled === true,
+    };
+  }
+
   // socialV2.history：上线补历史消息。旧 config.json 没有这一段时必须落默认值（默认开启），
   // 手写坏值（字符串/负数）也要收敛，不能把「没配」解释成「关闭」。
   cfg.socialV2.history = normalizeHistoryConfig(cfg.socialV2?.history);
@@ -2463,7 +2478,11 @@ let dispatchTimer = null;
         },
         // 音色映射变了就 +1，让旧音频失效（否则"换了声音还在放老的"）
         cacheVersion: Number(v.tts?.cacheVersion) || 0,
-        dir: path.join(STATE_DIR, 'voice-tts')
+        dir: path.join(STATE_DIR, 'voice-tts'),
+        // 情绪跟随（2026-12-03）：合成时按当前情绪（state/emotion.json）自动注入风格指令。
+        // false = 完全不自动注入；moodStyles 允许 config 覆盖 mood→styleId 映射表。
+        emotionFollow: v.tts?.emotionFollow !== false,
+        moodStyles: v.tts?.moodStyles && typeof v.tts.moodStyles === 'object' ? v.tts.moodStyles : null
       }
     };
   }
@@ -2505,10 +2524,26 @@ let dispatchTimer = null;
     const primary = ['local', 'cloud'].includes(String(route)) ? String(route) : vc.tts.route;
     const endpointOf = (r) => String(vc.tts.endpoints?.[r] || vc.tts.baseUrl || '').replace(/\/+$/, '');
 
+    // 情绪指令（2026-12-03）：当前情绪 → moodToStyleId → 风格 instructions。
+    // 这里没有「用户固定风格」的概念（那在 channels.json 的 voice 段，dsh-channels 侧管），
+    // 桥接侧只有 emotionFollow 开关（socialV2.voice.tts.emotionFollow，默认 true）。
+    let emoInstructions = '';
+    const emotionFollow = vc.tts.emotionFollow !== false;
+    if (emotionFollow) {
+      try {
+        const emo = currentEmotion();
+        if (emo) {
+          const styleId = moodToStyleId(emo.mood, vc.tts.moodStyles);
+          if (styleId) emoInstructions = `${styleId}（当前心情：${emo.mood}）`;
+        }
+      } catch { /* 情绪读不到就不注入，绝不让它挡语音 */ }
+    }
+
     const attempt = (r) => synthesizeToFile({
       text: say,
       character: voice ? '' : character || vc.tts.character,
       voice: voice || '',
+      instructions: emoInstructions,
       baseUrl: endpointOf(r),
       timeoutMs: vc.tts.timeoutMs,
       cacheVersion: vc.tts.cacheVersion ?? null,
@@ -3654,13 +3689,53 @@ let dispatchTimer = null;
     cfg.socialV2.channelBindings = normalizeChannelBindings(bindings);
   }
 
+  /**
+   * 全局绑定写回（2026-12-03）：写 socialV2.globalBinding，结构与通道绑定相同，
+   * 开关字段名是 enabled。target 由 task-dispatch 的 persistBinding / resetBinding
+   * 决定：'global' 写全局，'qq'/'bili'/'douyin' 写各自通道（向后兼容）。
+   */
+  function writeGlobalBinding(patch) {
+    const file = readConfigObject(dispatchConfigFile);
+    const social = (file.socialV2 && typeof file.socialV2 === 'object' && !Array.isArray(file.socialV2))
+      ? file.socialV2
+      : {};
+    const raw = (social.globalBinding && typeof social.globalBinding === 'object' && !Array.isArray(social.globalBinding))
+      ? social.globalBinding
+      : {};
+    const known = {
+      workspacePath: typeof raw.workspacePath === 'string' ? raw.workspacePath : '',
+      workspaceId: typeof raw.workspaceId === 'string' ? raw.workspaceId : '',
+      sessionId: typeof raw.sessionId === 'string' ? raw.sessionId : '',
+      enabled: raw.enabled === true,
+    };
+    const next = { ...known, ...patch };
+    social.globalBinding = next;
+    file.socialV2 = social;
+    atomicWriteJson(configFile, file);
+    cfg.socialV2.globalBinding = {
+      workspacePath: typeof next.workspacePath === 'string' ? next.workspacePath : '',
+      workspaceId: typeof next.workspaceId === 'string' ? next.workspaceId : '',
+      sessionId: typeof next.sessionId === 'string' ? next.sessionId : '',
+      enabled: next.enabled === true,
+    };
+  }
+
+  /** 派发引擎的写配置入口：target 是 'global' 或通道名。 */
+  function writeDispatchConfig(target, patch) {
+    if (target === 'global') {
+      writeGlobalBinding(patch);
+      return;
+    }
+    writeChannelBinding(target, patch);
+  }
+
   const taskDispatcher = createTaskDispatcher({
     api,
     log,
     unwrap,
     stateDir: STATE_DIR,
     readCfg: () => cfg,
-    writeCfg: writeChannelBinding,
+    writeCfg: writeDispatchConfig,
     onReport: async ({ taskId, channel, ok, summary }) => {
       const label = ok ? '完成' : '失败';
       const body = summary.trim() === '' ? '（没有拿到执行摘要）' : summary.trim();
@@ -3688,6 +3763,13 @@ let dispatchTimer = null;
   /**
    * 该通道开着派发、且文本算长任务时，把它甩给绑定会话。
    * 返回 true 表示「已经派发」，主链路据此跳过正常 AI 回合（但不影响后续对话）。
+   *
+   * 绑定解析（2026-12-03）在 task-dispatch 的 readBinding 里：
+   *   1. 全局绑定生效（globalBinding.enabled 且有会话/工作区）→ 所有通道共用；
+   *   2. 否则该通道自己的 dispatchEnabled 才算数（向后兼容）；
+   *   3. 都没有 → 不派发，走正常 AI 回合。
+   * 聊天保证：这里先查开关、再查 isLongTask——短消息、无任务词的普通聊天
+   * 在 isLongTask 就被挡下，永远走原对话，不可能被转走。
    */
   async function maybeDispatch(channel, text) {
     const body = String(text ?? '').trim();
@@ -19346,6 +19428,14 @@ let dispatchTimer = null;
                   }
                 }
                 // 仿真群友模式：时间线多段发送（主回复 + 可选二次补刀）
+                // 情绪自动记录（2026-12-03）：走到这里说明本回合有一条真实回复文本要发出。
+                // 用回复文本推断情绪并落盘（source=auto-turn）；失败只写日志，绝不影响发送。
+                try {
+                  const emo = autoEmotionFromText(plain);
+                  recordEmotion({ mood: emo.mood, intensity: emo.intensity, text: plain.slice(0, 60), source: 'auto-turn' });
+                } catch (emoError) {
+                  log(`⚠️ 情绪自动记录失败：${emoError?.message ?? emoError}`);
+                }
                 if (isSocialEnabled()) {
                   if (shouldBlockSilentReply(key)) {
                     log(`静默模式，拦截在途回复 (${key})`);

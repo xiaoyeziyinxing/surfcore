@@ -82,6 +82,9 @@ import { registerDouyinOutboundGuard } from './douyin-outbound-guard.js';
 import { crossPlatformRecentBlock } from './cross-platform-recent.js';
 import { createDouyinWakeTracker } from './douyin-wake-context.js';
 import {
+  currentEmotion, recordEmotion, clearEmotion, emotionHistory, moodToStyleId, knownMoods, EMOTION_FILE,
+} from '../../../src/emotion-state.js';
+import {
   douyinWakeTextFromEvent, evaluateDouyinQuiet, loadSeenKeys, parseDouyinWakeMessage,
   saveSeenKeys, writeDouyinDmToMemory,
 } from './douyin-writeback.js';
@@ -4355,6 +4358,36 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ${writeOut('$
     return out;
   }
 
+  /** 全局绑定归一（2026-12-03）：结构与通道绑定相同，开关字段名是 enabled。
+   *  绑定一次，QQ / B站 / 抖音 共用；优先级高于通道绑定。 */
+  function normalizeGlobalBinding(input) {
+    const safe = plainObject(input) ? input : {};
+    return {
+      workspacePath: typeof safe.workspacePath === 'string' ? safe.workspacePath : '',
+      workspaceId: typeof safe.workspaceId === 'string' ? safe.workspaceId : '',
+      sessionId: typeof safe.sessionId === 'string' ? safe.sessionId : '',
+      enabled: safe.enabled === true,
+    };
+  }
+
+  /** 写回全局绑定（saveQqConfig：先备份再原子落盘）。
+   *  只覆盖本次 patch 的那几个字段；返回落盘后的那一项；不含任何凭据。 */
+  function writeGlobalBinding(patch) {
+    const current = readQqConfig().config;
+    const social = plainObject(current.socialV2) ? current.socialV2 : {};
+    const known = normalizeGlobalBinding(social.globalBinding);
+    const next = { ...known, ...patch };
+    const nextSocial = { ...social, globalBinding: next };
+    const saved = saveQqConfig({ ...current, socialV2: nextSocial });
+    let savedSocial = {};
+    if (plainObject(saved)) {
+      if (plainObject(saved.config)) {
+        if (plainObject(saved.config.socialV2)) savedSocial = saved.config.socialV2;
+      }
+    }
+    return normalizeGlobalBinding(savedSocial.globalBinding);
+  }
+
   /** 写回某个通道的绑定（saveQqConfig：先备份再原子落盘）。
    *  保留绑定里的未知字段（如 agentPreset），只覆盖本次 patch 的那几个。
    *  返回落盘后的那一项；不含任何凭据。 */
@@ -4394,6 +4427,7 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ${writeOut('$
       const payload = {
         ok: true,
         bindings: normalizeChannelBindings(social.channelBindings),
+        global: normalizeGlobalBinding(social.globalBinding),
         workspaces: dispatchWorkspacesFrom(items),
         sessions: dispatchSessionsFrom(items),
       };
@@ -4420,13 +4454,25 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ${writeOut('$
     const bodyObj = plainObject(body) ? body : {};
     const action = String(typeof bodyObj.action === 'string' ? bodyObj.action : '');
     const channel = String(typeof bodyObj.channel === 'string' ? bodyObj.channel : '');
-    if (!DISPATCH_CHANNELS.includes(channel)) {
-      json(res, 400, { ok: false, code: 'DISPATCH_CHANNEL', error: `不支持的通道：${channel === '' ? '（空）' : channel}`, hint: '可用通道：qq / bili / douyin' });
-      return;
+    // scope（2026-12-03）：'global' = 写 socialV2.globalBinding（所有社交软件共用）；
+    // 缺省或其它值 = 'channel'，按通道写（向后兼容）。scope=global 时忽略 channel、不校验。
+    const rawScope = String(typeof bodyObj.scope === 'string' ? bodyObj.scope : '');
+    const scope = rawScope === 'global' ? 'global' : 'channel';
+    if (scope !== 'global') {
+      if (!DISPATCH_CHANNELS.includes(channel)) {
+        json(res, 400, { ok: false, code: 'DISPATCH_CHANNEL', error: `不支持的通道：${channel === '' ? '（空）' : channel}`, hint: '可用通道：qq / bili / douyin；或传 scope: global 绑定全局' });
+        return;
+      }
     }
     if (action === 'reset-binding') {
+      // 重置只清 workspaceId / sessionId，不动工作区路径与开关。
+      if (scope === 'global') {
+        const binding = writeGlobalBinding({ workspaceId: '', sessionId: '' });
+        json(res, 200, { ok: true, scope, channel, binding });
+        return;
+      }
       const binding = writeChannelBinding(channel, { workspaceId: '', sessionId: '' });
-      json(res, 200, { ok: true, channel, binding });
+      json(res, 200, { ok: true, scope, channel, binding });
       return;
     }
     if (action === 'set-binding') {
@@ -4439,9 +4485,11 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ${writeOut('$
       if (typeof patchObj.workspaceId === 'string') { next.workspaceId = patchObj.workspaceId.trim(); writable = true; }
       // sessionId：选中的 DSH 会话；写空串 = 取消指定会话（只清这一个字段）。
       if (typeof patchObj.sessionId === 'string') { next.sessionId = patchObj.sessionId.trim(); writable = true; }
+      // 开关字段按 scope 取名：通道绑定用 dispatchEnabled，全局绑定用 enabled。
       if (typeof patchObj.dispatchEnabled === 'boolean') { next.dispatchEnabled = patchObj.dispatchEnabled; writable = true; }
+      if (typeof patchObj.enabled === 'boolean') { next.enabled = patchObj.enabled; writable = true; }
       if (!writable) {
-        json(res, 400, { ok: false, code: 'DISPATCH_PATCH', error: 'patch 里没有可写的字段', hint: '可写字段：workspacePath / workspaceId / sessionId（字符串）、dispatchEnabled（布尔）' });
+        json(res, 400, { ok: false, code: 'DISPATCH_PATCH', error: 'patch 里没有可写的字段', hint: '可写字段：workspacePath / workspaceId / sessionId（字符串）、dispatchEnabled（布尔，通道）/ enabled（布尔，全局）' });
         return;
       }
       // 指定会话时把工作区对齐到该会话所在目录（patch 里没显式给 workspacePath 才补）。
@@ -4453,13 +4501,98 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ${writeOut('$
           }
         }
       }
+      if (scope === 'global') {
+        // 全局只认自己的四个字段；dispatchEnabled 是通道字段，写进来也不落 global。
+        const globalPatch = {};
+        if (typeof next.workspacePath === 'string') globalPatch.workspacePath = next.workspacePath;
+        if (typeof next.workspaceId === 'string') globalPatch.workspaceId = next.workspaceId;
+        if (typeof next.sessionId === 'string') globalPatch.sessionId = next.sessionId;
+        if (typeof patchObj.enabled === 'boolean') globalPatch.enabled = patchObj.enabled;
+        const binding = writeGlobalBinding(globalPatch);
+        json(res, 200, { ok: true, scope: 'global', channel, binding });
+        return;
+      }
       const binding = writeChannelBinding(channel, next);
-      json(res, 200, { ok: true, channel, binding });
+      json(res, 200, { ok: true, scope: 'channel', channel, binding });
       return;
     }
     json(res, 400, { ok: false, code: 'DISPATCH_ACTION', error: `不支持的动作：${action === '' ? '（空）' : action}`, hint: '可用动作：set-binding / reset-binding' });
   }
   // dispatch-handler:end
+
+  // emotion-handler:begin
+  //
+  // 「当前情绪」卡（2026-12-03，dsh-channels 语音页签）的读写端点。
+  // 数据在 <surfcore>/state/emotion.json（src/emotion-state.js 唯一写路径）；
+  // 桥接回合结束自动记录（auto-turn），这里是手动入口（manual set / clear）。
+  //
+  //   GET  → { ok, current, history(最近 10 条) }
+  //   POST { action:'set',   mood, intensity?, text? } → source=manual
+  //   POST { action:'clear' }                          → 清空 current（自动跟随恢复）
+  //
+  // EMOTION_FILE 在文件顶部 import（ESM import 必须在顶层）。
+  async function handleEmotion(req, res) {
+    if (req.method === 'GET') {
+      try {
+        const cur = currentEmotion();
+        // 只回 styleId（不返回 instructions 文案）：风格表在 dsh-channels 那边，
+        // 前端自己有 18 种风格清单，自己查文案即可（插件之间不互相 import）。
+        const styleId = cur ? moodToStyleId(cur.mood) : '';
+        json(res, 200, {
+          ok: true,
+          current: cur,
+          history: emotionHistory(10),
+          knownMoods: knownMoods(),
+          styleId,
+          file: maskPath(EMOTION_FILE),
+        });
+        return;
+      } catch (error) {
+        json(res, 500, { ok: false, code: 'EMOTION_READ', error: `读情绪状态失败：${dispatchErrorText(error)}`, hint: '看插件日志；不影响语音功能本体' });
+        return;
+      }
+    }
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'EMOTION_METHOD', error: '只支持 GET / POST', hint: 'GET 读当前情绪；POST set/clear' });
+      return;
+    }
+    let body = {};
+    try {
+      body = JSON.parse(await readBody(req) || '{}');
+    } catch {
+      json(res, 400, { ok: false, code: 'EMOTION_BODY', error: '请求体不是合法 JSON' });
+      return;
+    }
+    const action = typeof body?.action === 'string' ? body.action : '';
+    if (action === 'clear') {
+      try {
+        clearEmotion();
+        json(res, 200, { ok: true, action, note: '已清空当前情绪，恢复自动跟随（下次 AI 回复结束会重新推断）' });
+        return;
+      } catch (error) {
+        json(res, 500, { ok: false, code: 'EMOTION_CLEAR', error: `清空失败：${dispatchErrorText(error)}`, hint: '检查 state/emotion.json 所在目录的写权限' });
+        return;
+      }
+    }
+    if (action !== 'set') {
+      json(res, 400, { ok: false, code: 'EMOTION_ACTION', error: `不支持的动作：${action === '' ? '（空）' : action}`, hint: '可用动作：set / clear' });
+      return;
+    }
+    try {
+      const r = recordEmotion({
+        mood: body?.mood,
+        intensity: body?.intensity,
+        text: body?.text,
+        source: 'manual',
+      });
+      json(res, 200, { ok: true, action, current: r.entry });
+      return;
+    } catch (error) {
+      json(res, 400, { ok: false, code: error?.code ? error.code : 'EMOTION_SET', error: `设置失败：${dispatchErrorText(error)}`, hint: 'mood 是中文情绪词（如 开心 / 疲惫 / 傲娇）；intensity 0~1 可选' });
+      return;
+    }
+  }
+  // emotion-handler:end
 
   // ── DSH 注册修复（2026-11-01）───────────────────────────────────────────
   // 用户点按钮才跑 scripts/setup-dsh.mjs（写 profile 的 bundle/MCP）。
@@ -4704,6 +4837,7 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ${writeOut('$
     if (pathname === `${API_PREFIX}/extensions`) { await handleExtensions(req, res); return; }
     if (pathname === `${API_PREFIX}/platforms`) { await handlePlatforms(req, res); return; }
     if (pathname === `${API_PREFIX}/dispatch`) { await handleDispatch(req, res); return; }
+    if (pathname === `${API_PREFIX}/emotion`) { await handleEmotion(req, res); return; }
     if (pathname === `${API_PREFIX}/compat/scan`) {
       try {
         let version = '';

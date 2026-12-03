@@ -25,7 +25,83 @@
  * 本文件不使用逻辑与/或运算符（&& / || / ??），一律 if 分支或三元。
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+
+/* ── 情绪状态文件（2026-12-03）────────────────────────────────────────────
+ *
+ * 唯一写路径在 surfcore 侧（src/emotion-state.js，桥接回合结束写、插件端点写）；
+ * dsh-channels 是独立包（零跨包 import），所以这里**只读**同一份文件。
+ *
+ * 候选路径（与 src/emotion-state.js 的默认口径一致）：
+ *   1. SURFCORE_EMOTION_FILE（测试与覆盖用）
+ *   2. <仓库根>/state/emotion.json（dsh-channels/lib → ../../../ = 仓库根）
+ *   3. <DSH_HOME>/surfcore/state/emotion.json（插件装在别处时的兜底）
+ *
+ * 读不到 / 坏文件一律返回 null（没有情绪 = 原样念），绝不让它挡语音。
+ */
+function emotionStateCandidates() {
+  const out = [];
+  if (process.env.SURFCORE_EMOTION_FILE) out.push(String(process.env.SURFCORE_EMOTION_FILE));
+  out.push(path.resolve(HERE, '..', '..', '..', 'state', 'emotion.json'));
+  const home = process.env.USERPROFILE ? process.env.USERPROFILE : os.homedir();
+  const dsh = process.env.DSH_HOME ? process.env.DSH_HOME : path.join(home, '.dsh');
+  out.push(path.join(dsh, 'surfcore', 'state', 'emotion.json'));
+  return out;
+}
+
+/** 情绪状态文件实际路径（env 覆盖优先；否则第一个已存在的；都没有 → 仓库 state 目录）。 */
+export function emotionStateFile() {
+  const list = emotionStateCandidates();
+  if (process.env.SURFCORE_EMOTION_FILE) return list[0];
+  for (let i = 0; i < list.length; i += 1) {
+    try {
+      if (fs.existsSync(list[i])) return list[i];
+    } catch { /* 探不到就试下一个 */ }
+  }
+  return list.length > 1 ? list[1] : list[0];
+}
+
+/** 读当前情绪（只读）。没有记录 / 读不到 / 坏文件 → null。
+ *  env 覆盖时只读那一份（测试隔离用，不回退到默认路径）。 */
+export function currentEmotion() {
+  const list = emotionStateCandidates();
+  const only = process.env.SURFCORE_EMOTION_FILE ? 1 : list.length;
+  for (let i = 0; i < only; i += 1) {
+    const one = readEmotionFile(list[i]);
+    if (one) return one;
+  }
+  return null;
+}
+
+/** 读单个候选文件的内容；读不到/坏 → null。 */
+function readEmotionFile(file) {
+  if (!file) return null;
+  try {
+    let text = fs.readFileSync(file, 'utf8');
+    if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const cur = parsed.current;
+    if (!cur || typeof cur !== 'object') return null;
+    const mood = String(cur.mood ? cur.mood : '').trim();
+    if (!mood) return null;
+    let intensity = Number(cur.intensity);
+    if (!Number.isFinite(intensity)) intensity = 0.6;
+    return {
+      mood,
+      intensity,
+      source: cur.source === 'manual' ? 'manual' : 'auto-turn',
+      text: String(cur.text ? cur.text : ''),
+      updatedAt: Number(cur.updatedAt) > 0 ? Number(cur.updatedAt) : 0,
+    };
+  } catch {
+    return null;
+  }
+}
 
 /** 与 src/voice-tts.js 相同的默认地址（配置里可以覆盖）。 */
 export const DEFAULT_TTS_URL = 'http://127.0.0.1:8765';
@@ -69,6 +145,71 @@ export function findStyle(styleId) {
 }
 
 /**
+ * mood 中文词 → 语音风格 id 映射表（2026-12-03 情绪状态功能）。
+ *
+ * 与 src/emotion-state.js 的 MOOD_TO_STYLE 同一份口径——dsh-channels 是独立包
+ * （零跨包 import），所以这里自持一份；test-emotion-smoke.mjs 断言两边一致，
+ * 改任何一边都要先改 smoke。
+ */
+const MOOD_TO_STYLE = {
+  开心: 'excited',
+  满足: 'gentle',
+  平静: '',
+  生气: 'angry',
+  无奈: 'deadpan',
+  疲惫: 'tired',
+  难过: 'aggrieved',
+  委屈: 'aggrieved',
+  感动: 'coaxing',
+  想他: 'coaxing',
+  傲娇: 'tsundere',
+  别扭: 'tsundere',
+  害羞: 'shy',
+  撒娇: 'coquettish',
+  粘人: 'coquettish',
+  紧张: 'choked',
+  哽咽: 'choked',
+  敷衍: 'perfunctory',
+  慵懒: 'lazy',
+  神秘: 'mysterious',
+  冷静: 'aloof',
+};
+
+/** mood → 风格 id；未映射返回 ''（原样念）。overrides 允许 config 覆盖（{ mood: styleId }）。 */
+export function moodToStyleId(mood, overrides) {
+  const key = String(mood === undefined ? '' : (mood === null ? '' : mood)).trim();
+  if (!key) return '';
+  if (overrides) {
+    if (typeof overrides === 'object') {
+      if (!Array.isArray(overrides)) {
+        const custom = overrides[key];
+        if (typeof custom === 'string') return custom.trim();
+      }
+    }
+  }
+  const mapped = MOOD_TO_STYLE[key];
+  if (mapped === undefined) return '';
+  return mapped;
+}
+
+/** 设置页「当前情绪」下拉的全部候选（含 自动推断兜底 的 平静）。 */
+export function knownMoods() {
+  const out = Object.keys(MOOD_TO_STYLE);
+  if (out.indexOf('平静') < 0) out.unshift('平静');
+  return out;
+}
+
+/** mood → 「风格名：instructions」说明文本（设置页显示）；没映射到风格返回 ''。 */
+export function moodStyleNoteOf(mood) {
+  const styleId = moodToStyleId(mood);
+  if (!styleId) return '';
+  const st = findStyle(styleId);
+  if (!st) return '';
+  if (st.instructions) return `${st.name}：${st.instructions}`;
+  return st.name;
+}
+
+/**
  * 由 voice 段配置算出本次合成该用的情绪指令文本。
  * 优先级：styleInstructions 自定义文本 > styleId 对应的内置 instructions > ''（不加情绪）。
  */
@@ -79,6 +220,43 @@ export function resolveInstructions(voiceCfg) {
   const st = findStyle(voiceCfg.styleId);
   if (st) return st.instructions;
   return '';
+}
+
+/**
+ * 情绪状态 → 语音指令（2026-12-03，surfcore 情绪状态功能）。
+ *
+ * 优先级（与需求一致）：
+ *   1. styleInstructions（用户自定义描述，非空即用）
+ *   2. styleId（用户固定风格，findStyle 命中即用）
+ *   3. 当前情绪自动映射（读 surfcore 的 state/emotion.json，
+ *      经 moodToStyleId 查到风格后取其 instructions，并追加「（当前心情：mood）」）
+ *   4. 都没有 → ''（原样念）
+ *
+ * emotionFollow=false 时第 3 层完全不参与（config 开关，默认 true）。
+ *
+ * 为什么放这里而不是 surfcore 侧：dsh-channels 是独立包（零跨包 import），
+ * 它自己读 ~/.dsh/surfcore/state/emotion.json——与 src/emotion-state.js 读的是同一份文件，
+ * 映射表在两处各有一份（moodToStyleId），口径由 test-emotion-smoke.mjs 钉住两边一致。
+ *
+ * @param {object} voiceCfg channels.json 的 voice 段
+ * @param {object|null} emotion currentEmotion() 的返回（null = 没记录过）
+ * @param {string|null} [overrideStyleId] moodToStyleId(emotion.mood) 的结果（调用方已查好就传进来）
+ */
+export function resolveInstructionsWithEmotion(voiceCfg, emotion, overrideStyleId) {
+  if (!voiceCfg) return '';
+  const custom = String(voiceCfg.styleInstructions === undefined ? '' : voiceCfg.styleInstructions).trim();
+  if (custom) return custom;
+  const fixed = findStyle(voiceCfg.styleId);
+  if (fixed) return fixed.instructions;
+  // 第 3 层：情绪自动注入。开关关闭 / 没情绪 / 映射不到风格，都退回原样念。
+  if (voiceCfg.emotionFollow === false) return '';
+  if (!emotion) return '';
+  const mood = String(emotion.mood ? emotion.mood : '').trim();
+  if (!mood) return '';
+  const styleId = String(overrideStyleId === undefined ? '' : (overrideStyleId === null ? '' : overrideStyleId)).trim();
+  const st = findStyle(styleId);
+  if (!st) return '';
+  return `${st.instructions}（当前心情：${mood}）`;
 }
 /** 语音输出目录缺省值：dsh-channels 自己的缓存目录，不与 surfcore 的 audio/ 混用。 */
 export function defaultOutDir() {
