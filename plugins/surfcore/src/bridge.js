@@ -3527,7 +3527,7 @@ let dispatchTimer = null;
    *   ③ 一句硬约束：不确定就按上面给的，别自己编天数
    *
    * 与 feiyu 那套的差别：它把时间写进每轮 system（要改装配管线）；
-   * 我们挂在已有的 `withSlangContext` 上（本来就在每条唤醒最前面），
+   * 我们挂在已有的 `withSlangContext` 上（每条唤醒都带上，位于主人原话之后），
    * 改动面最小、升级不受影响，也天然覆盖 QQ 私聊/群聊所有唤醒。
    */
   function clockPhrase(d) {
@@ -3605,12 +3605,16 @@ let dispatchTimer = null;
   }
 
   function withSlangContext(promptText, key = '') {
-    const parts = [buildNowLine(key)];
+    // 2026-12-03 顺序修正：主人原话放最前——DSH 会话标题取首轮 prompt 开头，
+    // 以前时间戳压在开头，GUI 标题变成【现在】…，主人在会话里看不到自己的原话。
+    // 上下文（黑话表 + 时间/沉默提示）功能照旧，只是挂到原话之后，
+    // 并用分隔标记声明后面这段不是主人发言，避免模型把系统提示当原话读。
+    const contextParts = [buildNowLine(key)];
     if (cfg.slang?.enabled !== false) {
       const block = buildSlangContext(slangEntries, cfg.slang?.injectMax ?? 8);
-      if (block) parts.push(block);
+      if (block) contextParts.push(block);
     }
-    return parts.join('\n\n') + '\n\n' + promptText;
+    return `${promptText}\n\n――― 以下为系统上下文（非主人发言）―――\n${contextParts.join('\n\n')}`;
   }
 
   // 身份对齐置顶：只对群聊注入（私聊不需要，也避免把群成员映射带进私聊）。
@@ -3748,7 +3752,7 @@ let dispatchTimer = null;
     bindings[channel] = { ...bindings[channel], ...patch };
     social.channelBindings = bindings;
     file.socialV2 = social;
-    atomicWriteJson(configFile, file);
+    atomicWriteJson(dispatchConfigFile, file);
     cfg.socialV2.channelBindings = normalizeChannelBindings(bindings);
   }
 
@@ -3774,7 +3778,7 @@ let dispatchTimer = null;
     }
     social.globalBinding = next;
     file.socialV2 = social;
-    atomicWriteJson(configFile, file);
+    atomicWriteJson(dispatchConfigFile, file);
     cfg.socialV2.globalBinding = {
       enabled: next.enabled === true,
       chat: { ...next.chat },
