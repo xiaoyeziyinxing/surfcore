@@ -39,7 +39,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { readChannels, writeChannels, publicView, voiceView } from './store.js';
+import { readChannels, writeChannels, publicView, voiceView, maskPathIn } from './store.js';
 import { doctor, send } from './index.js';
 import { setup, formatSetup } from './setup.js';
 import * as voice from './voice.js';
@@ -63,8 +63,9 @@ export function createChannelsApiHandler(guards) {
   const sameOriginFn = typeof g.sameOrigin === 'function' ? g.sameOrigin : null;
   const rejectFn = typeof g.requestRejection === 'function' ? g.requestRejection : null;
 
-  /** 写操作的准入四道：回环 / 同源 / JSON / 会话闸门。拒绝时已回响应。 */
-  async function guard(req, res) {
+  /** 写操作的准入四道：回环 / 同源 / JSON / 会话闸门。拒绝时已回响应。
+   *  requireJson=false 时跳过 content-type 检查（给 GET 只读端点复用同一套闸门，如 /voice/options）。 */
+  async function guard(req, res, requireJson) {
     if (isLoopback) {
       if (isLoopback(req) !== true) {
         json(res, 403, { ok: false, code: 'NOT_LOOPBACK', error: '只接受本机回环访问', hint: '别把设置页 API 暴露到局域网' });
@@ -82,9 +83,11 @@ export function createChannelsApiHandler(guards) {
       }
     }
     const ct = String(req.headers ? req.headers['content-type'] : '').toLowerCase();
-    if (ct.indexOf('application/json') < 0) {
-      json(res, 415, { ok: false, code: 'NOT_JSON', error: '写操作必须是 application/json', hint: 'fetch 带 content-type: application/json' });
-      return false;
+    if (requireJson !== false) {
+      if (ct.indexOf('application/json') < 0) {
+        json(res, 415, { ok: false, code: 'NOT_JSON', error: '写操作必须是 application/json', hint: 'fetch 带 content-type: application/json' });
+        return false;
+      }
     }
     if (rejectFn) {
       const code = rejectFn(req);
@@ -272,6 +275,9 @@ export function createChannelsApiHandler(guards) {
     }
     if (v.character !== undefined) item.character = String(v.character).trim();
     if (v.outDir !== undefined) item.outDir = String(v.outDir).trim();
+    if (v.styleId !== undefined) item.styleId = String(v.styleId).trim();
+    if (v.styleInstructions !== undefined) item.styleInstructions = String(v.styleInstructions).trim();
+    if (v.voicesDir !== undefined) item.voicesDir = String(v.voicesDir).trim();
     return { ok: true, patch: item };
   }
 
@@ -424,12 +430,15 @@ export function createChannelsApiHandler(guards) {
     const cfg = readChannels();
     const say = String(body.text === undefined ? '' : body.text).trim();
     const text = say ? say : '通道层语音测试，这是一句话。';
+    // 情绪：styleId/styleInstructions 在 voice 段里，synthesize 自己解析（空 = 原行为）。
     const r = await voice.synthesize(cfg.voice, { text });
     if (!r.ok) {
       json(res, 200, { ok: false, code: r.code, error: r.error, hint: r.hint });
       return;
     }
-    json(res, 200, { ok: true, code: 'SYNTHESIZED', detail: `合成成功：${Math.round(r.durationMs / 100) / 10}s（${r.cached ? '缓存命中' : '新合成'}）`, durationMs: r.durationMs });
+    const st = voice.findStyle(cfg.voice.styleId);
+    const emoTag = st ? `（情绪：${st.emoji} ${st.name}）` : '';
+    json(res, 200, { ok: true, code: 'SYNTHESIZED', detail: `合成成功${emoTag}：${Math.round(r.durationMs / 100) / 10}s（${r.cached ? '缓存命中' : '新合成'}）`, durationMs: r.durationMs });
   }
 
   async function onVoiceTestSend(req, res) {
@@ -445,6 +454,35 @@ export function createChannelsApiHandler(guards) {
     const text = say ? say : '通道层语音发送测试，能听到这条说明语音链路是通的。';
     const r = await voice.sendVoice(cfg, { text, target: String(cfg.owner.qq), ownerQQ: String(cfg.owner.qq) });
     json(res, 200, r);
+  }
+
+  /** GET /voice/options → 音色包清单 + 18 种情绪风格 + 当前选中值（只读，主人闸门）。 */
+  async function onVoiceOptions(req, res) {
+    if (req.method !== 'GET') {
+      json(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET', hint: '' });
+      return;
+    }
+    // GET 只读端点：走同一套回环/同源/会话闸门，只是不要求 JSON body。
+    const g = await guard(req, res, false);
+    if (!g) return;
+    try {
+      const cfg = readChannels();
+      const v = cfg.voice;
+      const listed = voice.listVoices(v);
+      const currentVoice = String(v.character ? v.character : '');
+      const styles = voice.VOICE_STYLES.map((s) => ({ id: s.id, name: s.name, emoji: s.emoji, guidance: s.guidance, instructions: s.instructions }));
+      json(res, 200, {
+        ok: true,
+        voices: listed.voices,
+        voicesDir: maskPathIn(listed.dir),
+        styles,
+        currentVoice,
+        currentStyleId: String(v.styleId ? v.styleId : ''),
+        currentStyleInstructions: String(v.styleInstructions ? v.styleInstructions : ''),
+      });
+    } catch (error) {
+      json(res, 500, { ok: false, code: 'VOICE_OPTIONS_FAILED', error: `读音色/情绪清单失败：${String(error ? error.message : error)}`, hint: '看 DSH 日志里 [dsh-channels] 行；音色下拉会退化显示当前音色' });
+    }
   }
 
   /* ── 环境体检 / 一键安装（第三棒新增） ─────────────────────── */
@@ -939,6 +977,7 @@ export function createChannelsApiHandler(guards) {
       if (pathname === '/setup') { await onSetup(req, res); return; }
       if (pathname === '/test-send') { await onTestSend(req, res); return; }
       if (pathname === '/voice') { await onVoice(req, res); return; }
+      if (pathname === '/voice/options') { await onVoiceOptions(req, res); return; }
       if (pathname === '/voice/test-tts') { await onVoiceTestTts(req, res); return; }
       if (pathname === '/voice/test-send') { await onVoiceTestSend(req, res); return; }
       if (pathname === '/env-check') { await onEnvCheck(req, res); return; }

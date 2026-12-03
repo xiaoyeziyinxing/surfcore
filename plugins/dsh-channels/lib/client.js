@@ -661,6 +661,8 @@ window.__ModuleLoader__.load({
       // 表单态（config GET 一次，编辑全在本地，保存一次性 PUT）
       const [form, setForm] = useState(null);
       const [voiceForm, setVoiceForm] = useState(null);
+      // 音色/情绪选项（GET /voice/options 一次；失败则前端降级，不白屏）
+      const [voiceOptions, setVoiceOptions] = useState(null); // { voices, styles, currentVoice, currentStyleId, currentStyleInstructions }
 
       const load = useCallback(async () => {
         const r = await apiGet("/config");
@@ -695,9 +697,23 @@ window.__ModuleLoader__.load({
             maxChars: String(r.voice.maxChars ? r.voice.maxChars : 120),
             character: r.voice.character ? String(r.voice.character) : "",
             outDir: r.voice.outDir ? String(r.voice.outDir) : "",
+            styleId: r.voice.styleId ? String(r.voice.styleId) : "",
+            styleInstructions: r.voice.styleInstructions ? String(r.voice.styleInstructions) : "",
           });
         } else {
           setMsg({ kind: "err", text: `读配置失败：${r.error}\n→ ${r.hint}` });
+        }
+        // 音色/情绪清单：失败就静默降级（下拉退化成当前音色 + 18 内置情绪），不白屏不抛。
+        const o = await apiGet("/voice/options");
+        if (o && o.ok === true) {
+          setVoiceOptions({
+            voices: Array.isArray(o.voices) ? o.voices : [],
+            styles: Array.isArray(o.styles) ? o.styles : [],
+            currentVoice: o.currentVoice ? String(o.currentVoice) : "",
+            currentStyleId: o.currentStyleId ? String(o.currentStyleId) : "",
+          });
+        } else {
+          setVoiceOptions({ voices: [], styles: [], currentVoice: "", currentStyleId: "" });
         }
       }, []);
 
@@ -890,6 +906,8 @@ window.__ModuleLoader__.load({
             maxChars: Number(voiceForm.maxChars) > 0 ? Number(voiceForm.maxChars) : 120,
             character: voiceForm.character,
             outDir: voiceForm.outDir,
+            styleId: voiceForm.styleId ? String(voiceForm.styleId) : "",
+            styleInstructions: voiceForm.styleInstructions ? String(voiceForm.styleInstructions) : "",
           },
         });
         setBusy("");
@@ -1165,8 +1183,33 @@ window.__ModuleLoader__.load({
               h("input", { className: "cqw-input", value: voiceForm.timeoutMs, onChange: (e) => setV("timeoutMs", e.target.value) })),
             h(Field, { label: "单条最大字数", hint: "超过就拒绝合成（防长文本卡死服务）" },
               h("input", { className: "cqw-input", value: voiceForm.maxChars, onChange: (e) => setV("maxChars", e.target.value) })),
-            h(Field, { label: "音色 / 角色名", hint: "TTS 服务的 character 字段；留空用服务默认音色" },
-              h("input", { className: "cqw-input", value: voiceForm.character, onChange: (e) => setV("character", e.target.value) })),
+            h(Field, { label: "音色 / 角色名", hint: "TTS 服务的 character 字段；从下拉选已装音色会自动填进来，也可手输任意角色名" },
+              (() => {
+                const opts = voiceOptions ? voiceOptions.voices : [];
+                const cur = voiceForm.character ? String(voiceForm.character) : "";
+                const inList = opts.some((vv) => vv.name === cur);
+                return h("div", null,
+                  opts.length > 0 ? h("select", { className: "cqw-select cqw-wide", value: inList ? cur : "", onChange: (e) => setV("character", e.target.value) },
+                    inList ? null : h("option", { value: "" }, `${cur}（不在已装清单里，选一个覆盖）`),
+                    opts.map((vv, i) => {
+                      const secs = Number(vv.seconds) > 0 ? `（${vv.seconds.toFixed(2)}s 参考）` : "";
+                      return h("option", { key: i, value: vv.name }, `${vv.name}${secs}`);
+                    })) : null,
+                  h("input", { className: "cqw-input" + (opts.length > 0 ? " cqw-wide" : ""), style: opts.length > 0 ? { marginTop: "6px" } : null, value: voiceForm.character, onChange: (e) => setV("character", e.target.value) }));
+              })()),
+            h(Field, { label: "语音情绪", hint: "选了情绪后合成会带对应的念法；第一项是原样念" },
+              (() => {
+                const styles = voiceOptions ? voiceOptions.styles : [];
+                const curId = voiceForm.styleId ? String(voiceForm.styleId) : "";
+                const cur = styles.find((s) => s.id === curId);
+                const shown = cur ? cur.instructions : (voiceForm.styleInstructions ? String(voiceForm.styleInstructions) : "");
+                return h("div", null,
+                  h("select", { className: "cqw-select cqw-wide", value: curId, onChange: (e) => setV("styleId", e.target.value) },
+                    h("option", { value: "" }, "不加情绪（原样念）"),
+                    styles.map((s, i) => h("option", { key: i, value: s.id }, `${s.emoji} ${s.name}`))),
+                  shown ? h("div", { className: "cqw-hint", style: { marginTop: "4px" } }, `会这样念：${shown}`) : null,
+                  h("input", { className: "cqw-input cqw-wide", style: { marginTop: "6px" }, placeholder: "自定义情绪描述（填了优先用这个；清空则按上面选的内置情绪念）", value: voiceForm.styleInstructions, onChange: (e) => setV("styleInstructions", e.target.value) }));
+              })()),
             h(Field, { label: "语音输出目录", hint: "合成音频的缓存目录；留空用默认（~/.dsh/surfcore/voice-tts）" },
               h("input", { className: "cqw-input cqw-wide", value: voiceForm.outDir, onChange: (e) => setV("outDir", e.target.value) })),
             h("div", { className: "cqw-actions" },
