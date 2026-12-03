@@ -1973,9 +1973,6 @@ window.__ModuleLoader__.load({
             ) : null),
           h(DispatchCard, { channel: "", scope: "global" }),
           h(MemoryV2Card),
-          h(QqBridgeCard),
-          h(BiliSchedulerCard),
-          h(DouyinBehaviorCard),
           h("div", { className: "cqw-card" },
             h("h4", null, "首次运行向导"),
             h("p", null, "一条命令把三通道的凭据自动探测出来写进 channels.json（SnowLuma token、B站 cookie 文件、抖音 home）。换电脑后先跑这个。"),
@@ -2024,6 +2021,7 @@ window.__ModuleLoader__.load({
             h("div", { className: "cqw-actions" },
               h(Btn, { kind: "primary", onClick: save, disabled: busy === "save" }, busy === "save" ? "保存中…" : "保存")),
             globalMsg),
+          h(QqBridgeCard),
           h("div", { style: { height: "1px" } })) : h("p", null, "配置读取中…");
       } else if (tab === "bili") {
         body = form ? h("div", null,
@@ -2044,6 +2042,7 @@ window.__ModuleLoader__.load({
             h("div", { className: "cqw-actions" },
               h(Btn, { kind: "primary", onClick: save, disabled: busy === "save" }, busy === "save" ? "保存中…" : "保存")),
             globalMsg),
+          h(BiliSchedulerCard),
           h("div", { style: { height: "1px" } })) : h("p", null, "配置读取中…");
       } else if (tab === "douyin") {
         body = form ? h("div", null,
@@ -2087,6 +2086,7 @@ window.__ModuleLoader__.load({
               h(Btn, { kind: "primary", onClick: save, disabled: busy === "save" }, busy === "save" ? "保存中…" : "保存"),
               h(Btn, { onClick: runDoctor, disabled: busy === "doctor" }, "浏览器检查（自检）")),
             globalMsg),
+          h(DouyinBehaviorCard),
           h("div", { style: { height: "1px" } })) : h("p", null, "配置读取中…");
       } else if (tab === "env") {
         body = h("div", null,

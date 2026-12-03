@@ -228,7 +228,8 @@ check('client-api.js：掩码字段经 maskSecret 回显', clientApiSrc.includes
 const clientSrc = read(path.join(PLUGIN_ROOT, 'lib', 'client.js'));
 check('client.js：QqBridgeCard 组件存在', clientSrc.includes('function QqBridgeCard()'), 'lib/client.js');
 check('client.js：卡片 fetch 走本插件端点', clientSrc.includes('"/dsh-channels/api/qq-bridge"'), '不再指向 SurfCore');
-check('client.js：总览页挂载独立桥卡', clientSrc.includes('h(QqBridgeCard)'), 'overview 注册点');
+check('client.js：QQ页签挂载独立桥卡', clientSrc.includes('h(QqBridgeCard)') && clientSrc.indexOf('h(QqBridgeCard)') > clientSrc.indexOf('tab === "qq"'), 'qq 页签注册点');
+check('client.js：总览不再挂独立桥卡', clientSrc.indexOf('h(QqBridgeCard)') > clientSrc.indexOf('h(MemoryV2Card)'), '已移出总览');
 check('client.js：卡片有先关 SurfCore 桥的提示', clientSrc.includes('两个桥同时连'), '共存提醒文案');
 
 const hostSrc = read(path.join(PLUGIN_ROOT, 'lib', 'host.js'));
