@@ -72,12 +72,17 @@ function processNames() {
   return map;
 }
 
-/** 401 = 教科书式的「DSH 在，但要鉴权」；/api/status 200 且形状像才认 200。 */
-async function probeDshBaseUrl(baseUrl, timeoutMs = 2000) {
+/**
+ * 端口探活（宽松）：只回答「这里有 DSH 在听吗」，不回答「cookie 能不能用」。
+ * /api/status 返回 401 只说明服务要鉴权 —— 同进程的附属端口也会 401，不能据此认定 GUI。
+ * fetchImpl 可注入（冒烟用内存 mock），默认走全局 fetch。
+ */
+async function probeDshBaseUrlAlive(baseUrl, timeoutMs, fetchImpl) {
   const base = String(baseUrl === undefined ? '' : baseUrl).trim().replace(/\/+$/, '');
   if (!base) return false;
+  const doFetch = typeof fetchImpl === 'function' ? fetchImpl : fetch;
   try {
-    const res = await fetch(`${base}/api/status`, { method: 'GET', signal: AbortSignal.timeout(timeoutMs) });
+    const res = await doFetch(`${base}/api/status`, { method: 'GET', signal: AbortSignal.timeout(timeoutMs) });
     if (res.status === 401) {
       await res.body?.cancel?.();
       return true;
@@ -87,29 +92,99 @@ async function probeDshBaseUrl(baseUrl, timeoutMs = 2000) {
       return false;
     }
     const body = await res.json().catch(() => null);
-    const looks = Boolean(body) && typeof body === 'object'
-      && ('modelConnection' in body || 'latestEventCursor' in body || 'sessions' in body);
-    return looks;
+    if (!body) return false;
+    if (typeof body !== 'object') return false;
+    if ('modelConnection' in body) return true;
+    if ('latestEventCursor' in body) return true;
+    if ('sessions' in body) return true;
+    return false;
   } catch {
     return false;
   }
 }
 
-/** 枚举本机正在监听的 DSH；先看 DSH_WEB_URL 环境变量（DSH 拉起插件时可能带上）。 */
-export async function discoverDshBaseUrl() {
-  const fromEnv = String(process.env.DSH_WEB_URL === undefined ? '' : process.env.DSH_WEB_URL).trim().replace(/\/+$/, '');
-  if (fromEnv !== '') {
-    if (await probeDshBaseUrl(fromEnv)) return fromEnv;
+/**
+ * 决定性判据（收紧）：用**传入的 baseUrl 直接造 client**（绝不调 discoverDshBaseUrl，
+ * 避免递归），mint cookie 真打一次 session/list；只有 HTTP 200 + result.ok 才算有效端口。
+ * 鉴权失败（401）/超时/信封坏 → 淘汰这个端口。
+ *
+ * opts（全部可注入，冒烟用纯内存 mock，不碰真实凭据/端口）：
+ *   { timeoutMs, fetchImpl, secret }
+ *   secret 为 Buffer 时直接拿来铸造 cookie；缺省才读 readSessionSecret()（真实凭据文件）。
+ */
+export async function probeDshBaseUrlAuth(baseUrl, opts) {
+  let o = {};
+  if (typeof opts === 'number') {
+    o = { timeoutMs: opts };
+  } else {
+    if (typeof opts === 'object') {
+      if (opts !== null) o = opts;
+    }
   }
-  if (process.platform !== 'win32') return null;
-  const names = processNames();
-  const candidates = listeningLoopbackPorts()
-    .filter(({ pid }) => /harness|dsh/i.test(names.get(pid) === undefined ? '' : names.get(pid)))
-    .map(({ port }) => port)
-    .filter((port, i, all) => all.indexOf(port) === i);
-  for (const port of candidates) {
-    const base = `http://127.0.0.1:${port}`;
-    if (await probeDshBaseUrl(base)) return base;
+  const timeoutMs = typeof o.timeoutMs === 'number' ? o.timeoutMs : 2500;
+  const doFetch = typeof o.fetchImpl === 'function' ? o.fetchImpl : fetch;
+  const base = String(baseUrl === undefined ? '' : baseUrl).trim().replace(/\/+$/, '');
+  if (!base) return false;
+  if (!(await probeDshBaseUrlAlive(base, timeoutMs, doFetch))) return false;
+  let secret = o.secret;
+  if (!Buffer.isBuffer(secret)) secret = readSessionSecret();
+  if (!secret) return false;
+  const client = createDshClient({
+    baseUrl: base,
+    timeoutMs,
+    fetchImpl: doFetch,
+    secret,
+  });
+  try {
+    const response = await client.callUnary('session/list', {});
+    if (!response) return false;
+    if (!response.result) return false;
+    return response.result.ok === true;
+  } catch {
+    return false;
+  }
+}
+
+/** 兼容旧名：等价于决定性鉴权探测（不再把裸 401 当命中）。 */
+export async function probeDshBaseUrl(baseUrl, opts) {
+  return probeDshBaseUrlAuth(baseUrl, opts);
+}
+
+/** 枚举本机正在监听的 DSH；先看 DSH_WEB_URL 环境变量（DSH 拉起插件时可能带上）。
+ *  每个候选都过 session/list 鉴权验证，第一个通过的才返回。
+ *
+ * opts（可注入，冒烟用纯内存候选列表，不跑 netstat）：
+ *   { timeoutMs, fetchImpl, secret, envUrl, candidates, platform }
+ *   candidates 为 base URL 字符串数组时直接逐个验证；缺省才枚举回环监听端口。
+ */
+export async function discoverDshBaseUrl(opts) {
+  let o = {};
+  if (typeof opts === 'object') {
+    if (opts !== null) o = opts;
+  }
+  const timeoutMs = typeof o.timeoutMs === 'number' ? o.timeoutMs : 2500;
+  const doFetch = typeof o.fetchImpl === 'function' ? o.fetchImpl : fetch;
+  const authOpts = { timeoutMs, fetchImpl: doFetch, secret: o.secret };
+
+  const envRaw = typeof o.envUrl === 'string' ? o.envUrl : String(process.env.DSH_WEB_URL === undefined ? '' : process.env.DSH_WEB_URL);
+  const fromEnv = envRaw.trim().replace(/\/+$/, '');
+  if (fromEnv !== '') {
+    if (await probeDshBaseUrlAuth(fromEnv, authOpts)) return fromEnv;
+  }
+
+  const platform = typeof o.platform === 'string' ? o.platform : process.platform;
+  let list = [];
+  if (Array.isArray(o.candidates)) {
+    list = o.candidates.map((x) => String(x === undefined ? '' : x).trim().replace(/\/+$/, '')).filter((x) => x !== '');
+  } else if (platform === 'win32') {
+    const names = processNames();
+    list = listeningLoopbackPorts()
+      .filter(({ pid }) => /harness|dsh/i.test(names.get(pid) === undefined ? '' : names.get(pid)))
+      .map(({ port }) => `http://127.0.0.1:${port}`);
+  }
+  list = list.filter((x, i, all) => all.indexOf(x) === i);
+  for (const base of list) {
+    if (await probeDshBaseUrlAuth(base, authOpts)) return base;
   }
   return null;
 }
@@ -324,15 +399,16 @@ export function unwrap(response, label) {
  * 自包含 DSH HTTP 客户端：只实现派发引擎需要的那一小块。
  * 鉴权走铸造 Cookie（本机同用户进程离线签名，权限等同主人会话）。
  */
-export function createDshClient({ baseUrl, timeoutMs = 10000 }) {
+export function createDshClient({ baseUrl, timeoutMs = 10000, fetchImpl, secret: injectedSecret }) {
   let base = String(baseUrl === undefined ? '' : baseUrl).replace(/\/+$/, '');
   let cookie = '';
   let cookieAt = 0;
   const follows = new Set();
   let rpcSeq = 0;
+  const doFetch = typeof fetchImpl === 'function' ? fetchImpl : fetch;
 
   function mint() {
-    const secret = readSessionSecret();
+    const secret = Buffer.isBuffer(injectedSecret) ? injectedSecret : readSessionSecret();
     if (!secret) throw new Error('读不到 DSH 签名密钥（~/.dsh/.credentials.yaml 的 browser-session 段）');
     cookie = mintSessionCookie(base, secret);
     cookieAt = Date.now();
@@ -347,7 +423,7 @@ export function createDshClient({ baseUrl, timeoutMs = 10000 }) {
   }
 
   async function post(pathname, body, timeout) {
-    const res = await fetch(`${base}${pathname}`, {
+    const res = await doFetch(`${base}${pathname}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'application/json', cookie: ensureCookie() },
       body: JSON.stringify(body),
@@ -357,7 +433,7 @@ export function createDshClient({ baseUrl, timeoutMs = 10000 }) {
       await res.body?.cancel?.();
       // Cookie 失效（DSH 重启/密钥更换）：重铸一次再试。
       mint();
-      const retry = await fetch(`${base}${pathname}`, {
+      const retry = await doFetch(`${base}${pathname}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json', cookie: ensureCookie() },
         body: JSON.stringify(body),
