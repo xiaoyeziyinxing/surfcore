@@ -143,6 +143,174 @@ window.__ModuleLoader__.load({
       return h("span", { className: "cqw-dot" + cls, title: result ? (result.detail ? result.detail : "") : "还没自检过" }, h("i", null), text);
     }
 
+    // dispatch-card:begin
+    /**
+     * 任务派发卡片（2026-12-03）。
+     *
+     * 为什么卡片在 Channels 页、引擎在 surfcore：QQ 消息是 surfcore 的 bridge 收的，
+     * 派发钩子必须挂在那边；但「这个通道要不要把长任务甩出去」是通道级开关，
+     * 跟其它通道设置摆一起才顺手。配置仍落在 surfcore 的 config.json
+     * （socialV2.channelBindings.<channel>），两个插件同一个 DSH web server、同源，
+     * 前端直接 fetch 即可，不产生跨包 import。
+     *
+     * **不能用 api() 助手**：它会给路径加 /dsh-channels/api 前缀，
+     * 派发接口在 /dsh-surfcore/api 下。
+     */
+    const DISPATCH_API = "/dsh-surfcore/api/dispatch";
+
+    /** 打一次派发接口。拿不到 JSON 一律按「SurfCore 不可用」处理，不抛未捕获异常。 */
+    async function dispatchRequest(body) {
+      let res = null;
+      try {
+        const init = { headers: { accept: "application/json" } };
+        if (body !== null) {
+          init.method = "POST";
+          init.headers["content-type"] = "application/json";
+          init.body = JSON.stringify(body);
+        }
+        res = await fetch(DISPATCH_API, init);
+      } catch (error) {
+        return { ok: false, code: "DISPATCH_NETWORK", error: "连不上 SurfCore 控制台", hint: "确认 SurfCore 插件已启用，然后刷新本页" };
+      }
+      let text = "";
+      try { text = await res.text(); } catch { text = ""; }
+      let data = null;
+      try { data = text === "" ? null : JSON.parse(text); } catch { data = null; }
+      let badShape = data === null;
+      if (typeof data !== "object") badShape = true;
+      if (Array.isArray(data)) badShape = true;
+      if (badShape) {
+        return { ok: false, code: "DISPATCH_UNAVAILABLE", error: "未检测到 SurfCore 控制台，任务派发不可用", hint: "安装并启用 SurfCore 插件后刷新本页" };
+      }
+      if (data.ok !== true) {
+        if (!data.error) {
+          return { ok: false, code: "DISPATCH_HTTP_" + res.status, error: "SurfCore 接口返回异常", hint: "刷新页面重试" };
+        }
+      }
+      return data;
+    }
+
+    /** 把接口返回的绑定收成四个已知字段，缺字段补空值。 */
+    function dispatchBinding(raw) {
+      let one = {};
+      if (typeof raw === "object") {
+        if (raw !== null) {
+          if (!Array.isArray(raw)) one = raw;
+        }
+      }
+      return {
+        workspacePath: typeof one.workspacePath === "string" ? one.workspacePath : "",
+        workspaceId: typeof one.workspaceId === "string" ? one.workspaceId : "",
+        sessionId: typeof one.sessionId === "string" ? one.sessionId : "",
+        dispatchEnabled: one.dispatchEnabled === true,
+      };
+    }
+
+    function DispatchCard({ channel }) {
+      const label = channel === "qq" ? "QQ" : channel === "bili" ? "B站" : "抖音";
+      const [status, setStatus] = useState("loading");
+      const [binding, setBinding] = useState({ workspacePath: "", workspaceId: "", sessionId: "", dispatchEnabled: false });
+      const [draftPath, setDraftPath] = useState("");
+      const [busy, setBusy] = useState(false);
+      const [msg, setMsg] = useState(null);
+      const savingRef = useRef(false);
+
+      const load = useCallback(async () => {
+        const r = await dispatchRequest(null);
+        if (r.ok === true) {
+          let all = {};
+          if (typeof r.bindings === "object") {
+            if (r.bindings !== null) all = r.bindings;
+          }
+          const next = dispatchBinding(all[channel]);
+          setBinding(next);
+          setDraftPath(next.workspacePath);
+          setStatus("ready");
+          return;
+        }
+        setStatus("unavailable");
+        setMsg({ kind: "err", text: (r.error ? r.error : "未检测到 SurfCore 控制台，任务派发不可用") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
+      }, [channel]);
+
+      useEffect(() => { void load(); }, [load]);
+
+      // 路径走「本地 draft + 失焦或点保存才提交」：边打字边写配置会把 config.json 写爆。
+      const savePath = useCallback(async () => {
+        if (savingRef.current) return;
+        const next = draftPath.trim();
+        if (next === binding.workspacePath) return;
+        savingRef.current = true;
+        setBusy(true);
+        const r = await dispatchRequest({ action: "set-binding", channel, patch: { workspacePath: next } });
+        savingRef.current = false;
+        setBusy(false);
+        if (r.ok === true) {
+          const one = dispatchBinding(r.binding);
+          setBinding((prev) => ({ ...prev, workspacePath: one.workspacePath }));
+          setDraftPath(one.workspacePath);
+          setMsg({ kind: "ok", text: "✓ 工作区路径已保存" });
+          return;
+        }
+        setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "保存失败") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
+      }, [channel, draftPath, binding.workspacePath]);
+
+      // 开关是立即生效项：拨动就直接落盘。
+      const toggleEnabled = useCallback(async (value) => {
+        setBusy(true);
+        const r = await dispatchRequest({ action: "set-binding", channel, patch: { dispatchEnabled: value } });
+        setBusy(false);
+        if (r.ok === true) {
+          const one = dispatchBinding(r.binding);
+          setBinding((prev) => ({ ...prev, dispatchEnabled: one.dispatchEnabled }));
+          setMsg({ kind: "ok", text: one.dispatchEnabled ? "✓ 已开启任务派发" : "✓ 已关闭任务派发" });
+          return;
+        }
+        setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "切换失败") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
+      }, [channel]);
+
+      const resetBinding = useCallback(async () => {
+        setBusy(true);
+        const r = await dispatchRequest({ action: "reset-binding", channel });
+        setBusy(false);
+        if (r.ok === true) {
+          const one = dispatchBinding(r.binding);
+          setBinding((prev) => ({ ...prev, workspaceId: one.workspaceId, sessionId: one.sessionId }));
+          setMsg({ kind: "ok", text: "✓ 绑定已重置，下次派发会自动重建工作区和会话" });
+          return;
+        }
+        setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "重置失败") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
+      }, [channel]);
+
+      const badge = status === "ready" ? (binding.dispatchEnabled ? "开" : "关") : "不可用";
+      const rows = [];
+      rows.push(h("p", null, "长任务（超过 40 字，或含帮我 / 整理 / 研究 / 实现 / 修复这类任务词）不再占用当前对话。开着时，" + label + " 里发来的这类话会甩给绑定的 DSH 会话独立执行，每 60 秒盯一次，完成后回报；正常聊天不受影响。"));
+      if (status === "loading") {
+        rows.push(h("div", { className: "cqw-hint", style: { marginTop: "6px" } }, "读取派发配置中…"));
+      }
+      if (status === "ready") {
+        rows.push(h(Field, { label: "工作区路径", hint: "留空 = 自动创建（state/dispatch/" + channel + "）" },
+          h("input", { className: "cqw-input cqw-wide", value: draftPath, placeholder: "留空 = 自动创建",
+            onChange: (e) => setDraftPath(e.target.value), onBlur: () => { void savePath(); } })));
+        rows.push(h(Field, { label: "开启任务派发", hint: "关 = 本通道一切照旧，长任务也走正常 AI 回合" },
+          h(Check, { checked: binding.dispatchEnabled, onChange: (e) => { void toggleEnabled(e.target.checked); } })));
+        rows.push(h("div", { className: "cqw-kv" }, h("span", null, "workspaceId"),
+          h("span", { className: "cqw-mono" }, binding.workspaceId === "" ? "尚未创建，首次派发时自动创建" : binding.workspaceId)));
+        rows.push(h("div", { className: "cqw-kv" }, h("span", null, "sessionId"),
+          h("span", { className: "cqw-mono" }, binding.sessionId === "" ? "尚未创建，首次派发时自动创建" : binding.sessionId)));
+        rows.push(h("div", { className: "cqw-actions" },
+          h(Btn, { kind: "primary", onClick: () => { void savePath(); }, disabled: busy === true }, "保存工作区路径"),
+          h(Btn, { onClick: () => { void resetBinding(); }, disabled: busy === true }, "重置绑定")));
+      }
+      if (msg !== null) {
+        const cls = msg.kind === "ok" ? "cqw-msg cqw-ok" : (msg.kind === "warn" ? "cqw-msg cqw-warn" : "cqw-msg cqw-err");
+        rows.push(h("div", { className: cls }, msg.text));
+      }
+      return h("div", { className: "cqw-card" },
+        h("h4", null, "任务派发", h("span", { className: "cqw-badge" }, badge)),
+        ...rows);
+    }
+    // dispatch-card:end
+
     /**
      * B站 扫码绑定弹窗（照搬 SurfCore BiliQrModal 交互）。
      * 显示二维码 → 轮询 → 已扫码提示 → 成功刷新 → 取消/重新生成。
@@ -701,7 +869,8 @@ window.__ModuleLoader__.load({
               h("input", { className: "cqw-input cqw-wide", value: form.qq.accessToken, onChange: (e) => setF("qq.accessToken", e.target.value) })),
             h("div", { className: "cqw-actions" },
               h(Btn, { kind: "primary", onClick: save, disabled: busy === "save" }, busy === "save" ? "保存中…" : "保存")),
-            globalMsg)) : h("p", null, "配置读取中…");
+            globalMsg),
+          h(DispatchCard, { channel: "qq" })) : h("p", null, "配置读取中…");
       } else if (tab === "bili") {
         body = form ? h("div", null,
           h("div", { className: "cqw-card" },
@@ -720,7 +889,8 @@ window.__ModuleLoader__.load({
               h("input", { className: "cqw-input cqw-wide", value: form.bili.biliTools, onChange: (e) => setF("bili.biliTools", e.target.value) })),
             h("div", { className: "cqw-actions" },
               h(Btn, { kind: "primary", onClick: save, disabled: busy === "save" }, busy === "save" ? "保存中…" : "保存")),
-            globalMsg)) : h("p", null, "配置读取中…");
+            globalMsg),
+          h(DispatchCard, { channel: "bili" })) : h("p", null, "配置读取中…");
       } else if (tab === "douyin") {
         body = form ? h("div", null,
           h("div", { className: "cqw-card" },
@@ -763,7 +933,8 @@ window.__ModuleLoader__.load({
             h("div", { className: "cqw-actions" },
               h(Btn, { kind: "primary", onClick: save, disabled: busy === "save" }, busy === "save" ? "保存中…" : "保存"),
               h(Btn, { onClick: runDoctor, disabled: busy === "doctor" }, "浏览器检查（自检）")),
-            globalMsg)) : h("p", null, "配置读取中…");
+            globalMsg),
+          h(DispatchCard, { channel: "douyin" })) : h("p", null, "配置读取中…");
       } else {
         // voice
         body = voiceForm ? h("div", null,
