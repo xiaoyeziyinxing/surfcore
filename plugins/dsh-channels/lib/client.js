@@ -145,13 +145,16 @@ window.__ModuleLoader__.load({
 
     // dispatch-card:begin
     /**
-     * 任务派发卡片（2026-12-03）。
+     * 任务派发卡片（2026-12-03 泛化为全局 + 通道双 scope）。
      *
      * 为什么卡片在 Channels 页、引擎在 surfcore：QQ 消息是 surfcore 的 bridge 收的，
-     * 派发钩子必须挂在那边；但「这个通道要不要把长任务甩出去」是通道级开关，
-     * 跟其它通道设置摆一起才顺手。配置仍落在 surfcore 的 config.json
-     * （socialV2.channelBindings.<channel>），两个插件同一个 DSH web server、同源，
-     * 前端直接 fetch 即可，不产生跨包 import。
+     * 派发钩子必须挂在那边；配置仍落在 surfcore 的 config.json
+     * （socialV2.channelBindings.<channel> / socialV2.globalBinding），
+     * 两个插件同一个 DSH web server、同源，前端直接 fetch 即可，不产生跨包 import。
+     *
+     * scope='global'：全局卡（总览页），读写 socialV2.globalBinding，开关字段 enabled，
+     *   开着后 QQ/B站/抖音 三个通道共用这一份绑定，优先级高于各通道自己的绑定。
+     * scope='channel'：通道卡（向后兼容保留），读写各自通道的绑定。
      *
      * **不能用 api() 助手**：它会给路径加 /dsh-channels/api 前缀，
      * 派发接口在 /dsh-surfcore/api 下。
@@ -190,7 +193,7 @@ window.__ModuleLoader__.load({
       return data;
     }
 
-    /** 把接口返回的绑定收成四个已知字段，缺字段补空值。 */
+    /** 把接口返回的绑定收成已知字段，缺字段补空值（全局绑定的开关字段是 enabled）。 */
     function dispatchBinding(raw) {
       let one = {};
       if (typeof raw === "object") {
@@ -203,6 +206,7 @@ window.__ModuleLoader__.load({
         workspaceId: typeof one.workspaceId === "string" ? one.workspaceId : "",
         sessionId: typeof one.sessionId === "string" ? one.sessionId : "",
         dispatchEnabled: one.dispatchEnabled === true,
+        enabled: one.enabled === true,
       };
     }
 
@@ -266,10 +270,11 @@ window.__ModuleLoader__.load({
       return out;
     }
 
-    function DispatchCard({ channel }) {
-      const label = channel === "qq" ? "QQ" : channel === "bili" ? "B站" : "抖音";
+    function DispatchCard({ channel, scope }) {
+      const isGlobal = scope === "global";
+      const label = isGlobal ? "全局" : (channel === "qq" ? "QQ" : channel === "bili" ? "B站" : "抖音");
       const [status, setStatus] = useState("loading");
-      const [binding, setBinding] = useState({ workspacePath: "", workspaceId: "", sessionId: "", dispatchEnabled: false });
+      const [binding, setBinding] = useState({ workspacePath: "", workspaceId: "", sessionId: "", dispatchEnabled: false, enabled: false });
       const [workspaces, setWorkspaces] = useState([]);
       const [sessions, setSessions] = useState([]);
       const [listError, setListError] = useState("");
@@ -282,11 +287,16 @@ window.__ModuleLoader__.load({
       const load = useCallback(async () => {
         const r = await dispatchRequest(null);
         if (r.ok === true) {
-          let all = {};
-          if (typeof r.bindings === "object") {
-            if (r.bindings !== null) all = r.bindings;
+          let next = null;
+          if (isGlobal) {
+            next = dispatchBinding(r.global);
+          } else {
+            let all = {};
+            if (typeof r.bindings === "object") {
+              if (r.bindings !== null) all = r.bindings;
+            }
+            next = dispatchBinding(all[channel]);
           }
-          const next = dispatchBinding(all[channel]);
           setBinding(next);
           setDraftPath(next.workspacePath);
           setWorkspaces(dispatchWorkspaces(r.workspaces));
@@ -301,7 +311,7 @@ window.__ModuleLoader__.load({
         }
         setStatus("unavailable");
         setMsg({ kind: "err", text: (r.error ? r.error : "未检测到 SurfCore 控制台，任务派发不可用") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
-      }, [channel]);
+      }, [channel, isGlobal]);
 
       useEffect(() => { void load(); }, [load]);
 
@@ -310,7 +320,7 @@ window.__ModuleLoader__.load({
         if (savingRef.current) return false;
         savingRef.current = true;
         setBusy(true);
-        const r = await dispatchRequest({ action: "set-binding", channel, patch });
+        const r = await dispatchRequest({ action: "set-binding", channel, scope: isGlobal ? "global" : "channel", patch });
         savingRef.current = false;
         setBusy(false);
         if (r.ok === true) {
@@ -322,7 +332,7 @@ window.__ModuleLoader__.load({
         }
         setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "保存失败") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
         return false;
-      }, [channel]);
+      }, [channel, isGlobal]);
 
       /** 工作区下拉：自动创建 / 挑一个现成目录 / 手动填路径。 */
       const pickWorkspace = useCallback(async (value) => {
@@ -375,23 +385,24 @@ window.__ModuleLoader__.load({
         await saveBinding(patch, "✓ 已绑定会话：" + title);
       }, [sessions, saveBinding]);
 
-      // 开关是立即生效项：拨动就直接落盘。
+      // 开关是立即生效项：拨动就直接落盘。全局开关写 enabled，通道开关写 dispatchEnabled。
       const toggleEnabled = useCallback(async (value) => {
         setBusy(true);
-        const r = await dispatchRequest({ action: "set-binding", channel, patch: { dispatchEnabled: value } });
+        const patch = isGlobal ? { enabled: value } : { dispatchEnabled: value };
+        const r = await dispatchRequest({ action: "set-binding", channel, scope: isGlobal ? "global" : "channel", patch });
         setBusy(false);
         if (r.ok === true) {
           const one = dispatchBinding(r.binding);
-          setBinding((prev) => ({ ...prev, dispatchEnabled: one.dispatchEnabled }));
-          setMsg({ kind: "ok", text: one.dispatchEnabled ? "✓ 已开启任务派发" : "✓ 已关闭任务派发" });
+          setBinding((prev) => ({ ...prev, dispatchEnabled: one.dispatchEnabled, enabled: one.enabled }));
+          setMsg({ kind: "ok", text: one.enabled ? "✓ 已启用全局派发" : "✓ 已关闭全局派发" });
           return;
         }
         setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "切换失败") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
-      }, [channel]);
+      }, [channel, isGlobal]);
 
       const resetBinding = useCallback(async () => {
         setBusy(true);
-        const r = await dispatchRequest({ action: "reset-binding", channel });
+        const r = await dispatchRequest({ action: "reset-binding", channel, scope: isGlobal ? "global" : "channel" });
         setBusy(false);
         if (r.ok === true) {
           setManualMode(false);
@@ -400,11 +411,11 @@ window.__ModuleLoader__.load({
           return;
         }
         setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "重置失败") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
-      }, [channel, load]);
+      }, [channel, isGlobal, load]);
 
       // ── 下拉选项 ──────────────────────────────────────────────────────────
       const currentPath = binding.workspacePath;
-      const workspaceOptions = [{ value: "", label: "自动创建（state/dispatch/" + channel + "）" }];
+      const workspaceOptions = [{ value: "", label: isGlobal ? "自动创建（state/dispatch/<通道>）" : "自动创建（state/dispatch/" + channel + "）" }];
       for (const one of workspaces) {
         workspaceOptions.push({ value: one.path, label: one.path + "（" + one.sessionCount + " 个会话）" });
       }
@@ -450,9 +461,14 @@ window.__ModuleLoader__.load({
       }
       const sessionValue = binding.sessionId !== "" ? binding.sessionId : DISPATCH_SESSION_AUTO;
 
-      const badge = status === "ready" ? (binding.dispatchEnabled ? "开" : "关") : "不可用";
+      const switchOn = isGlobal ? binding.enabled : binding.dispatchEnabled;
+      const badge = status === "ready" ? (switchOn ? "开" : "关") : "不可用";
       const rows = [];
-      rows.push(h("p", null, "长任务（超过 40 字，或含帮我 / 整理 / 研究 / 实现 / 修复这类任务词）不再占用当前对话。开着时，" + label + " 里发来的这类话会甩给绑定的 DSH 会话独立执行，每 60 秒盯一次，完成后回报；正常聊天不受影响。"));
+      if (isGlobal) {
+        rows.push(h("p", null, "绑定一次，QQ / B站 / 抖音 所有社交软件共用。启用后，三个软件里收到的长任务（超过 40 字，或含帮我 / 整理 / 研究 / 实现 / 修复这类任务词）都下发给下面绑定的 DSH 会话独立执行，每 60 秒盯一次、完成后回报；聊天消息不受影响，照常由当前对话处理。全局绑定的优先级高于各通道页签里的单独绑定。"));
+      } else {
+        rows.push(h("p", null, "长任务（超过 40 字，或含帮我 / 整理 / 研究 / 实现 / 修复这类任务词）不再占用当前对话。开着时，" + label + " 里发来的这类话会甩给绑定的 DSH 会话独立执行，每 60 秒盯一次，完成后回报；正常聊天不受影响。"));
+      }
       if (status === "loading") {
         rows.push(h("div", { className: "cqw-hint", style: { marginTop: "6px" } }, "读取派发配置中…"));
       }
@@ -480,8 +496,8 @@ window.__ModuleLoader__.load({
             className: "cqw-select cqw-wide", value: sessionValue, disabled: busy === true,
             onChange: (e) => { void pickSession(e.target.value); },
           }, ...sessionOptions.map((opt) => h("option", { key: opt.value, value: opt.value }, opt.label)))));
-        rows.push(h(Field, { label: "开启任务派发", hint: "关 = 本通道一切照旧，长任务也走正常 AI 回合" },
-          h(Check, { checked: binding.dispatchEnabled, onChange: (e) => { void toggleEnabled(e.target.checked); } })));
+        rows.push(h(Field, { label: isGlobal ? "启用全局派发" : "开启任务派发", hint: isGlobal ? "关 = 一切照旧，长任务也走正常 AI 回合" : "关 = 本通道一切照旧，长任务也走正常 AI 回合" },
+          h(Check, { checked: switchOn, onChange: (e) => { void toggleEnabled(e.target.checked); } })));
         rows.push(h("div", { className: "cqw-kv" }, h("span", null, "当前绑定"),
           h("span", { className: "cqw-mono" },
             (binding.workspaceId === "" ? "工作区未指定" : binding.workspaceId) + " · "
@@ -498,8 +514,9 @@ window.__ModuleLoader__.load({
         const cls = msg.kind === "ok" ? "cqw-msg cqw-ok" : (msg.kind === "warn" ? "cqw-msg cqw-warn" : "cqw-msg cqw-err");
         rows.push(h("div", { className: cls }, msg.text));
       }
+      const cardTitle = isGlobal ? "全局任务派发（所有社交软件共用）" : "任务派发";
       return h("div", { className: "cqw-card" },
-        h("h4", null, "任务派发", h("span", { className: "cqw-badge" }, badge)),
+        h("h4", null, cardTitle, h("span", { className: "cqw-badge" }, badge)),
         ...rows);
     }
     // dispatch-card:end
@@ -996,25 +1013,7 @@ window.__ModuleLoader__.load({
                 return h("div", { key: i }, `${c.ready === true ? "✓" : "✗"} ${c.channel}：${c.detail ? c.detail : ""}${tail}`);
               })
             ) : null),
-          h("div", { className: "cqw-card" },
-            h("h4", null, "环境体检（一键安装/修复）"),
-            h("p", null, "换新电脑后点这里：体检逐项探测 DSH / SnowLuma / Chrome / TTS / ffmpeg / Node。Chrome、ffmpeg 这类公开包会自动装；SnowLuma 是第三方专有软件（EULA 禁止自动部署），装好后会给出完整配置步骤：官方渠道下载→扫码登录 QQ→启用 OneBot 3000/3001→回来体检→QQ 页签一键绑定。登录那步只能你本人做，其余自动接。还没装 SnowLuma？看下面「获取 SnowLuma」卡片：复制那段提示词发给任意 DSH 对话，AI 会带你下载安装；装完回 QQ 页签点「一键启动 SnowLuma」自动绑定。"),
-            envReport ? h("div", { style: { marginTop: "10px", display: "flex", gap: "8px", flexWrap: "wrap" } },
-              envReport.items.map((it, i) => {
-                const cls = it.level === "ok" ? " ok" : (it.level === "warn" ? " warn" : " bad");
-                const mark = it.level === "ok" ? "已就绪" : (it.level === "warn" ? "提醒" : "缺失");
-                return h("span", { key: i, className: "cqw-dot" + cls, title: it.detail ? it.detail : "" }, h("i", null), `${it.label} ${mark}`);
-              })) : null,
-            h("div", { style: { marginTop: "10px", display: "flex", gap: "8px", flexWrap: "wrap" } },
-              h(Btn, { onClick: runEnvCheck, disabled: ((__lv1) => { if (__lv1) return __lv1; return busy === "env-install"; })(busy === "env-check") }, busy === "env-check" ? "体检中…" : "环境体检"),
-              h(Btn, { kind: "primary", onClick: () => runEnvInstall(false), disabled: ((__lv2) => { if (__lv2) return __lv2; return busy === "env-install"; })(busy === "env-check") }, busy === "env-install" ? "安装处理中…" : "一键安装 / 修复（预览）"),
-              envLog.indexOf("dry-run") >= 0 ? h(Btn, { onClick: () => runEnvInstall(true), disabled: ((__lv3) => { if (__lv3) return __lv3; return busy === "env-install"; })(busy === "env-check") }, "确认执行安装") : null),
-          h("div", { className: "cqw-card", style: { borderLeft: "4px solid #4a7dff" } },
-            h("h4", null, "获取 SnowLuma —— 复制下面的提示词发给对话"),
-            h("p", null, "把下面这段提示词整段复制，发给任意 DSH 对话（新会话即可），AI 会一步步带你下载并安装 SnowLuma。下载必须由你亲手点击完成（EULA 不允许机器代下），其余步骤 AI 和一键启动会自动做完。"),
-            h("div", { className: "cqw-log", style: { userSelect: "all", whiteSpace: "pre-wrap" } }, "帮我安装 SnowLuma（QQ 网关）：打开官方下载页 https://github.com/SnowLuma/SnowLuma/releases/latest ，让我下载 win-x64 完整版 zip 到「下载」或「桌面」文件夹，然后到设置 Channels 的 QQ 页签点「一键启动 SnowLuma」完成解压、启动、绑定。"),
-            null),
-            envLog ? h("div", { className: "cqw-log" }, envLog) : null),
+          h(DispatchCard, { channel: "", scope: "global" }),
           h("div", { className: "cqw-card" },
             h("h4", null, "首次运行向导"),
             h("p", null, "一条命令把三通道的凭据自动探测出来写进 channels.json（SnowLuma token、B站 cookie 文件、抖音 home）。换电脑后先跑这个。"),
@@ -1063,7 +1062,7 @@ window.__ModuleLoader__.load({
             h("div", { className: "cqw-actions" },
               h(Btn, { kind: "primary", onClick: save, disabled: busy === "save" }, busy === "save" ? "保存中…" : "保存")),
             globalMsg),
-          h(DispatchCard, { channel: "qq" })) : h("p", null, "配置读取中…");
+          h("div", { style: { height: "1px" } })) : h("p", null, "配置读取中…");
       } else if (tab === "bili") {
         body = form ? h("div", null,
           h("div", { className: "cqw-card" },
@@ -1083,7 +1082,7 @@ window.__ModuleLoader__.load({
             h("div", { className: "cqw-actions" },
               h(Btn, { kind: "primary", onClick: save, disabled: busy === "save" }, busy === "save" ? "保存中…" : "保存")),
             globalMsg),
-          h(DispatchCard, { channel: "bili" })) : h("p", null, "配置读取中…");
+          h("div", { style: { height: "1px" } })) : h("p", null, "配置读取中…");
       } else if (tab === "douyin") {
         body = form ? h("div", null,
           h("div", { className: "cqw-card" },
@@ -1104,8 +1103,7 @@ window.__ModuleLoader__.load({
               h(Btn, { onClick: runDyWhoami, disabled: busy === "dy-whoami" }, busy === "dy-whoami" ? "检测中…" : "检测当前登录号"),
               h(Btn, { kind: "primary", onClick: runDyClaim, disabled: busy === "dy-claim" }, busy === "dy-claim" ? "认领中…" : "认领当前会话为主人"),
               h(Btn, { kind: "primary", onClick: runDyLogin, disabled: busy === "dy-login" }, busy === "dy-login" ? "等你在窗口里登录…" : "打开浏览器登录抖音号"),
-              h(Btn, { onClick: runDyBindSelf, disabled: busy === "dy-bind-self" }, busy === "dy-bind-self" ? "读取中…" : "读取当前登录号并绑定"))),
-            dyLogin ? h("div", { className: "cqw-msg " + (dyLogin.ok === true ? "cqw-ok" : "cqw-err") },
+              h(Btn, { onClick: runDyBindSelf, disabled: busy === "dy-bind-self" }, busy === "dy-bind-self" ? "读取中…" : "读取当前登录号并绑定"))),            dyLogin ? h("div", { className: "cqw-msg " + (dyLogin.ok === true ? "cqw-ok" : "cqw-err") },
               dyLogin.ok === true
                 ? `✓ 已登录并绑定「${dyLogin.nick ? dyLogin.nick : "?"}」${dyLogin.cookie_saved ? "（登录态已保存）" : ""}`
                 : `✗ ${dyLogin.error ? dyLogin.error : "登录没完成"}\n→ ${dyLogin.hint ? dyLogin.hint : ""}`) : null,
@@ -1127,7 +1125,27 @@ window.__ModuleLoader__.load({
               h(Btn, { kind: "primary", onClick: save, disabled: busy === "save" }, busy === "save" ? "保存中…" : "保存"),
               h(Btn, { onClick: runDoctor, disabled: busy === "doctor" }, "浏览器检查（自检）")),
             globalMsg),
-          h(DispatchCard, { channel: "douyin" })) : h("p", null, "配置读取中…");
+          h("div", { style: { height: "1px" } })) : h("p", null, "配置读取中…");
+      } else if (tab === "env") {
+        body = h("div", null,
+          h("div", { className: "cqw-card" },
+            h("h4", null, "环境体检（一键安装/修复）"),
+            h("p", null, "换新电脑后点这里：体检逐项探测 DSH / SnowLuma / Chrome / TTS / ffmpeg / Node。Chrome、ffmpeg 这类公开包会自动装；SnowLuma 是第三方专有软件（EULA 禁止自动部署），装好后会给出完整配置步骤：官方渠道下载→扫码登录 QQ→启用 OneBot 3000/3001→回来体检→QQ 页签一键绑定。登录那步只能你本人做，其余自动接。还没装 SnowLuma？看下面「获取 SnowLuma」卡片：复制那段提示词发给任意 DSH 对话，AI 会带你下载安装；装完回 QQ 页签点「一键启动 SnowLuma」自动绑定。"),
+            envReport ? h("div", { style: { marginTop: "10px", display: "flex", gap: "8px", flexWrap: "wrap" } },
+              envReport.items.map((it, i) => {
+                const cls = it.level === "ok" ? " ok" : (it.level === "warn" ? " warn" : " bad");
+                const mark = it.level === "ok" ? "已就绪" : (it.level === "warn" ? "提醒" : "缺失");
+                return h("span", { key: i, className: "cqw-dot" + cls, title: it.detail ? it.detail : "" }, h("i", null), `${it.label} ${mark}`);
+              })) : null,
+            h("div", { style: { marginTop: "10px", display: "flex", gap: "8px", flexWrap: "wrap" } },
+              h(Btn, { onClick: runEnvCheck, disabled: ((__lv1) => { if (__lv1) return __lv1; return busy === "env-install"; })(busy === "env-check") }, busy === "env-check" ? "体检中…" : "环境体检"),
+              h(Btn, { kind: "primary", onClick: () => runEnvInstall(false), disabled: ((__lv2) => { if (__lv2) return __lv2; return busy === "env-install"; })(busy === "env-check") }, busy === "env-install" ? "安装处理中…" : "一键安装 / 修复（预览）"),
+              envLog.indexOf("dry-run") >= 0 ? h(Btn, { onClick: () => runEnvInstall(true), disabled: ((__lv3) => { if (__lv3) return __lv3; return busy === "env-install"; })(busy === "env-check") }, "确认执行安装") : null)),
+          h("div", { className: "cqw-card", style: { borderLeft: "4px solid #4a7dff" } },
+            h("h4", null, "获取 SnowLuma —— 复制下面的提示词发给对话"),
+            h("p", null, "把下面这段提示词整段复制，发给任意 DSH 对话（新会话即可），AI 会一步步带你下载并安装 SnowLuma。下载必须由你亲手点击完成（EULA 不允许机器代下），其余步骤 AI 和一键启动会自动做完。"),
+            h("div", { className: "cqw-log", style: { userSelect: "all", whiteSpace: "pre-wrap" } }, "帮我安装 SnowLuma（QQ 网关）：打开官方下载页 https://github.com/SnowLuma/SnowLuma/releases/latest ，让我下载 win-x64 完整版 zip 到「下载」或「桌面」文件夹，然后到设置 Channels 的 QQ 页签点「一键启动 SnowLuma」完成解压、启动、绑定。")),
+          envLog ? h("div", { className: "cqw-log" }, envLog) : null);
       } else {
         // voice
         body = voiceForm ? h("div", null,
@@ -1171,6 +1189,7 @@ window.__ModuleLoader__.load({
         ["qq", "QQ"],
         ["bili", "B站"],
         ["douyin", "抖音"],
+        ["env", "环境"],
         ["voice", "语音"],
       ];
 
