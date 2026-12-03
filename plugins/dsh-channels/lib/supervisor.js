@@ -93,17 +93,20 @@ export function createSupervisor(opts) {
     const keys = Object.keys(saved);
     for (let i = 0; i < keys.length; i += 1) {
       const one = plainObject(saved[keys[i]]) ? saved[keys[i]] : {};
+      // 瞬态失败计数/停止标记不跨重启恢复：每次插件启动都给一项全新重试机会。
+      // ok/lastOk/lastCheck 仅作历史展示；detail 一律清空，避免 stale 失败文案。
       const base = freshStatus();
       status[keys[i]] = {
         ok: one.ok === true,
         lastCheck: String(one.lastCheck ? one.lastCheck : ''),
         lastOk: String(one.lastOk ? one.lastOk : ''),
-        failCount: Number(one.failCount) > 0 ? Number(one.failCount) : 0,
-        lastError: String(one.lastError ? one.lastError : ''),
-        autoStopped: one.autoStopped === true,
-        detail: String(one.detail ? one.detail : ''),
+        failCount: base.failCount,
+        lastError: base.lastError,
+        autoStopped: base.autoStopped,
+        detail: base.detail,
       };
-      if (status[keys[i]].failCount === 0) status[keys[i]].ok = base.ok;
+      // 旧逻辑：failCount=0 时把 ok 强制回 true；现在 failCount 一律清零，
+      // 这条会把历史 ok:false 冲掉，所以去掉，ok/lastOk/lastCheck 原样保留展示。
     }
     return cfg;
   }

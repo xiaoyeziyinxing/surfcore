@@ -110,7 +110,50 @@ check('恢复后 failCount=0', v.statuses.dsh.failCount === 0);
 sup.dispose();
 check('dispose 后 timerRunning=false', sup.view().timerRunning === false);
 
-console.log('组 2b：QQ 桥已连时只探活、不重连（防每分钟双 WS）');
+console.log('组 2b：loadStatus 清除跨重启残留的 failCount/autoStopped/lastError');
+{
+  const staleCfg = {
+    runtimeStatus: {
+      dsh: {
+        ok: false,
+        lastCheck: '2026-12-03T00:00:00.000Z',
+        lastOk: '2026-12-02T23:59:00.000Z',
+        failCount: 5,
+        lastError: 'token=stale-secret 探活失败',
+        autoStopped: true,
+        detail: 'stale detail',
+      },
+    },
+  };
+  const staleStore = { readChannels: () => staleCfg, writeChannels: () => ({ ok: true }) };
+  const staleSup = createSupervisor({
+    bootstrap: { order: ['dsh'], async startOne() { return { ok: true, detail: 'ok' }; } },
+    store: staleStore,
+    log: () => {},
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {},
+    setTimeout: () => ({ unref() {} }),
+    clearTimeout: () => {},
+  });
+  const loaded = staleSup.loadStatus();
+  const st = staleSup.view().statuses.dsh;
+  check('loadStatus 后 failCount=0', st.failCount === 0, `failCount=${st.failCount}`);
+  check('loadStatus 后 autoStopped=false', st.autoStopped === false, `autoStopped=${st.autoStopped}`);
+  check('loadStatus 后 lastError 清空', st.lastError === '', `lastError=${st.lastError}`);
+  check('loadStatus 后 detail 清空（无 stale 失败文案）', st.detail === '', `detail=${st.detail}`);
+  let historyOk = st.ok === false;
+  if (st.lastOk.length === 0) historyOk = false;
+  if (st.lastCheck.length === 0) historyOk = false;
+  check('loadStatus 保留历史 ok/lastOk/lastCheck', historyOk);
+  check('loadStatus 返回 cfg 原样（供 start() 读取）', loaded === staleCfg);
+  const afterStart = staleSup.start();
+  let startOk = afterStart.statuses.dsh.failCount === 0;
+  if (afterStart.statuses.dsh.autoStopped !== false) startOk = false;
+  check('start() 调 loadStatus，启动时状态已复位', startOk);
+  staleSup.dispose();
+}
+
+console.log('组 2c：QQ 桥已连时只探活、不重连（防每分钟双 WS）');
 {
   const bootSrc = fs.readFileSync(path.join(LIB, 'bootstrap.js'), 'utf8');
   const qqFn = bootSrc.slice(bootSrc.indexOf('async qqBridge()'), bootSrc.indexOf('async memoryV2()'));
