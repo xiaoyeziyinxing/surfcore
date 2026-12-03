@@ -113,14 +113,16 @@ function readWebServerPort(ws, ctx) {
  * @returns {string} 写入的 URL；'' = 没写（已有值或拿不到端口）。
  */
 function pinDshWebUrlFromWebServer(ws, ctx) {
-  const existing = process.env.DSH_WEB_URL;
-  if (typeof existing === 'string') {
-    if (existing.indexOf('http://') === 0) return '';
-    if (existing.indexOf('https://') === 0) return '';
-  }
   const port = readWebServerPort(ws, ctx);
   if (port === 0) return '';
   const url = 'http://127.0.0.1:' + String(port);
+  const existing = process.env.DSH_WEB_URL;
+  if (typeof existing === 'string') {
+    const m = existing.match(/^https?:\/\/127\.0\.0\.1:(\d+)\/?$/);
+    if (m) {
+      if (Number(m[1]) === port) return '';
+    }
+  }
   process.env.DSH_WEB_URL = url;
   return url;
 }
