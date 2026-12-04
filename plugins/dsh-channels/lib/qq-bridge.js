@@ -15,7 +15,10 @@
  *   · 回复：session/wait 轮询取 assistant 文本，OneBot HTTP 分条发回（40 字/条，最多 3 条）；
  *   · 情绪联动：回复后 recordEmotion（autoEmotionFromText）+ rememberChat（节流由 link 内部管）。
  *
- * ## 黑话表、表情匹配、人格卡文件、主动开口等 surfcore 高级功能**本阶段不搬**。
+ *   · 主动开口（2026-12-04 补）：最后聊天超时 → 记忆联想 → 主动发一句。判定与编排在
+ *     lib/qq-proactive.js（纯函数 + 注入依赖，冒烟不碰网络），这里只做接线与定时器。
+ *
+ * ## 黑话表、表情匹配、人格卡文件等 surfcore 高级功能**本阶段不搬**。
  *
  * ## 失败口径（铁律 1.7）
  * 所有环节 try/catch 降级：桥崩了不影响 DSH 本体；连接/发送失败写状态与日志。
@@ -30,6 +33,13 @@ import { readChannels, writeChannels, maskSecret, maskPathIn, STATE_DIR } from '
 import { currentEmotion, recordEmotion, autoEmotionFromText } from './emotion-state.js';
 import { createMemoryV2Link } from './memory-v2-link.js';
 import { createDshClient, discoverDshBaseUrl, unwrap, getDispatchService } from './dispatch-service.js';
+import {
+  PROACTIVE_TICK_MS,
+  createProactiveController,
+  normalizeProactive,
+  buildProactivePrompt,
+  proactiveDefaults,
+} from './qq-proactive.js';
 
 /* ── 常量 ─────────────────────────────────────────────────────────────────── */
 
@@ -133,6 +143,20 @@ export function readBridgeConfig() {
   }
   out.whitelist = normalizeWhitelist(raw.whitelist);
   return out;
+}
+
+/**
+ * 读主动开口配置（channels.json 顶层 qqBridge.proactive）。
+ * 缺失 / 读不到 / 字段非法一律回落默认值——主动开口是可选功能，绝不能把桥接拖崩。
+ */
+export function readProactiveConfig() {
+  try {
+    const cfg = readChannels();
+    const qb = isPlainObject(cfg.qqBridge) ? cfg.qqBridge : {};
+    return normalizeProactive(qb.proactive);
+  } catch {
+    return proactiveDefaults();
+  }
 }
 
 /**
@@ -818,6 +842,68 @@ export function createQqBridgeRuntime({ log } = {}) {
     if (saved.ok !== true) note(`[QQ桥] 会话状态写盘失败（${key}）：${String(saved.error === undefined ? '' : saved.error)}`);
   }
 
+  /* ── 主动开口（2026-12-04）：判定在 lib/qq-proactive.js，这里只做生成/发送接线 ── */
+
+  /**
+   * 生成一句主动开口的话：
+   *   1. 用最近话题（lastText）做记忆召回；记忆不可用就空串降级（不报错）；
+   *   2. 组装带「这是你自己想开口」标注的内部 prompt；
+   *   3. session/prompt（mode:queue）→ pollReply 取回复。
+   * 任何一步失败都返回空串（上层据此「不发送、不计额度」）。
+   */
+  async function generateProactive({ key, conv, config, idleMs }) {
+    let memoryContext = '';
+    try {
+      const seed = isPlainObject(conv) ? String(conv.lastText === undefined ? '' : conv.lastText) : '';
+      const recalled = await memoryLink.buildContext({ text: seed, key });
+      if (typeof recalled === 'string') memoryContext = recalled;
+    } catch (error) {
+      note(`[主动开口] ${key} 记忆召回失败（降级为空）：${shortError(error).slice(0, 120)}`);
+      memoryContext = '';
+    }
+    const hours = numOr0(idleMs) / 3600e3;
+    const prompt = buildProactivePrompt({ idleHours: hours, memoryContext });
+    const { sessionId } = await ensureSessionForKey(key);
+    const sentAt = Date.now();
+    const api = await ensureDsh();
+    const response = await api.callUnary('session/prompt', { sessionId, mode: 'queue', content: [{ type: 'text', text: prompt }] });
+    const value = unwrap(response, 'session/prompt');
+    const accepted = isPlainObject(value) ? value.accepted : true;
+    if (accepted === false) throw new Error('session/prompt 被拒绝（会话可能刚发过请求）');
+    const reply = await pollReply(sessionId, sentAt);
+    if (reply.text === '') {
+      note(`[主动开口] ${key} 没拿到内容（${reply.waitState}）`);
+      return '';
+    }
+    return reply.text;
+  }
+
+  /** 主动开口的发送：复用正常回复的分条发送（40 字/条、最多 3 条）。 */
+  async function sendProactive({ key, kind, targetId, text }) {
+    const ok = await sendReply(kind, targetId, text);
+    if (ok === true) {
+      // 与正常轮次一样记 lastReplyAt：主动说的话也算「我说过话了」。
+      rememberTurn(key, { lastReplyAt: Date.now() });
+    }
+    return ok === true;
+  }
+
+  const proactive = createProactiveController({
+    readConfig: () => readProactiveConfig(),
+    readConversations,
+    remember: (key, patch) => { rememberTurn(key, patch); },
+    inFlight: (key) => {
+      // 只用「此刻真的在跑」的信号：busy（正在处理轮次）与 pending（合并窗口里还有消息）。
+      // turnKeys 是「投过 prompt 的 key」历史集合、从不删除，拿它判定会把该会话永久锁死，
+      // 所以这里不用它（2026-12-04 实现时的实测结论）。
+      if (busy.has(key)) return true;
+      return pending.has(key);
+    },
+    generate: generateProactive,
+    send: sendProactive,
+    log: note,
+  });
+
   /** 一条完整轮次：过滤 → 派发判定 → prompt → 投递 → 轮询回复 → 发回 → 情绪/记忆。 */
   async function dispatchTurn({ key, kind, targetId, text, atMe, botId }) {
     if (busy.has(key)) return { skipped: true, reason: 'busy' };
@@ -917,6 +1003,32 @@ export function createQqBridgeRuntime({ log } = {}) {
       if (!entry) continue;
       if (now - entry.lastAt >= MERGE_WINDOW_MS) flushKey(key);
     }
+  }
+
+  /* ── 主动开口定时检查 ─────────────────────────────────────────────────── */
+
+  /**
+   * 每 5 分钟一次。并发保护：上一轮还没跑完就跳过本轮（生成要等模型回复，可能几十秒）。
+   * 未开启时立刻返回（几乎零开销）；任何异常只记日志，绝不抛给桥接主链路。
+   */
+  let proactiveRunning = false;
+  async function runProactiveTick() {
+    if (proactiveRunning) return null;
+    if (readProactiveConfig().enabled !== true) return null;
+    proactiveRunning = true;
+    try {
+      return await proactive.tick();
+    } catch (error) {
+      note(`[主动开口] 检查失败（忽略）：${shortError(error).slice(0, 160)}`);
+      return null;
+    } finally {
+      proactiveRunning = false;
+    }
+  }
+
+  /** 手动触发（API trigger-now）：忽略时间条件，但仍跳过进行中的会话。 */
+  async function triggerProactiveNow() {
+    return proactive.tick({ force: true });
   }
 
   /** OneBot 事件入口：只认 private/group 的 message 事件，其余忽略。 */
@@ -1050,16 +1162,29 @@ export function createQqBridgeRuntime({ log } = {}) {
       pollTimerRef.timer = setInterval(tick, 500);
       if (typeof pollTimerRef.timer.unref === 'function') pollTimerRef.timer.unref();
     }
+    if (proactiveTimerRef.timer === null) {
+      proactiveTimerRef.timer = setInterval(() => { void runProactiveTick(); }, PROACTIVE_TICK_MS);
+      if (typeof proactiveTimerRef.timer.unref === 'function') proactiveTimerRef.timer.unref();
+    }
+    const proactiveCfg = readProactiveConfig();
     note('[QQ桥] bridge-lite 已启动（精简版：白名单 + at 唤醒 + 记忆/情绪联动）');
+    note(proactiveCfg.enabled === true
+      ? `[主动开口] 已开启（静默 ${proactiveCfg.idleHours} 小时后触发，冷却 ${proactiveCfg.cooldownHours} 小时，每日上限 ${proactiveCfg.maxPerDay} 次，安静时段 ${proactiveCfg.quietStart}–${proactiveCfg.quietEnd}）`
+      : '[主动开口] 未开启（设置页「主动开口」打开后生效）');
     return { started: true };
   }
 
   const pollTimerRef = { timer: null };
+  const proactiveTimerRef = { timer: null };
 
   function stop() {
     if (pollTimerRef.timer !== null) {
       clearInterval(pollTimerRef.timer);
       pollTimerRef.timer = null;
+    }
+    if (proactiveTimerRef.timer !== null) {
+      clearInterval(proactiveTimerRef.timer);
+      proactiveTimerRef.timer = null;
     }
     if (bot.client) {
       try { bot.client.close(1000, 'bridge-stop'); } catch { /* 忽略 */ }
@@ -1120,6 +1245,12 @@ export function createQqBridgeRuntime({ log } = {}) {
     tick,
     handleIncoming,
     dispatchTurn,
+    /** 主动开口：手动触发一次（API trigger-now 用；忽略时间条件）。 */
+    triggerProactiveNow,
+    /** 主动开口：状态视图（配置 + 上次检查结果）。 */
+    proactiveStatus: () => proactive.status(),
+    /** 主动开口：跑一次定时检查（冒烟/调试直接调，不依赖定时器）。 */
+    runProactiveTick,
     status: () => ({
       ok: true,
       enabled: state.enabled,
@@ -1131,6 +1262,7 @@ export function createQqBridgeRuntime({ log } = {}) {
       busy: busy.size,
       sessions: sessionKeys(),
       wsUrl: bot.wsUrl,
+      proactive: proactive.status(),
     }),
     config: () => readBridgeConfig(),
     pendingCount: () => pending.size,
@@ -1176,6 +1308,7 @@ export default {
   extractEventText,
   deriveKey,
   readBridgeConfig,
+  readProactiveConfig,
   normalizeWhitelist,
   migrateAccessTokenIfMissing,
   bridgeConfigDefaults,

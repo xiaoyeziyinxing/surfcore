@@ -67,7 +67,8 @@ import { createMemoryV2Link, defaultV2ModulePath } from './memory-v2-link.js';
 import { getDispatchService, normalizeBindings } from './dispatch-service.js';
 // 独立 QQ 桥（2026-12-03 架构独立化 Phase D）：bridge-lite 运行时在 lib/qq-bridge.js，
 // 开关/端点/白名单存 channels.json 顶层 qqBridge 段；本文件只做读写 + 探活的薄壳。
-import { getQqBridge, bridgeStatusView, readBridgeConfig, normalizeWhitelist } from './qq-bridge.js';
+import { getQqBridge, bridgeStatusView, readBridgeConfig, readProactiveConfig, normalizeWhitelist } from './qq-bridge.js';
+import { normalizeProactive } from './qq-proactive.js';
 // B站 行为调度器 + 抖音行为（2026-12-03 架构独立化 Phase E）：运行时单例在
 // lib/behavior-runtime.js；本文件只做配置读写 + run-once 的薄壳（凭据永不回显）。
 import { getBiliScheduler, getDouyinBehavior, buildBiliApiFactory, biliCredFile } from './behavior-runtime.js';
@@ -1562,6 +1563,7 @@ export function createChannelsApiHandler(guards) {
           turns: status.turns,
           merged: status.merged,
           sessions: status.sessions,
+          proactive: readProactiveConfig(),
           note: cfg.enabled === true
             ? '独立桥已开启：确认 SurfCore 桥接已关闭（两个桥同时连会重复回复）'
             : '独立桥未开启：开启前先在 SurfCore 设置里关掉它的桥接（两个桥同时连会重复回复）',
@@ -1594,8 +1596,16 @@ export function createChannelsApiHandler(guards) {
       if (typeof bodyObj.httpUrl === 'string') patch.httpUrl = bodyObj.httpUrl.trim();
       if (typeof bodyObj.owner === 'string') patch.owner = bodyObj.owner.trim();
       if (bodyObj.whitelist !== undefined) patch.whitelist = normalizeWhitelist(bodyObj.whitelist);
+      // 主动开口（2026-12-04）：整体覆盖 proactive 段，字段由 normalizeProactive 兜底归一。
+      if (bodyObj.proactive !== undefined) {
+        if (plainObjectOf(bodyObj.proactive) !== true) {
+          json(res, 400, { ok: false, code: 'QQ_BRIDGE_PROACTIVE', error: 'proactive 必须是一个对象', hint: '传 { proactive: { enabled, idleHours, cooldownHours, quietStart, quietEnd, maxPerDay } }' });
+          return;
+        }
+        patch.proactive = normalizeProactive(bodyObj.proactive);
+      }
       if (Object.keys(patch).length === 0) {
-        json(res, 400, { ok: false, code: 'QQ_BRIDGE_NOTHING', error: '没有可保存的字段', hint: '可写：enabled（布尔）、wsUrl / httpUrl / owner（字符串）、whitelist（数组或逗号分隔字符串）；accessToken 走 set-token' });
+        json(res, 400, { ok: false, code: 'QQ_BRIDGE_NOTHING', error: '没有可保存的字段', hint: '可写：enabled（布尔）、wsUrl / httpUrl / owner（字符串）、whitelist（数组或逗号分隔字符串）、proactive（对象）；accessToken 走 set-token' });
         return;
       }
       try {
@@ -1610,6 +1620,7 @@ export function createChannelsApiHandler(guards) {
             whitelist: after.whitelist,
             accessTokenMasked: maskSecret(after.accessToken),
             tokenPresent: after.accessToken !== '',
+            proactive: readProactiveConfig(),
           },
           note: after.enabled === true
             ? '已保存并开启：重启 DSH 后 bridge-lite 生效（运行中改动下次启动生效）'
@@ -1653,6 +1664,86 @@ export function createChannelsApiHandler(guards) {
       }
     }
     json(res, 400, { ok: false, code: 'QQ_BRIDGE_ACTION', error: `不支持的动作：${action === '' ? '（空）' : action}`, hint: '可用动作：set / set-token / status' });
+  }
+
+  /* ── 主动开口（自动聊天）手动测试入口（2026-12-04）─────────────────────────
+   * POST /qq-proactive  action: status（只读状态）| trigger-now（忽略时间条件立即跑一轮）
+   * 走同一套主人闸门（guard）；返回触发了哪些 key、是否发出、内容预览（截断）。
+   * 凭据永不回显 —— 这里根本不读 token。 */
+
+  async function onQqProactive(req, res) {
+    if (req.method === 'GET') {
+      if ((await guard(req, res, false)) === false) return;
+      try {
+        const bridge = getQqBridge(linkLog);
+        json(res, 200, { ok: true, proactive: bridge.proactiveStatus(), hint: 'POST { action: "trigger-now" } 可立即触发一次（忽略时间条件）' });
+        return;
+      } catch (error) {
+        json(res, 500, { ok: false, code: 'QQ_PROACTIVE_READ', error: `读主动开口状态失败：${String(error ? error.message : error)}`, hint: '检查 channels.json 是否可读，然后刷新本页' });
+        return;
+      }
+    }
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'QQ_PROACTIVE_METHOD', error: '只支持 GET / POST', hint: 'GET 读状态；POST 传 { action: status | trigger-now }' });
+      return;
+    }
+    if ((await guard(req, res)) === false) return;
+    let body = {};
+    try {
+      const rawBody = await readBody(req);
+      body = JSON.parse(rawBody === '' ? '{}' : rawBody);
+    } catch {
+      json(res, 400, { ok: false, code: 'QQ_PROACTIVE_BODY', error: '请求体不是合法 JSON', hint: 'POST /qq-proactive 传 JSON：{ action: "status" }' });
+      return;
+    }
+    const bodyObj = plainObjectOf(body) ? body : {};
+    const action = typeof bodyObj.action === 'string' ? bodyObj.action : 'status';
+    if (action === 'status') {
+      try {
+        const bridge = getQqBridge(linkLog);
+        json(res, 200, { ok: true, proactive: bridge.proactiveStatus() });
+        return;
+      } catch (error) {
+        json(res, 500, { ok: false, code: 'QQ_PROACTIVE_STATUS', error: `读主动开口状态失败：${String(error ? error.message : error)}`, hint: '看 DSH 日志 [dsh-channels] 行' });
+        return;
+      }
+    }
+    if (action === 'trigger-now') {
+      try {
+        const bridge = getQqBridge(linkLog);
+        const report = await bridge.triggerProactiveNow();
+        const reportObj = plainObjectOf(report) ? report : {};
+        const triggered = Array.isArray(reportObj.triggered) ? reportObj.triggered : [];
+        const sentList = [];
+        for (const one of triggered) {
+          sentList.push({
+            key: typeof one.key === 'string' ? one.key : '',
+            sent: one.sent === true,
+            reason: typeof one.reason === 'string' ? one.reason : '',
+            preview: typeof one.preview === 'string' ? one.preview : '',
+          });
+        }
+        let anySent = false;
+        for (const one of sentList) {
+          if (one.sent === true) anySent = true;
+        }
+        json(res, 200, {
+          ok: true,
+          triggered: sentList,
+          sent: Number(reportObj.sent === undefined ? 0 : reportObj.sent),
+          failed: Number(reportObj.failed === undefined ? 0 : reportObj.failed),
+          skipped: Array.isArray(reportObj.skipped) ? reportObj.skipped : [],
+          note: anySent
+            ? '已主动发出（内容预览见 triggered[].preview，已截断）'
+            : '本轮没有发出去：看 skipped 的原因（无历史会话 / 会话正在忙 / 生成不出内容 / 发送失败）',
+        });
+        return;
+      } catch (error) {
+        json(res, 500, { ok: false, code: 'QQ_PROACTIVE_TRIGGER', error: `手动触发失败：${String(error ? error.message : error)}`, hint: '确认 DSH 在线、独立 QQ 桥已开启、会话已存在，然后重试' });
+        return;
+      }
+    }
+    json(res, 400, { ok: false, code: 'QQ_PROACTIVE_ACTION', error: `不支持的动作：${action === '' ? '（空）' : action}`, hint: '可用动作：status / trigger-now' });
   }
 
   /* ── B站 行为调度器 + 抖音行为（2026-12-03 架构独立化 Phase E）──────────────
@@ -1991,6 +2082,7 @@ export function createChannelsApiHandler(guards) {
       if (pathname === '/emotion') { await onEmotion(req, res); return; }
       if (pathname === '/dispatch') { await onDispatch(req, res); return; }
       if (pathname === '/qq-bridge') { await onQqBridge(req, res); return; }
+      if (pathname === '/qq-proactive') { await onQqProactive(req, res); return; }
       if (pathname === '/bili-scheduler') { await onBiliScheduler(req, res); return; }
       if (pathname === '/douyin-behavior') { await onDouyinBehavior(req, res); return; }
       if (pathname === '/bootstrap') { await onBootstrap(req, res); return; }

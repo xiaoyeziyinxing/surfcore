@@ -1356,6 +1356,155 @@ window.__ModuleLoader__.load({
     }
     // qq-bridge-card:end
 
+    // proactive-card:begin
+    const QQ_PROACTIVE_API = "/dsh-channels/api/qq-proactive";
+
+    /** 主动开口手动测试端点（trigger-now 会真的发一条 QQ 消息）。 */
+    async function qqProactiveRequest(body) {
+      let res = null;
+      try {
+        const init = { headers: { accept: "application/json" } };
+        if (body !== null) {
+          init.method = "POST";
+          init.headers["content-type"] = "application/json";
+          init.body = JSON.stringify(body);
+        }
+        res = await fetch(QQ_PROACTIVE_API, init);
+      } catch (error) {
+        return { ok: false, code: "QQ_PROACTIVE_NETWORK", error: "连不上 dsh-channels 接口", hint: "确认 dsh-channels 插件已启用，然后刷新本页" };
+      }
+      let text = "";
+      try { text = await res.text(); } catch { text = ""; }
+      let data = null;
+      try { data = text === "" ? null : JSON.parse(text); } catch { data = null; }
+      if (typeof data !== "object") data = null;
+      if (data === null) {
+        return { ok: false, code: "QQ_PROACTIVE_UNAVAILABLE", error: "主动开口接口不可用", hint: "确认 dsh-channels 插件已启用后刷新本页" };
+      }
+      return data;
+    }
+    // proactive-card:end
+
+    /**
+     * 「主动开口（自动聊天）」卡片（2026-12-04，QQ 页签）。
+     * 数据流：本组件 ⇄ fetch /dsh-channels/api/qq-bridge（GET 读配置 / POST set 存配置）
+     *        ⇄ fetch /dsh-channels/api/qq-proactive（trigger-now 手动试一次）。
+     * 配置存 channels.json 顶层 qqBridge.proactive；默认全关，主人在此开启。
+     */
+    function ProactiveCard() {
+      const [status, setStatus] = useState("loading");
+      const [pro, setPro] = useState({ enabled: false, idleHours: "4", cooldownHours: "6", quietStart: "23:30", quietEnd: "08:30", maxPerDay: "3" });
+      const [busy, setBusy] = useState("");
+      const [msg, setMsg] = useState(null);
+
+      const load = useCallback(async () => {
+        const r = await qqBridgeRequest(null);
+        if (r.ok === true) {
+          const p = r.proactive ? r.proactive : {};
+          setPro({
+            enabled: p.enabled === true,
+            idleHours: String(p.idleHours === undefined ? 4 : p.idleHours),
+            cooldownHours: String(p.cooldownHours === undefined ? 6 : p.cooldownHours),
+            quietStart: typeof p.quietStart === "string" ? p.quietStart : "23:30",
+            quietEnd: typeof p.quietEnd === "string" ? p.quietEnd : "08:30",
+            maxPerDay: String(p.maxPerDay === undefined ? 3 : p.maxPerDay),
+          });
+          setStatus("ready");
+          return;
+        }
+        setStatus("unavailable");
+        setMsg({ kind: "err", text: (r.error ? r.error : "主动开口接口不可用") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
+      }, []);
+
+      useEffect(() => { void load(); }, [load]);
+
+      const save = useCallback(async (nextEnabled) => {
+        setBusy("save");
+        const enabled = nextEnabled === undefined ? pro.enabled === true : nextEnabled === true;
+        const r = await qqBridgeRequest({
+          action: "set",
+          proactive: {
+            enabled,
+            idleHours: Number(pro.idleHours),
+            cooldownHours: Number(pro.cooldownHours),
+            quietStart: pro.quietStart,
+            quietEnd: pro.quietEnd,
+            maxPerDay: Number(pro.maxPerDay),
+          },
+        });
+        setBusy("");
+        if (r.ok === true) {
+          await load();
+          setMsg({ kind: "ok", text: "✓ " + (enabled ? "主动开口已开启：宿主重启后开始按时间检查" : "主动开口已关闭") });
+          return;
+        }
+        setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "保存失败") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
+      }, [pro, load]);
+
+      const trigger = useCallback(async () => {
+        setBusy("trigger");
+        const r = await qqProactiveRequest({ action: "trigger-now" });
+        setBusy("");
+        if (r.ok === true) {
+          const list = Array.isArray(r.triggered) ? r.triggered : [];
+          const lines = [];
+          if (list.length === 0) lines.push("这轮没有会话需要开口");
+          for (const one of list) {
+            const key = one.key ? one.key : "（未知会话）";
+            if (one.sent === true) lines.push("✓ " + key + "：" + (one.preview ? one.preview : "（已发出）"));
+            else lines.push("✗ " + key + "（" + (one.reason ? one.reason : "未发送") + "）");
+          }
+          const skipped = Array.isArray(r.skipped) ? r.skipped : [];
+          if (skipped.length > 0) {
+            lines.push("跳过：" + skipped.slice(0, 4).map((s) => (s.key ? s.key : "?") + "（" + (s.reason ? s.reason : "") + "）").join("、"));
+          }
+          const anySent = Number(r.sent) > 0;
+          setMsg({ kind: anySent ? "ok" : "warn", text: (anySent ? "✓ 已主动发出\n" : "✗ 没发出去\n") + lines.join("\n") + "\n" + (r.note ? r.note : "") });
+          await load();
+          return;
+        }
+        setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "触发失败") + "\n→ " + (r.hint ? r.hint : "确认独立 QQ 桥已开启、会话已存在") });
+      }, [load]);
+
+      if (status === "unavailable") {
+        return h("div", { className: "cqw-card" },
+          h("h4", null, "主动开口（自动聊天）", h("span", { className: "cqw-badge" }, "不可用")),
+          msg !== null ? h("div", { className: "cqw-msg cqw-err" }, msg.text) : null);
+      }
+
+      const rows = [];
+      rows.push(h("p", null, "最后一次聊天超过设定时长后，自己结合记忆联想主动说一句。只在独立 QQ 桥开启时工作；安静时段、两次间隔内、当天次数用完时都不会发。"));
+      if (status === "loading") {
+        rows.push(h("div", { className: "cqw-hint", style: { marginTop: "6px" } }, "读取主动开口配置中…"));
+      }
+      if (status === "ready") {
+        rows.push(h(Field, { label: "启用主动开口", hint: "默认关；开启后每 5 分钟检查一次，宿主重启生效" },
+          h(Check, { checked: pro.enabled === true, onChange: (e) => { void save(e.target.checked); } })));
+        rows.push(h(Field, { label: "多久没说话触发（小时）", hint: "最后一次聊天距现在超过这个小时数才触发；默认 4" },
+          h("input", { className: "cqw-input", type: "number", min: "0.5", step: "0.5", value: pro.idleHours, onChange: (e) => setPro({ ...pro, idleHours: e.target.value }) })));
+        rows.push(h(Field, { label: "两次之间最少间隔（小时）", hint: "两次主动开口之间至少隔这么久；默认 6" },
+          h("input", { className: "cqw-input", type: "number", min: "0.5", step: "0.5", value: pro.cooldownHours, onChange: (e) => setPro({ ...pro, cooldownHours: e.target.value }) })));
+        rows.push(h(Field, { label: "每天最多几次", hint: "按本地日期算；默认 3；填 0 表示不限" },
+          h("input", { className: "cqw-input", type: "number", min: "0", step: "1", value: pro.maxPerDay, onChange: (e) => setPro({ ...pro, maxPerDay: e.target.value }) })));
+        rows.push(h(Field, { label: "安静时段（开始）", hint: "北京时间 HH:MM；支持跨午夜（如 23:30）" },
+          h("input", { className: "cqw-input", value: pro.quietStart, onChange: (e) => setPro({ ...pro, quietStart: e.target.value }), placeholder: "23:30" })));
+        rows.push(h(Field, { label: "安静时段（结束）", hint: "北京时间 HH:MM；两个时间填一样表示不设安静时段" },
+          h("input", { className: "cqw-input", value: pro.quietEnd, onChange: (e) => setPro({ ...pro, quietEnd: e.target.value }), placeholder: "08:30" })));
+        rows.push(h("div", { style: { display: "flex", gap: "8px", marginTop: "8px" } },
+          h(Btn, { onClick: () => { void save(undefined); }, disabled: busy === "save" }, busy === "save" ? "保存中…" : "保存设置"),
+          h(Btn, { onClick: () => { void trigger(); }, disabled: busy === "trigger" }, busy === "trigger" ? "触发中…" : "立即试一次")));
+        if (msg !== null) {
+          const cls = msg.kind === "ok" ? "cqw-msg cqw-ok" : (msg.kind === "err" ? "cqw-msg cqw-err" : "cqw-msg cqw-warn");
+          rows.push(h("div", { className: cls, style: { whiteSpace: "pre-wrap" } }, msg.text));
+        }
+      }
+      const badge = status === "ready" ? (pro.enabled === true ? "已开启" : "已关闭") : "加载中";
+      return h("div", { className: "cqw-card" },
+        h("h4", null, "主动开口（自动聊天）", h("span", { className: "cqw-badge" }, badge)),
+        ...rows);
+    }
+    // proactive-card:end
+
     /**
      * 「B站调度器（独立）」卡片（2026-12-03，总览页；架构独立化 Phase E）。
      * 数据流：本组件 ⇄ fetch /dsh-channels/api/bili-scheduler ⇄ lib/bili/scheduler.js。
@@ -2130,7 +2279,9 @@ window.__ModuleLoader__.load({
               h("input", { className: "cqw-input cqw-wide", value: form.qq.accessToken, onChange: (e) => setF("qq.accessToken", e.target.value) })),
             h("div", { className: "cqw-actions" },
               h(Btn, { kind: "primary", onClick: save, disabled: busy === "save" }, busy === "save" ? "保存中…" : "保存")),
-            globalMsg)) : h("p", null, "配置读取中…");
+            globalMsg),
+          h(ProactiveCard),
+          h("div", { style: { height: "1px" } })) : h("p", null, "配置读取中…");
       } else if (tab === "bili") {
         body = form ? h("div", null,
           h("div", { className: "cqw-card" },
