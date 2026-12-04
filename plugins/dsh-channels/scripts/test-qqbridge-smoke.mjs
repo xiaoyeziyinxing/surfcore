@@ -115,7 +115,7 @@ fs.writeFileSync(SURF_CONFIG_TMP, `${JSON.stringify({
 /* ── 动态 import（env 已定型）────────────────────────────────────────────── */
 
 const modUrl = (rel) => pathToFileURL(path.join(PLUGIN_ROOT, rel)).href;
-const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS, DSH_HTTP_TIMEOUT_MS } = await import(modUrl('lib/qq-bridge.js'));
+const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, normalizeQuickReply, simplifyForQQ, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS, DSH_HTTP_TIMEOUT_MS, QUICK_REPLY_MS, QUICK_REPLY_MIN_MS, QUICK_REPLY_MAX_MS, PENDING_REPLY_MAX, PENDING_REPLY_MAX_AGE_MS, PENDING_REPLY_GIVEUP_NOTICE, SIMPLIFY_FALLBACK } = await import(modUrl('lib/qq-bridge.js'));
 const { createChannelsApiHandler } = await import(modUrl('lib/client-api.js'));
 const { maskSecret } = await import(modUrl('lib/store.js'));
 
@@ -327,11 +327,13 @@ check('回复上限：合法值 120000 原样保留', normalizeReplyTimeout({ re
 check('回复上限：readBridgeConfig 无配置字段时用默认', readBridgeConfig().replyTimeoutMs === 1800000, `当前=${readBridgeConfig().replyTimeoutMs}`);
 
 // 静态钉住：pollReply 的 deadline 必须由生效上限算出，且上限来源为配置/注入点。
-const deadlineUsesLimit = qqBridgeSrc.includes('const limit = effectiveReplyTimeoutMs()');
+// （2026-12-04 补：pollReply 支持 limitOverride 快速窗口——主轮次传 quickMs，不传回落 effectiveReplyTimeoutMs。）
+const deadlineUsesLimit = qqBridgeSrc.includes(': effectiveReplyTimeoutMs()');
 const deadlineFromLimit = qqBridgeSrc.includes('const deadline = Date.now() + limit');
 let deadlineOk = false;
 if (deadlineUsesLimit === true) deadlineOk = deadlineFromLimit;
 check('回复上限：pollReply deadline 用 effectiveReplyTimeoutMs', deadlineOk, 'deadline 由生效上限计算');
+check('回复上限：无 limitOverride 时回落生效上限（主动开口/联想不变）', qqBridgeSrc.includes(': effectiveReplyTimeoutMs()') === true, '回落路径钉住');
 check('回复上限：effectiveReplyTimeoutMs 读配置', qqBridgeSrc.includes('return normalizeReplyTimeout(readBridgeConfig().replyTimeoutMs)'), '线上走 channels.json 配置');
 check('回复上限：POLL_STEP_MS 保持 2500', qqBridgeSrc.includes('export const POLL_STEP_MS = 2500') === true, '步长未改');
 
@@ -480,6 +482,173 @@ try { await rtUnknown.pollReplyOnce('private:10001', Date.now() - 30000); } catc
 }
 check('HTTP 超时：未知错误仍 throw（不吞真错误）', unknownMsg.includes('permission denied'), `错误=${unknownMsg}`);
 rtUnknown.stop();
+
+/* ── 11. 快速回复窗口 + 待补发队列（2026-12-04）────────────────────────────
+ *   ① normalizeQuickReply：默认 20 秒 / 越界夹 5~60 秒；
+ *   ② simplifyForQQ：长文本+代码块 → 1~3 条 ≤40 字、无 Markdown、取末尾结论；
+ *   ③ 快速窗口 pollReply：seq>基线的新回复立即返回，旧 seq 不冒充本轮回复；
+ *   ④ 待补发：登记去重 / tick 补发后移除 / seq≤基线不补发 / running 保留 /
+ *      网络抖动保留 / 60 分钟超期收尾 / 队列上限 50。
+ * ------------------------------------------------------------------------- */
+
+check('快速回复：默认 20 秒', normalizeQuickReply(undefined) === 20000, `默认=${normalizeQuickReply(undefined)}`);
+check('快速回复：低于 5 秒夹回 5 秒', normalizeQuickReply(3000) === QUICK_REPLY_MIN_MS, `值=${normalizeQuickReply(3000)}`);
+check('快速回复：高于 60 秒夹回 60 秒', normalizeQuickReply(120000) === QUICK_REPLY_MAX_MS, `值=${normalizeQuickReply(120000)}`);
+check('快速回复：合法值原样保留', normalizeQuickReply(15000) === 15000, `值=${normalizeQuickReply(15000)}`);
+check('快速回复：配置默认值含 quickReplyMs=20000', bridgeConfigDefaults().quickReplyMs === QUICK_REPLY_MS, `默认=${bridgeConfigDefaults().quickReplyMs}`);
+check('快速回复：常量 QUICK_REPLY_MS=20000', QUICK_REPLY_MS === 20000, `常量=${QUICK_REPLY_MS}`);
+
+// ② 简化：长文本 + 代码块 + Markdown → 1~3 条短句。
+const longRaw = [
+  '## 任务记录',
+  '第一句话：开始扫描目录。',
+  '第二句话：收集文件清单。',
+  '```js',
+  'const x = 1;',
+  'console.log(x);',
+  '```',
+  '**第三句话**：打包压缩中。',
+  '- 第四句话：上传到远端。',
+  '最终结论：备份全部成功，文件都在。',
+].join('\n');
+const simplified = simplifyForQQ(longRaw);
+const simplifiedCountOk = simplified.length >= 1 ? (simplified.length <= 3 ? true : false) : false;
+check('简化：产出 1~3 条', simplifiedCountOk === true, `条数=${simplified.length}，内容=${simplified.join('｜')}`);
+let simplifiedAllShort = true;
+for (const piece of simplified) {
+  if (piece.length > 40) simplifiedAllShort = false;
+}
+check('简化：每条不超过 40 字', simplifiedAllShort === true, simplified.join('｜'));
+const simplifiedJoined = simplified.join('\n');
+check('简化：无代码块残留', simplifiedJoined.includes('```') === false, simplifiedJoined.slice(0, 80));
+check('简化：无代码内容残留', simplifiedJoined.includes('const x') === false, simplifiedJoined.slice(0, 80));
+const noMarkdown = simplifiedJoined.includes('**') === false ? (simplifiedJoined.includes('##') === false) : false;
+check('简化：无 Markdown 加粗/标题残留', noMarkdown === true, simplifiedJoined.slice(0, 80));
+check('简化：保留末尾结论', simplifiedJoined.includes('最终结论') === true, simplifiedJoined);
+check('简化：丢弃开头过程句', simplifiedJoined.includes('第一句话') === false ? (simplifiedJoined.includes('第二句话') === false) : false, simplifiedJoined);
+const emptyOut = simplifyForQQ('   ');
+check('简化：空输入给兜底句', emptyOut.length === 1 ? (emptyOut[0] === SIMPLIFY_FALLBACK) : false, emptyOut.join('｜'));
+const trashOut = simplifyForQQ('```\nconst only = code;\n```');
+check('简化：纯代码块输入给兜底句', trashOut.length === 1 ? (trashOut[0] === SIMPLIFY_FALLBACK) : false, trashOut.join('｜'));
+
+// ③ 快速窗口 pollReply：seq 过滤路径。
+const staleRecord = { event: { type: 'assistant/message', seq: 5, data: { message: { content: [{ type: 'text', text: '上一轮的旧回复' }] } } } };
+const freshRecord = { event: { type: 'assistant/message', seq: 12, data: { message: { content: [{ type: 'text', text: '短任务秒回' }] } } } };
+const rtFresh = createQqBridgeRuntime({
+  log: () => {},
+  readWaitValueImpl: async () => ({ running: false, reason: 'idle', output: { records: [freshRecord, staleRecord] } }),
+  pollStepMs: 1,
+});
+const freshResult = await rtFresh.pollReplyOnce('private:10001', Date.now(), 5000, 10);
+check('快速窗口：seq 大于基线的新回复立即返回', freshResult.text === '短任务秒回', `text=${freshResult.text}`);
+check('快速窗口：不走 20 秒安定窗（waitState=idle）', freshResult.waitState === 'idle', `waitState=${freshResult.waitState}`);
+check('快速窗口：返回本轮回复的 seq', freshResult.baselineSeq === 12, `seq=${freshResult.baselineSeq}`);
+rtFresh.stop();
+
+const rtStale = createQqBridgeRuntime({
+  log: () => {},
+  readWaitValueImpl: async () => ({ running: false, reason: 'idle', output: { records: [staleRecord] } }),
+  pollStepMs: 1,
+});
+const staleResult = await rtStale.pollReplyOnce('private:10001', Date.now(), 300, 10);
+check('快速窗口：旧 seq 不冒充本轮回复（text 空）', staleResult.text === '', `text=${staleResult.text}`);
+check('快速窗口：等满窗口返回 poll-timeout-empty', staleResult.waitState === 'poll-timeout-empty', `waitState=${staleResult.waitState}`);
+check('快速窗口：超窗返回当前基线 seq（=5）', staleResult.baselineSeq === 5, `baseline=${staleResult.baselineSeq}`);
+rtStale.stop();
+
+// ④ 待补发队列：登记去重 / tick 补发 / 保留 / 超期 / 上限。
+const pendingSent = [];
+const pendingCapture = async (url, opts) => {
+  try {
+    const body = JSON.parse(String(opts.body === undefined ? '' : opts.body));
+    const segments = Array.isArray(body.message) ? body.message : [];
+    for (const seg of segments) {
+      if (seg.type === 'text') pendingSent.push(String(seg.data.text));
+    }
+  } catch (error) {
+    pendingSent.push('PARSE_ERROR');
+  }
+  return { ok: true, status: 200, json: async () => ({ status: 'ok', retcode: 0 }) };
+};
+function writeChannelsJson(extra) {
+  const current = JSON.parse(fs.readFileSync(CHANNELS_FILE_TMP, 'utf8'));
+  fs.writeFileSync(CHANNELS_FILE_TMP, `${JSON.stringify({ ...current, ...extra }, null, 2)}\n`, 'utf8');
+}
+function readChannelsJson() {
+  return JSON.parse(fs.readFileSync(CHANNELS_FILE_TMP, 'utf8'));
+}
+let pendingWaitValue = null;
+const rtPending = createQqBridgeRuntime({
+  log: () => {},
+  fetchImpl: pendingCapture,
+  readWaitValueImpl: async () => pendingWaitValue,
+  pollStepMs: 1,
+});
+
+writeChannelsJson({ bridgePendingReplies: [] });
+const enqFirst = await rtPending.enqueuePendingReplyOnce({ key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-a', baselineSeq: 10 });
+const enqDup = await rtPending.enqueuePendingReplyOnce({ key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-a', baselineSeq: 10 });
+check('待补发：登记成功', enqFirst === true, `first=${enqFirst}`);
+check('待补发：同 session 同 baseline 去重', enqDup === false, `dup=${enqDup}`);
+check('待补发：队列里只有一条', readChannelsJson().bridgePendingReplies.length === 1, `条数=${readChannelsJson().bridgePendingReplies.length}`);
+
+pendingWaitValue = { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 30, data: { message: { content: [{ type: 'text', text: '长任务做完啦，备份全部成功。' }] } } } }] } };
+await rtPending.runPendingReplyTick();
+check('待补发：tick 检测到新回复并简化发出', pendingSent.includes('长任务做完啦，备份全部成功。') === true, pendingSent.join('｜'));
+check('待补发：发出后从队列移除', readChannelsJson().bridgePendingReplies.length === 0, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
+
+// seq <= baseline 不补发。
+writeChannelsJson({ bridgePendingReplies: [{ key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-a', baselineSeq: 30, queuedAt: Date.now() }] });
+const sentBeforeStale = pendingSent.length;
+await rtPending.runPendingReplyTick();
+check('待补发：seq 不大于基线不补发', pendingSent.length === sentBeforeStale, `前后差=${pendingSent.length - sentBeforeStale}`);
+check('待补发：未完成保留在队列', readChannelsJson().bridgePendingReplies.length === 1, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
+
+// running=true 保留不发送。
+pendingWaitValue = { running: true, reason: 'timeout' };
+await rtPending.runPendingReplyTick();
+check('待补发：DSH 还在跑时保留且不发送', readChannelsJson().bridgePendingReplies.length === 1 ? (pendingSent.length === sentBeforeStale) : false, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
+
+// 网络抖动：查询失败保留，下轮重试。
+pendingWaitValue = null;
+const rtShaky = createQqBridgeRuntime({
+  log: () => {},
+  fetchImpl: pendingCapture,
+  readWaitValueImpl: async () => { throw new Error('The operation was aborted due to timeout'); },
+  pollStepMs: 1,
+});
+writeChannelsJson({ bridgePendingReplies: [{ key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-a', baselineSeq: 30, queuedAt: Date.now() }] });
+const sentBeforeShaky = pendingSent.length;
+await rtShaky.runPendingReplyTick();
+check('待补发：查询抖动时保留队列不误删', readChannelsJson().bridgePendingReplies.length === 1, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
+check('待补发：查询抖动时不误发消息', pendingSent.length === sentBeforeShaky, `前后差=${pendingSent.length - sentBeforeShaky}`);
+rtShaky.stop();
+
+// 60 分钟超期：发收尾提示并移除。
+pendingWaitValue = { running: true, reason: 'timeout' };
+writeChannelsJson({ bridgePendingReplies: [{ key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-old', baselineSeq: 10, queuedAt: Date.now() - PENDING_REPLY_MAX_AGE_MS - 60000 }] });
+await rtPending.runPendingReplyTick();
+check('待补发：超期发收尾提示', pendingSent.includes(PENDING_REPLY_GIVEUP_NOTICE) === true, pendingSent.join('｜'));
+check('待补发：超期后从队列移除', readChannelsJson().bridgePendingReplies.length === 0, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
+check('待补发：收尾文案为中文短句', PENDING_REPLY_GIVEUP_NOTICE.includes('忙完') === true, PENDING_REPLY_GIVEUP_NOTICE);
+
+// 队列上限 50。
+writeChannelsJson({ bridgePendingReplies: [] });
+for (let i = 0; i < 60; i += 1) {
+  await rtPending.enqueuePendingReplyOnce({ key: `private:${10000 + i}`, kind: 'private', targetId: String(10000 + i), sessionId: `sess-${i}`, baselineSeq: i });
+}
+check('待补发：队列上限 50（超出的丢最旧）', readChannelsJson().bridgePendingReplies.length === PENDING_REPLY_MAX, `条数=${readChannelsJson().bridgePendingReplies.length}`);
+rtPending.stop();
+
+// 静态接线断言。
+check('快速回复：主轮次用 quickReplyMs 窗口 + 基线调用 pollReply', qqBridgeSrc.includes('await pollReply(sessionId, sentAt, quickMs, baselineSeq)') === true, 'dispatchTurn 接线');
+check('快速回复：pollReply 支持 limitOverride 与基线过滤', qqBridgeSrc.includes('useSeqFilter') === true, 'seq 过滤路径存在');
+check('待补发：主轮次超窗登记 pending（不再发超时提示）', qqBridgeSrc.includes('enqueuePendingReply({ key, kind, targetId, sessionId, baselineSeq: reply.baselineSeq })') === true, '登记接线');
+check('待补发：后台 tick 定时器接线', qqBridgeSrc.includes('PENDING_REPLY_TICK_MS') === true, '间隔常量存在');
+check('待补发：直发后清理更旧 pending', qqBridgeSrc.includes('dropPendingRepliesBefore') === true, '防重复补发');
+check('设置端点：GET/POST 支持 quickReplyMs', clientApiSrc.includes('QQ_BRIDGE_QUICK_REPLY') === true, 'client-api 接线');
+check('设置页：快速回复秒数输入存在', clientSrc.includes('快速回复等待（秒）') === true, 'client.js 接线');
+check('设置页：quickReplyMs 保存接线', clientSrc.includes('quickReplyMs:') === true, 'client.js 保存字段');
 
 /* ── 收尾 ─────────────────────────────────────────────────────────────────── */
 

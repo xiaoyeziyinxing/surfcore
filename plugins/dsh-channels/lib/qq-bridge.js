@@ -88,6 +88,23 @@ export const REPLY_TIMEOUT_NOTICE = '这个任务还在跑，我先忙完再回�
  * 覆盖 session/wait 服务端长轮询 + 宿主繁忙余量。只在此处传参，不改 dispatch-service 默认值。
  */
 export const DSH_HTTP_TIMEOUT_MS = 60000;
+/**
+ * 快速回复等待窗口（2026-12-04）：投给 DSH 后只等这么久，拿到就照旧发；
+ * 没拿到就登记待补发，由后台 tick 在做完后简化发 QQ。短任务照旧秒回，长任务不挂连接。
+ * channels.json qqBridge.quickReplyMs 可配 5000~60000，越界回落默认。
+ */
+export const QUICK_REPLY_MS = 20000;
+export const QUICK_REPLY_MIN_MS = 5000;
+export const QUICK_REPLY_MAX_MS = 60000;
+/** 待补发后台 tick 间隔（落在 15~30 秒区间）。 */
+export const PENDING_REPLY_TICK_MS = 20000;
+/** 待补发队列上限（防膨胀，超出丢最旧的）。 */
+export const PENDING_REPLY_MAX = 50;
+/** 待补发超期（60 分钟）后发一句收尾并移除。 */
+export const PENDING_REPLY_MAX_AGE_MS = 60 * 60 * 1000;
+export const PENDING_REPLY_GIVEUP_NOTICE = '这个任务太久了，我先忙完再找你';
+/** 简化后没内容的兜底句（紫轩口吻，不堆语气词）。 */
+export const SIMPLIFY_FALLBACK = '搞定啦，细节在 DSH 里';
 /** 回复轮询步长（session/wait 每次最多 1 秒，这里再留一点余量）。 */
 export const POLL_STEP_MS = 2500;
 /** 完成判定的静默窗口：prompt 刚入队时别把「还没轮到」误判成「做完了」。 */
@@ -155,6 +172,8 @@ export function bridgeConfigDefaults() {
     mergeMaxWaitMs: MERGE_MAX_WAIT_MS,
     // 回复等待上限（2026-12-04）：默认 30 分钟，归一/夹界在 normalizeReplyTimeout。
     replyTimeoutMs: POLL_BUDGET_MS,
+    // 快速回复等待窗口（2026-12-04）：默认 20 秒，归一/夹界在 normalizeQuickReply。
+    quickReplyMs: QUICK_REPLY_MS,
   };
 }
 
@@ -237,6 +256,21 @@ export function normalizeReplyTimeout(raw) {
     else timeoutMs = Math.round(value);
   }
   return timeoutMs;
+}
+
+/**
+ * 归一「快速回复等待窗口」（2026-12-04）：channels.json qqBridge.quickReplyMs，
+ * 缺失/非数字/非法回落默认 20 秒；数字夹进 5~60 秒，四舍五入。
+ */
+export function normalizeQuickReply(raw) {
+  let ms = QUICK_REPLY_MS;
+  const value = Number(isPlainObject(raw) ? raw.quickReplyMs : raw);
+  if (Number.isFinite(value) === true) {
+    if (value < QUICK_REPLY_MIN_MS) ms = QUICK_REPLY_MIN_MS;
+    else if (value > QUICK_REPLY_MAX_MS) ms = QUICK_REPLY_MAX_MS;
+    else ms = Math.round(value);
+  }
+  return ms;
 }
 
 /**
@@ -378,6 +412,8 @@ export function readBridgeConfig() {
   out.mergeMaxWaitMs = merge.mergeMaxWaitMs;
   // 回复等待上限（2026-12-04）：单一归一入口，缺失/非法默认 30 分钟，夹到 1~60 分钟。
   out.replyTimeoutMs = normalizeReplyTimeout(raw);
+  // 快速回复等待窗口（2026-12-04）：单一归一入口，缺失/非法默认 20 秒，夹到 5~60 秒。
+  out.quickReplyMs = normalizeQuickReply(raw);
   return out;
 }
 
@@ -690,6 +726,55 @@ export function splitReply(text) {
   return chunks.filter((one) => one !== '');
 }
 
+/* ── 长任务补发的本地简化（纯文本，不另起 LLM 会话） ─────────────────────── */
+
+/**
+ * 把 DSH 长任务结果简化成 1~3 条 QQ 短句（每条 <=40 字，无 Markdown）。
+ * 纯本地处理：去代码块 / 工具痕迹 / Markdown 符号 / 反斜杠 / JSON 碎片，
+ * 按句切分后取最后的总结部分（长任务一般结论在末尾），压成短句。
+ * 空结果给兜底句。中文口吻，不堆语气词。
+ */
+export function simplifyForQQ(raw) {
+  let body = String(raw === undefined ? '' : raw);
+  // 去 fenced 代码块（含语言标记），整块丢掉。
+  body = body.replace(/```[\s\S]*?```/g, ' ');
+  // 去行内反引号包裹的代码片段。
+  body = body.replace(/`[^`]*`/g, ' ');
+  // 去 JSON / 工具调用碎片行（形如 {"tool":...} 或 assistant to=...）。
+  body = body.split('\n').filter((line) => {
+    const t = line.trim();
+    if (/^\{.*\}$/.test(t) === true) return false;
+    if (/^\[.*\]$/.test(t) === true) return false;
+    if (/^(assistant|tool|system)\s+(to|called|with|=)/i.test(t) === true) return false;
+    return true;
+  }).join('\n');
+  // 去 Markdown 符号：标题井号、加粗星号、列表横线、反斜杠、水平线。
+  body = body.replace(/^\s*#{1,6}\s*/gm, '');
+  body = body.replace(/\*\*|__/g, '');
+  body = body.replace(/^\s*[-*+]\s+/gm, '');
+  body = body.replace(/^\s*---+\s*$/gm, '');
+  body = body.replace(/\\/g, '');
+  // 按句切分（中英文句末标点），保留标点。
+  const sentences = body.split(/(?<=[。！？!?.;；\n])/).map((s) => s.trim()).filter((s) => s !== '');
+  if (sentences.length === 0) return [SIMPLIFY_FALLBACK];
+  // 取最后若干句做总结（最多覆盖 3 条、每句再压到 40 字内）。
+  const tail = sentences.slice(-3);
+  const out = [];
+  for (const sentence of tail) {
+    if (out.length >= 3) break;
+    const clean = sentence.replace(/\s+/g, ' ').trim();
+    if (clean === '') continue;
+    const pieces = clean.length <= 40 ? [clean] : splitReply(clean);
+    for (const piece of pieces) {
+      if (out.length >= 3) break;
+      const p = piece.trim();
+      if (p !== '') out.push(p);
+    }
+  }
+  if (out.length === 0) return [SIMPLIFY_FALLBACK];
+  return out;
+}
+
 /* ── 会话选择（给 whitelist key 一个稳定 DSH 会话） ────────────────────────── */
 
 function sessionCwdOf(item) {
@@ -777,6 +862,80 @@ function readConversations() {
   } catch {
     return {};
   }
+}
+
+/** 待补发队列（channels.json 顶层 bridgePendingReplies，数组；读不到给空）。 */
+function readPendingReplies() {
+  try {
+    const cfg = readChannels();
+    if (Array.isArray(cfg.bridgePendingReplies)) return cfg.bridgePendingReplies;
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+/** 写回待补发队列（只改这一个顶层字段，其余配置原样保留；上限 PENDING_REPLY_MAX）。 */
+function writePendingReplies(list) {
+  const arr = Array.isArray(list) ? list : [];
+  const trimmed = arr.length > PENDING_REPLY_MAX ? arr.slice(arr.length - PENDING_REPLY_MAX) : arr;
+  const current = readChannels();
+  return writeChannels({ ...current, bridgePendingReplies: trimmed });
+}
+
+/**
+ * 取 records 里 assistant/message 的最大 seq（登记 pending 时的基线）。
+ * 只认比它更新的 seq 才算新回复，避免把旧回复重发。records 倒序返回。
+ */
+function maxAssistantSeqFromRecords(records) {
+  const list = Array.isArray(records) ? records : [];
+  let best = -1;
+  for (const record of list) {
+    if (!isPlainObject(record)) continue;
+    const event = isPlainObject(record.event) ? record.event : null;
+    if (event === null) continue;
+    if (event.type !== 'assistant/message') continue;
+    const seq = Number(event.seq);
+    if (Number.isFinite(seq) === true) {
+      if (seq > best) best = seq;
+    }
+  }
+  return best;
+}
+
+/**
+ * 从 records 里取 seq > baseline 的最新一条 assistant/message 文本。
+ * 返回 { seq, text, found }；没有更新的回复就 found=false（不重发旧内容）。
+ */
+function latestAssistantFromRecords(records, baseline) {
+  const list = Array.isArray(records) ? records : [];
+  let bestSeq = -1;
+  let bestTexts = null;
+  for (const record of list) {
+    if (!isPlainObject(record)) continue;
+    const event = isPlainObject(record.event) ? record.event : null;
+    if (event === null) continue;
+    if (event.type !== 'assistant/message') continue;
+    const seq = Number(event.seq);
+    if (Number.isFinite(seq) === false) continue;
+    if (seq <= baseline) continue;
+    const data = isPlainObject(event.data) ? event.data : {};
+    const message = isPlainObject(data.message) ? data.message : null;
+    const content = message === null ? [] : (Array.isArray(message.content) ? message.content : []);
+    const texts = [];
+    for (const block of content) {
+      if (!isPlainObject(block)) continue;
+      if (block.type !== 'text') continue;
+      if (typeof block.text === 'string') texts.push(block.text);
+    }
+    if (texts.length === 0) continue;
+    if (seq > bestSeq) {
+      bestSeq = seq;
+      bestTexts = texts;
+    }
+  }
+  if (bestTexts === null) return { seq: -1, text: '', found: false };
+  return { seq: bestSeq, text: bestTexts.join('\n').trim(), found: true };
 }
 
 /**
@@ -1068,15 +1227,21 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
     }
   }
 
-  async function pollReply(sessionId, sentAt) {
+  async function pollReply(sessionId, sentAt, limitOverride, baselineSeqOverride) {
     let observedRunning = false;
     // 超时/abort 重试日志节流：同一轮最多记 3 次，避免每 2.5 秒刷屏。
     let timeoutRetryNotes = 0;
     // 回复等待上限（2026-12-04）：配置优先，兜底用常量；deadline 用生效值现算。
-    const limit = effectiveReplyTimeoutMs();
-    note(`[QQ桥] pollReply 等待上限 ${limit} 毫秒`);
+    // limitOverride（2026-12-04 补）：主轮次传快速回复窗口；不传=读配置（主动开口/联想保持原样）。
+    const limit = Number.isFinite(limitOverride) === true ? limitOverride : effectiveReplyTimeoutMs();
+    // baselineSeqOverride（2026-12-04 补）：主轮次传「投 prompt 前窗口里最大的 assistant seq」，
+    // 有它就只认比它新的回复（seq 过滤取代 SETTLE_MS 的安定门，短任务不再被 20 秒安定窗拖慢）；
+    // 不传或 <0 = 老路径（summarizeRecords + SETTLE_MS，主动开口/联想行为完全不变）。
+    const useSeqFilter = Number.isFinite(baselineSeqOverride) === true ? baselineSeqOverride >= 0 : false;
+    note(`[QQ桥] pollReply 等待上限 ${limit} 毫秒${useSeqFilter ? `（seq> ${baselineSeqOverride} 过滤）` : ''}`);
     const deadline = Date.now() + limit;
     let lastRunning = false;
+    let lastValue = null;
     while (Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, replyStepMs));
       let value = null;
@@ -1098,24 +1263,32 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
         }
         throw error;
       }
+      lastValue = value;
       const st = stateOfWait(value);
       lastRunning = st.running === true;
       if (lastRunning) {
         observedRunning = true;
         continue;
       }
-      if (observedRunning !== true) {
-        if (Date.now() - sentAt < SETTLE_MS) continue;
-      }
       const reason = String(isPlainObject(value) ? (value.reason === undefined ? '' : value.reason) : '');
       if (reason === 'input-required') {
         return { text: '', waitState: 'input-required' };
+      }
+      if (useSeqFilter === true) {
+        // seq 过滤路径：只认本轮 prompt 之后产生的 assistant/message，别的轮次旧回复绝不重发。
+        const hit = latestAssistantFromRecords(recordsOf(value), baselineSeqOverride);
+        if (hit.found !== true) continue;
+        return { text: hit.text, waitState: 'idle', baselineSeq: hit.seq };
+      }
+      if (observedRunning !== true) {
+        if (Date.now() - sentAt < SETTLE_MS) continue;
       }
       const summary = summarizeRecords(recordsOf(value));
       if (summary === '') continue;
       return { text: summary, waitState: 'idle' };
     }
-    return { text: '', waitState: lastRunning ? 'poll-timeout-running' : 'poll-timeout-empty' };
+    const baselineSeq = lastValue === null ? -1 : maxAssistantSeqFromRecords(recordsOf(lastValue));
+    return { text: '', waitState: lastRunning ? 'poll-timeout-running' : 'poll-timeout-empty', baselineSeq };
   }
 
   /** OneBot HTTP 发送（分条已由调用方做好；群聊带 at 段）。 */
@@ -1316,6 +1489,163 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
     if (saved.ok !== true) note(`[QQ桥] 会话状态写盘失败（${key}）：${String(saved.error === undefined ? '' : saved.error)}`);
   }
 
+  /* ── 待补发队列（2026-12-04）：快速窗口没拿到 → 登记；后台 tick 做完简化发 QQ ── */
+
+  /**
+   * 登记一条待补发。去重：同一 sessionId + baselineSeq 已存在就不重复登记
+   * （防快速窗口与上一条 pending 撞车时重复补发）。上限由 writePendingReplies 裁剪。
+   */
+  async function enqueuePendingReply({ key, kind, targetId, sessionId, baselineSeq }) {
+    const list = readPendingReplies();
+    const sid = String(sessionId === undefined ? '' : sessionId);
+    const base = numOr0(baselineSeq);
+    for (const item of list) {
+      if (!isPlainObject(item)) continue;
+      if (String(item.sessionId === undefined ? '' : item.sessionId) !== sid) continue;
+      if (numOr0(item.baselineSeq) !== base) continue;
+      return false;
+    }
+    list.push({ key, kind, targetId, sessionId: sid, baselineSeq: base, queuedAt: Date.now() });
+    const saved = writePendingReplies(list);
+    if (saved.ok !== true) {
+      note(`[QQ桥] 待补发登记写盘失败：${String(saved.error === undefined ? '' : saved.error).slice(0, 120)}`);
+      return false;
+    }
+    return true;
+  }
+
+  /** 主轮次成功发过回复后，把该会话里 baseline 更旧的 pending 清掉（旧回复已被覆盖，留着只会重发）。 */
+  function dropPendingRepliesBefore(sessionId, minKeepSeq) {
+    const list = readPendingReplies();
+    const sid = String(sessionId === undefined ? '' : sessionId);
+    const kept = list.filter((item) => {
+      if (!isPlainObject(item)) return false;
+      if (String(item.sessionId === undefined ? '' : item.sessionId) !== sid) return true;
+      return numOr0(item.baselineSeq) >= numOr0(minKeepSeq);
+    });
+    if (kept.length === list.length) return 0;
+    const saved = writePendingReplies(kept);
+    if (saved.ok !== true) return 0;
+    return list.length - kept.length;
+  }
+
+  /** 发送一组简化短句（逐条 sendReply，一条失败就停，返回是否至少发出一条）。 */
+  async function sendSimplifiedReply(kind, targetId, chunks) {
+    let sentAny = false;
+    for (const chunk of chunks) {
+      try {
+        const sent = await sendReply(kind, targetId, chunk);
+        if (sent === true) sentAny = true;
+      } catch (error) {
+        note(`[QQ桥] 待补发发送失败（${kind}:${targetId}）：${shortError(error).slice(0, 120)}`);
+        return sentAny;
+      }
+    }
+    return sentAny;
+  }
+
+  /**
+   * 后台补发 tick（默认 20 秒一轮；start() 起 setInterval，冒烟可直调）。
+   * 遍历 pending：
+   *   · 超 60 分钟没结果 → 发一句收尾并移除（防无限堆积）；
+   *   · 该 key 正忙（新一轮正在处理）→ 跳过留到下轮；
+   *   · session/wait 查询失败（网络抖动）→ 保留，节流记日志，下轮重试；
+   *   · running=false 且有 seq > baseline 的 assistant → 简化后主动发 QQ，成功即移除；
+   *   · 发送失败 → 保留，下轮重试（节流日志防刷屏）。
+   */
+  let pendingReplyRunning = false;
+  let pendingTickNoteBudget = 0;
+  async function runPendingReplyTick() {
+    if (pendingReplyRunning) return null;
+    const list = readPendingReplies();
+    if (list.length === 0) return null;
+    pendingReplyRunning = true;
+    pendingTickNoteBudget = 2;
+    try {
+      const now = Date.now();
+      const kept = [];
+      let changed = false;
+      for (const item of list) {
+        if (!isPlainObject(item)) {
+          changed = true;
+          continue;
+        }
+        const sid = String(item.sessionId === undefined ? '' : item.sessionId);
+        const kind = String(item.kind === undefined ? 'private' : item.kind);
+        const targetId = String(item.targetId === undefined ? '' : item.targetId);
+        const key = String(item.key === undefined ? `${kind}:${targetId}` : item.key);
+        const queuedAt = numOr0(item.queuedAt);
+        const baseline = numOr0(item.baselineSeq);
+        // ① 超期：发一句收尾并移除。
+        if (queuedAt > 0) {
+          if (now - queuedAt > PENDING_REPLY_MAX_AGE_MS) {
+            try {
+              await sendReply(kind, targetId, PENDING_REPLY_GIVEUP_NOTICE);
+            } catch (error) {
+              note(`[QQ桥] 待补发超期收尾发送失败（${key}，忽略）：${shortError(error).slice(0, 120)}`);
+            }
+            note(`[QQ桥] ${key} 待补发超过 ${Math.round(PENDING_REPLY_MAX_AGE_MS / 60000)} 分钟没结果，发收尾提示并移除`);
+            changed = true;
+            continue;
+          }
+        }
+        // ② 该 key 正在处理新一轮：跳过（下轮再看），避免和新轮次抢同一会话的发送时机。
+        if (busy.has(key) === true) {
+          kept.push(item);
+          continue;
+        }
+        // ③ 查 session/wait。
+        let value = null;
+        try {
+          value = waitValueSource === null ? await readWaitValue(sid) : await waitValueSource(sid);
+        } catch (error) {
+          if (pendingTickNoteBudget > 0) {
+            pendingTickNoteBudget -= 1;
+            note(`[QQ桥] 待补发查询失败（${key}，保留下轮重试）：${shortError(error).slice(0, 120)}`);
+          }
+          kept.push(item);
+          continue;
+        }
+        const st = stateOfWait(value);
+        const running = st.running === true;
+        if (running === true) {
+          kept.push(item);
+          continue;
+        }
+        // ④ 只认比基线新的 assistant 回复。
+        const hit = latestAssistantFromRecords(recordsOf(value), baseline);
+        if (hit.found !== true) {
+          kept.push(item);
+          continue;
+        }
+        // ⑤ 简化成 1~3 条短句主动发 QQ。
+        const chunks = simplifyForQQ(hit.text);
+        const sentAny = await sendSimplifiedReply(kind, targetId, chunks);
+        if (sentAny !== true) {
+          if (pendingTickNoteBudget > 0) {
+            pendingTickNoteBudget -= 1;
+            note(`[QQ桥] 待补发发送没成功（${key}），保留队列下轮重试`);
+          }
+          kept.push(item);
+          continue;
+        }
+        rememberTurn(key, { lastReplyAt: Date.now() });
+        note(`[QQ桥] ${key} 长任务完成，已简化补发（seq ${hit.seq} > baseline ${baseline}，${chunks.length} 条），pending 移除`);
+        changed = true;
+      }
+      if (changed === true) {
+        const saved = writePendingReplies(kept);
+        if (saved.ok !== true) note(`[QQ桥] 待补发队列写盘失败：${String(saved.error === undefined ? '' : saved.error).slice(0, 120)}`);
+      }
+      return { checked: list.length, kept: kept.length };
+    } catch (error) {
+      note(`[QQ桥] 待补发 tick 异常（忽略）：${shortError(error).slice(0, 160)}`);
+      return null;
+    } finally {
+      pendingReplyRunning = false;
+    }
+  }
+
   /* ── 主动开口（2026-12-04）：判定在 lib/qq-proactive.js，这里只做生成/发送接线 ── */
 
   /**
@@ -1512,32 +1842,53 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
       const { sessionId } = await ensureSessionForKey(key);
       const prompt = await composePrompt(key, incoming);
       const api = await ensureDsh();
+      // 基线（2026-12-04）：投 prompt 前先记窗口里最大的 assistant seq；
+      // 之后 pollReply 只认比它新的回复（seq 过滤取代 SETTLE_MS 安定门，短任务不再被拖 20 秒）。
+      // 读不到（网络抖动）就给 -1，pollReply 回落老路径，行为不变只是稍慢。
+      let baselineSeq = -1;
+      try {
+        const preValue = waitValueSource === null ? await readWaitValue(sessionId) : await waitValueSource(sessionId);
+        baselineSeq = maxAssistantSeqFromRecords(recordsOf(preValue));
+      } catch (error) {
+        note(`[QQ桥] ${key} 基线读取失败（回落安定门路径）：${shortError(error).slice(0, 120)}`);
+        baselineSeq = -1;
+      }
       const response = await api.callUnary('session/prompt', { sessionId, mode: 'queue', content: [{ type: 'text', text: prompt }] });
       const value = unwrap(response, 'session/prompt');
       const accepted = isPlainObject(value) ? value.accepted : true;
       if (accepted === false) throw new Error('session/prompt 被拒绝（会话可能刚发过请求）');
       turnKeys.add(key);
       state.turns += 1;
-      const reply = await pollReply(sessionId, sentAt);
+      // 快速回复窗口（2026-12-04）：只等 quickReplyMs（默认 20 秒）。拿到就照旧立即发；
+      // 没拿到不抛错不发超时提示，登记待补发，由后台 tick 在 DSH 做完后简化发 QQ。
+      const quickMs = readBridgeConfig().quickReplyMs;
+      const reply = await pollReply(sessionId, sentAt, quickMs, baselineSeq);
       if (reply.waitState === 'input-required') {
         await sendReply(kind, targetId, '这一步需要你确认，我在 DSH 里等你点头，先不继续。');
         return { waitState: reply.waitState };
       }
       if (reply.text === '') {
+        const quickTimedOut = reply.waitState === 'poll-timeout-running' ? true : (reply.waitState === 'poll-timeout-empty' ? true : false);
+        if (quickTimedOut === true) {
+          const enqueued = await enqueuePendingReply({ key, kind, targetId, sessionId, baselineSeq: reply.baselineSeq });
+          if (enqueued === true) {
+            note(`[QQ桥] ${key} 快速窗口 ${quickMs}ms 没拿到回复，已登记待补发（baseline seq ${reply.baselineSeq}），做完后台主动发`);
+          } else {
+            note(`[QQ桥] ${key} 快速窗口没拿到回复，待补发已登记过（去重），等后台 tick`);
+          }
+          return { waitState: reply.waitState, pending: enqueued };
+        }
         note(`[QQ桥] ${key} 本轮没拿到回复（${reply.waitState}），不回复空消息`);
         setState({ lastError: `轮询超时：${reply.waitState}` });
-        // 等满上限才发一句短提示（同一会话同一轮只发一次）；非超时的空回复不惊扰。
-        let noticeSent = false;
-        if (reply.waitState === 'poll-timeout-running') {
-          noticeSent = await sendTimeoutNoticeOnce(key, kind, targetId, reply.waitState);
-        }
-        if (reply.waitState === 'poll-timeout-empty') {
-          noticeSent = await sendTimeoutNoticeOnce(key, kind, targetId, reply.waitState);
-        }
-        return { waitState: reply.waitState, noticeSent };
+        return { waitState: reply.waitState };
       }
       const sent = await sendReply(kind, targetId, reply.text);
       rememberTurn(key, { lastReplyAt: Date.now() });
+      // seq 过滤路径知道这轮回复的 seq：把该会话里更旧的 pending 清掉（它们的回复已被覆盖）。
+      if (Number.isFinite(reply.baselineSeq) === true) {
+        const dropped = dropPendingRepliesBefore(sessionId, reply.baselineSeq);
+        if (dropped > 0) note(`[QQ桥] ${key} 主轮次已直发（seq ${reply.baselineSeq}），顺手清掉 ${dropped} 条更旧的待补发`);
+      }
       if (sent === true) recallSeed = incoming;
       // 情绪联动（autoEmotionFromText → recordEmotion；失败不拦）。
       try {
@@ -1750,8 +2101,14 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
       proactiveTimerRef.timer = setInterval(() => { void runProactiveTick(); }, PROACTIVE_TICK_MS);
       if (typeof proactiveTimerRef.timer.unref === 'function') proactiveTimerRef.timer.unref();
     }
+    // 待补发后台 tick（2026-12-04）：DSH 做完长任务后主动发 QQ；没 pending 时秒回，零成本。
+    if (pendingTimerRef.timer === null) {
+      pendingTimerRef.timer = setInterval(() => { void runPendingReplyTick(); }, PENDING_REPLY_TICK_MS);
+      if (typeof pendingTimerRef.timer.unref === 'function') pendingTimerRef.timer.unref();
+    }
     const proactiveCfg = readProactiveConfig();
     note('[QQ桥] bridge-lite 已启动（精简版：白名单 + at 唤醒 + 记忆/情绪联动）');
+    note(`[QQ桥] 快速回复窗口 ${readBridgeConfig().quickReplyMs}ms；超窗登记待补发，后台每 ${Math.round(PENDING_REPLY_TICK_MS / 1000)} 秒查一次，做完简化发 QQ`);
     note(proactiveCfg.enabled === true
       ? `[主动开口] 已开启（静默 ${proactiveCfg.idleHours} 小时后触发，冷却 ${proactiveCfg.cooldownHours} 小时，每日上限 ${proactiveCfg.maxPerDay} 次，安静时段 ${proactiveCfg.quietStart}–${proactiveCfg.quietEnd}）`
       : '[主动开口] 未开启（设置页「主动开口」打开后生效）');
@@ -1760,6 +2117,8 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
 
   const pollTimerRef = { timer: null };
   const proactiveTimerRef = { timer: null };
+  /** 待补发后台 tick 定时器（2026-12-04）：PENDING_REPLY_TICK_MS 一轮；stop() 清掉。 */
+  const pendingTimerRef = { timer: null };
 
   function stop() {
     if (pollTimerRef.timer !== null) {
@@ -1769,6 +2128,10 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
     if (proactiveTimerRef.timer !== null) {
       clearInterval(proactiveTimerRef.timer);
       proactiveTimerRef.timer = null;
+    }
+    if (pendingTimerRef.timer !== null) {
+      clearInterval(pendingTimerRef.timer);
+      pendingTimerRef.timer = null;
     }
     if (bot.client) {
       try { bot.client.close(1000, 'bridge-stop'); } catch { /* 忽略 */ }
@@ -1857,6 +2220,13 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
     /** 聊天中联想：状态视图。 */
     chatRecallStatus: () => chatRecall.status(),
     /**
+     * 待补发后台 tick（2026-12-04）：冒烟/调试直调；线上由 start() 的 setInterval 每 20 秒跑一次。
+     * 快速窗口没拿到回复的会话在这里等 DSH 做完、简化后主动发 QQ。
+     */
+    runPendingReplyTick,
+    /** 待补发登记（2026-12-04）：冒烟/调试直调（线上只有快速窗口超时的轮次才会调）。 */
+    enqueuePendingReplyOnce: enqueuePendingReply,
+    /**
      * 语音优先测试入口（POST /qq-proactive action:voice-test）：只跑 TTS 合成，
      * 返回成功/失败与文件是否存在，不真发 QQ 消息。不写 streak（手动测试不该让桥停用语音）。
      */
@@ -1919,7 +2289,9 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
         mergeWindowMs: mc.mergeWindowMs,
         mergeMaxWaitMs: mc.mergeMaxWaitMs,
         replyTimeoutMs: mc.replyTimeoutMs,
+        quickReplyMs: mc.quickReplyMs,
         pendingCount: mergeQueue.size(),
+        pendingReplies: readPendingReplies().length,
         proactive: proactive.status(),
         voiceReply: {
           enabled: readBridgeConfig().voiceReplyEnabled === true,
@@ -1960,7 +2332,9 @@ export function bridgeStatusView() {
     mergeWindowMs: cfg.mergeWindowMs,
     mergeMaxWaitMs: cfg.mergeMaxWaitMs,
     replyTimeoutMs: cfg.replyTimeoutMs,
+    quickReplyMs: cfg.quickReplyMs,
     pendingCount: 0,
+    pendingReplies: readPendingReplies().length,
   };
 }
 
@@ -1981,6 +2355,8 @@ export default {
   normalizeWhitelist,
   normalizeMergeConfig,
   normalizeReplyTimeout,
+  normalizeQuickReply,
+  simplifyForQQ,
   createMergeQueue,
   migrateAccessTokenIfMissing,
   bridgeConfigDefaults,
@@ -1988,4 +2364,11 @@ export default {
   REPLY_TIMEOUT_NOTICE,
   REPLY_TIMEOUT_MIN_MS,
   REPLY_TIMEOUT_MAX_MS,
+  QUICK_REPLY_MS,
+  QUICK_REPLY_MIN_MS,
+  QUICK_REPLY_MAX_MS,
+  PENDING_REPLY_MAX,
+  PENDING_REPLY_MAX_AGE_MS,
+  PENDING_REPLY_GIVEUP_NOTICE,
+  SIMPLIFY_FALLBACK,
 };

@@ -1571,6 +1571,8 @@ export function createChannelsApiHandler(guards) {
           mergeMaxWaitMs: cfg.mergeMaxWaitMs,
           // 回复等待上限（2026-12-04）：回显当前生效毫秒数（1~60 分钟），设置页填分钟。
           replyTimeoutMs: cfg.replyTimeoutMs,
+          // 快速回复等待窗口（2026-12-04）：回显当前生效毫秒数（5~60 秒），设置页填秒。
+          quickReplyMs: cfg.quickReplyMs,
           pendingCount: status.pendingCount === undefined ? 0 : status.pendingCount,
           sessions: status.sessions,
           proactive: readProactiveConfig(),
@@ -1669,8 +1671,17 @@ export function createChannelsApiHandler(guards) {
         }
         patch.replyTimeoutMs = n;
       }
+      // 快速回复等待窗口（2026-12-04）：毫秒数；范围夹到 5~60 秒交给 readBridgeConfig。
+      if (bodyObj.quickReplyMs !== undefined) {
+        const n = Number(bodyObj.quickReplyMs);
+        if (Number.isFinite(n) === false) {
+          json(res, 400, { ok: false, code: 'QQ_BRIDGE_QUICK_REPLY', error: 'quickReplyMs 必须是数字', hint: '传 5000~60000 的毫秒数（设置页填秒，保存时自动换算）' });
+          return;
+        }
+        patch.quickReplyMs = n;
+      }
       if (Object.keys(patch).length === 0) {
-        json(res, 400, { ok: false, code: 'QQ_BRIDGE_NOTHING', error: '没有可保存的字段', hint: '可写：enabled（布尔）、wsUrl / httpUrl / owner（字符串）、whitelist（数组或逗号分隔字符串）、proactive（对象）、voiceReplyEnabled / voiceReplyKeepText（布尔）、voiceReplyMaxChars / mergeWindowMs / mergeMaxWaitMs（数字）；accessToken 走 set-token' });
+        json(res, 400, { ok: false, code: 'QQ_BRIDGE_NOTHING', error: '没有可保存的字段', hint: '可写：enabled（布尔）、wsUrl / httpUrl / owner（字符串）、whitelist（数组或逗号分隔字符串）、proactive（对象）、voiceReplyEnabled / voiceReplyKeepText（布尔）、voiceReplyMaxChars / mergeWindowMs / mergeMaxWaitMs / replyTimeoutMs / quickReplyMs（数字）；accessToken 走 set-token' });
         return;
       }
       try {
@@ -1693,6 +1704,7 @@ export function createChannelsApiHandler(guards) {
         if (touchesVoice === true) noteText = `${noteText}；语音优先改动即时生效（桥每条回复现读配置，无需重启）`;
         if (touchesMerge === true) noteText = `${noteText}；合并等待改动即时生效（桥有待合并消息时每轮现读配置，无需重启）`;
         if (Object.prototype.hasOwnProperty.call(patch, 'replyTimeoutMs') === true) noteText = `${noteText}；回复等待上限改动即时生效（桥每次轮询现读配置，无需重启）`;
+        if (Object.prototype.hasOwnProperty.call(patch, 'quickReplyMs') === true) noteText = `${noteText}；快速回复窗口改动即时生效（桥每次轮询现读配置，无需重启）`;
         json(res, 200, {
           ok: true,
           config: {
@@ -1714,6 +1726,7 @@ export function createChannelsApiHandler(guards) {
               maxWaitMs: after.mergeMaxWaitMs,
             },
             replyTimeoutMs: after.replyTimeoutMs,
+            quickReplyMs: after.quickReplyMs,
           },
           note: noteText,
         });
