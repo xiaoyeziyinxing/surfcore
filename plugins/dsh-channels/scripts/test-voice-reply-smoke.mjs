@@ -4,13 +4,14 @@
  *
  * 覆盖（全部离线：fetchImpl 注入 TTS 与 OneBot 两个假端点，不碰真实 8765 / 3000 / channels.json）：
  *   1. 开关关 → 纯文字（现状行为：零 TTS 调用、零语音段）
- *   2. 开关开 + TTS 成功 + keepText=true → 先语音后文字（顺序钉死）；语音段 file 是真实存在的 wav 路径
+ *   2. 开关开 + TTS 成功 + 显式 keepText=true → 先语音后文字（顺序钉死；旧对照行为，保留）；语音段 file 是真实存在的 wav 路径
  *   2b. keepText=false → 只发语音一条，文字不再发
+ *   2c. keepText 键缺省（json 里没写）→ 默认 false，语音成功只发语音（2026-12-04 互斥反转）
  *   3. 文本超长（> min(voiceReplyMaxChars, voice.maxChars)）→ 纯文字（门禁先拦，不算失败）
  *   4. TTS 失败 → 降级纯文字，streak +1
  *   4b. 连续 3 次 TTS 失败 → 本轮停用语音（streak 锁：第 4 次不再调 TTS，文字照发）
  *   5. TTS 成功但 OneBot 拒收语音 → 降级纯文字，streak +1；成功一条后 streak 清零
- *   6. 配置缺失/非法 → 默认关、默认 80、默认 keepText=true，不崩
+ *   6. 配置缺失/非法 → 默认关、默认 80、默认 keepText=false（互斥），不崩
  *   6b. effectiveVoiceMaxChars：min(voiceReplyMaxChars, voice.maxChars)
  *   7. voiceTest（voice-test 端点的运行时入口）：TTS 通 → ok+文件存在；TTS 断 → ok:false + code
  *   8. qq-voice.js：synthesize 路径/null 口径 + 结构化 code + 无 && / || / ?? 残留
@@ -109,7 +110,8 @@ function baseConfig(over) {
       whitelist: [],
       voiceReplyEnabled: o.voiceReplyEnabled === true,
       voiceReplyMaxChars: o.voiceReplyMaxChars === undefined ? 80 : o.voiceReplyMaxChars,
-      voiceReplyKeepText: o.voiceReplyKeepText === undefined ? true : o.voiceReplyKeepText,
+      // keepText 不给就整个键不写进 json（JSON.stringify 丢 undefined）→ 真正测「缺省」路径。
+      voiceReplyKeepText: o.voiceReplyKeepText,
     },
   };
 }
@@ -215,7 +217,7 @@ writeConfig(baseConfig({}));
 const cfgDefaults = readBridgeConfig();
 check('配置：缺字段默认关（voiceReplyEnabled=false）', cfgDefaults.voiceReplyEnabled === false, `enabled=${cfgDefaults.voiceReplyEnabled}`);
 check('配置：缺字段默认 80（voiceReplyMaxChars）', cfgDefaults.voiceReplyMaxChars === 80, `maxChars=${cfgDefaults.voiceReplyMaxChars}`);
-check('配置：缺字段默认 keepText=true', cfgDefaults.voiceReplyKeepText === true, `keepText=${cfgDefaults.voiceReplyKeepText}`);
+check('配置：缺字段默认 keepText=false（互斥：有语音不发文字）', cfgDefaults.voiceReplyKeepText === false, `keepText=${cfgDefaults.voiceReplyKeepText}`);
 
 writeConfig(baseConfig({ voiceReplyMaxChars: 'abc' }));
 check('配置：非法字数回落 80', readBridgeConfig().voiceReplyMaxChars === 80, `maxChars=${readBridgeConfig().voiceReplyMaxChars}`);
@@ -243,7 +245,7 @@ check('开关关：零语音段', callsOf(callsA, 'record').length === 0, `recor
 check('开关关：文字 1 条照发', callsOf(callsA, 'text').length === 1, `text=${callsOf(callsA, 'text').length}`);
 check('开关关：streak 保持 0', rtA.voiceStatus().failStreak === 0, JSON.stringify(rtA.voiceStatus()));
 
-/* ── 2. 开关开 + TTS 成功 + keepText=true → 先语音后文字 ──────────────────── */
+/* ── 2. 开关开 + TTS 成功 + 显式 keepText=true → 先语音后文字（旧对照行为，保留）──────── */
 
 writeConfig(baseConfig({ voiceReplyEnabled: true, voiceReplyKeepText: true }));
 const callsB = [];
@@ -266,6 +268,15 @@ const rtB2 = createQqBridgeRuntime({ log: () => {}, fetchImpl: makeFetchImpl(cal
 await rtB2.sendReply('private', '10001', '只发语音的场合。');
 check('keepText=false：只有 语音 一段（tts→record，无文字）', callsB2.map((c) => c.kind).join(',') === 'tts,record', callsB2.map((c) => c.kind).join(','));
 
+/* ── 2c. keepText 键缺省（json 里没写）→ 默认 false，语音成功只发语音（互斥反转）───────── */
+
+writeConfig(baseConfig({ voiceReplyEnabled: true }));
+const callsB3 = [];
+const rtB3 = createQqBridgeRuntime({ log: () => {}, fetchImpl: makeFetchImpl(callsB3) });
+await rtB3.sendReply('private', '10001', '默认就不带文字啦。');
+check('缺 keepText 键：默认反转 → 只有 语音 一段（tts→record，无文字）', callsB3.map((c) => c.kind).join(',') === 'tts,record', callsB3.map((c) => c.kind).join(','));
+check('缺 keepText 键：voiceStatus 回显 keepText=false', rtB3.voiceStatus().keepText === false, JSON.stringify(rtB3.voiceStatus()));
+
 /* ── 3. 文本超长 → 纯文字（门禁先拦，不算失败）────────────────────────────── */
 
 writeConfig(baseConfig({ voiceReplyEnabled: true, voiceReplyKeepText: true, voiceReplyMaxChars: 80 }));
@@ -281,9 +292,9 @@ check('超长：零语音段', callsOf(callsC, 'record').length === 0, `record=$
 check('超长：文字分条 ≤3 条', callsOf(callsC, 'text').length >= 1 && callsOf(callsC, 'text').length <= 3, `text=${callsOf(callsC, 'text').length}`);
 check('超长：streak 保持 0（门禁跳过不算失败）', rtC.voiceStatus().failStreak === 0, String(rtC.voiceStatus().failStreak));
 
-/* ── 4. TTS 失败 → 降级纯文字 + streak；连续 3 次 → 锁 ────────────────────── */
+/* ── 4. TTS 失败 → 降级纯文字 + streak；连续 3 次 → 锁（keepText 缺省也照降级）────────── */
 
-writeConfig(baseConfig({ voiceReplyEnabled: true, voiceReplyKeepText: true }));
+writeConfig(baseConfig({ voiceReplyEnabled: true }));
 const callsD = [];
 const rtD = createQqBridgeRuntime({ log: () => {}, fetchImpl: makeFetchImpl(callsD, { ttsFail: true }) });
 await rtD.sendReply('private', '10001', '这句合成会失败一。');
@@ -303,7 +314,7 @@ check('锁后：状态带停用说明（失败可见）', rtD.voiceStatus().note
 
 /* ── 5. OneBot 拒收语音 → 降级 + streak；成功一条清零 ─────────────────────── */
 
-writeConfig(baseConfig({ voiceReplyEnabled: true, voiceReplyKeepText: true }));
+writeConfig(baseConfig({ voiceReplyEnabled: true }));
 const callsE = [];
 const rtE = createQqBridgeRuntime({ log: () => {}, fetchImpl: makeFetchImpl(callsE, { rejectVoice: true }) });
 await rtE.sendReply('private', '10001', '网关不支持语音的时候。');
@@ -311,7 +322,7 @@ check('OneBot 拒收：TTS 调过 1 次', callsOf(callsE, 'tts').length === 1, `
 check('OneBot 拒收：降级发出文字', callsOf(callsE, 'text').length === 1, `text=${callsOf(callsE, 'text').length}`);
 check('OneBot 拒收：streak=1', rtE.voiceStatus().failStreak === 1, String(rtE.voiceStatus().failStreak));
 
-writeConfig(baseConfig({ voiceReplyEnabled: true, voiceReplyKeepText: true }));
+writeConfig(baseConfig({ voiceReplyEnabled: true }));
 const callsF = [];
 const rtF = createQqBridgeRuntime({ log: () => {}, fetchImpl: makeFetchImpl(callsF, { rejectVoice: true }) });
 await rtF.sendReply('private', '10001', '拒收一。');
@@ -380,6 +391,8 @@ check('qq-voice.js：无 && / || / ?? 残留（注释除外）', qqVoiceOps.leng
 const qqBridgeSrc = read(path.join(PLUGIN_ROOT, 'lib', 'qq-bridge.js'));
 const bridgeOps = findLogicalOps(stripComments(qqBridgeSrc));
 check('qq-bridge.js：无 && / || / ?? 残留（注释除外）', bridgeOps.length === 0, bridgeOps.slice(0, 5).join('；'));
+check('qq-bridge.js：keepText 默认 false（互斥口径）', qqBridgeSrc.includes('voiceReplyKeepText: false') === true, 'bridgeConfigDefaults');
+check('qq-bridge.js：keepText 判定 === true（缺省不跟文字）', qqBridgeSrc.includes('out.keepText = cfg.voiceReplyKeepText === true') === true, 'trySendVoiceReply');
 check('qq-bridge.js：三条出站路径统一走 sendReply 出口', qqBridgeSrc.includes('const ok = await sendReply(kind, targetId, text);') === true && qqBridgeSrc.includes('sendChatRecall'), 'sendProactive / sendChatRecall 都调 sendReply');
 check('qq-bridge.js：语音优先门禁在 sendReply 层', qqBridgeSrc.includes('trySendVoiceReply(kind, targetId, chunks.join(') === true, 'sendReply → trySendVoiceReply');
 check('qq-bridge.js：voiceFetchImpl 注入覆盖 TTS 与 OneBot', qqBridgeSrc.split('voiceFetchImpl === null ? fetch : voiceFetchImpl').length >= 3, 'synthesize / onebotSend / onebotSendVoice 三处');
@@ -395,6 +408,7 @@ const clientSrc = read(path.join(PLUGIN_ROOT, 'lib', 'client.js'));
 check('client.js：设置页有「语音优先回复」开关', clientSrc.includes('label: "语音优先回复"') === true, 'ProactiveCard');
 check('client.js：设置页有「超过多少字仍发文字」输入', clientSrc.includes('超过多少字仍发文字') === true, '数字输入');
 check('client.js：设置页有「同时发文字版」开关', clientSrc.includes('同时发文字版') === true, 'keepText');
+check('client.js：keepText 开关文案带默认关（互斥口径）', clientSrc.includes('语音成功时同时发文字版（默认关）') === true, 'label');
 check('client.js：设置页有 TTS 通路测试按钮', clientSrc.includes('测一次 TTS 通路') === true, 'voice-test 按钮');
 check('client.js：保存走现有 config 保存逻辑（action:set）', clientSrc.includes('action: "set"') === true, 'saveVoiceReply 复用 /qq-bridge set');
 check('client.js：UI 无英文双引号文案（中文文案用「」）', clientSrc.includes('“语音优先回复”') === false && clientSrc.includes('“测一次') === false, '中文引号口径');
@@ -404,7 +418,7 @@ check('voice.js：synthesize 支持 fetchImpl 注入（向后兼容）', voiceSr
 
 /* ── 收尾 ─────────────────────────────────────────────────────────────────── */
 
-for (const rt of [rtA, rtB, rtB2, rtC, rtD, rtE, rtF, rtG, rtH, rtI, rtJ]) {
+for (const rt of [rtA, rtB, rtB2, rtB3, rtC, rtD, rtE, rtF, rtG, rtH, rtI, rtJ]) {
   rt.stop();
 }
 try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { /* 临时目录清不掉不影响结论 */ }

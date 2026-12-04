@@ -1641,7 +1641,7 @@ window.__ModuleLoader__.load({
           h(Check, { checked: voiceEnabled === true, onChange: (e) => { setVoiceEnabled(e.target.checked); void saveVoiceReply(e.target.checked); } })));
         rows.push(h(Field, { label: "超过多少字仍发文字", hint: "回复超过这个字数就只发文字（长内容语音体验差）；默认 80，范围 10~600" },
           h("input", { className: "cqw-input", type: "number", min: "10", max: "600", step: "10", value: voiceMaxChars, onChange: (e) => setVoiceMaxChars(e.target.value) })));
-        rows.push(h(Field, { label: "同时发文字版", hint: "语音发出后是否把文字也发一遍，方便对照；默认开" },
+        rows.push(h(Field, { label: "语音成功时同时发文字版（默认关）", hint: "默认关：语音发出去就不再发文字（互斥）；语音失败时永远只发文字；想要对照再打开，保存语音设置后生效" },
           h(Check, { checked: voiceKeepText === true, onChange: (e) => setVoiceKeepText(e.target.checked) })));
         rows.push(h("div", { style: { display: "flex", gap: "8px", marginTop: "8px" } },
           h(Btn, { onClick: () => { void saveVoiceReply(undefined); }, disabled: busy === "voice" }, busy === "voice" ? "保存中…" : "保存语音设置"),

@@ -130,9 +130,10 @@ export function bridgeConfigDefaults() {
     owner: '1427162657',
     whitelist: [],
     // 语音优先回复（2026-12-04）：默认全关/保守值；TTS 端点等语音通道配置在 voice 段，这里不重复存。
+    // keepText 默认 false（2026-12-04 互斥口径）：语音发成功就只发语音，不再跟文字版；要对照在设置页手动开。
     voiceReplyEnabled: false,
     voiceReplyMaxChars: 80,
-    voiceReplyKeepText: true,
+    voiceReplyKeepText: false,
     // 多条消息合并窗口（2026-12-04）：静默窗口 + 硬上限，毫秒；归一/夹界在 readBridgeConfig。
     mergeWindowMs: MERGE_WINDOW_MS,
     mergeMaxWaitMs: MERGE_MAX_WAIT_MS,
@@ -326,6 +327,7 @@ export function readBridgeConfig() {
   }
   out.whitelist = normalizeWhitelist(raw.whitelist);
   // 语音优先（2026-12-04）：布尔严格判型；字数必须是有界正数（10~600，防手滑填 0/负数/超大）。
+  // keepText 缺省回落 false（互斥：有语音不发文字）；json 里显式写 true 的原样保留（尊重已存配置）。
   if (raw.voiceReplyEnabled === true) out.voiceReplyEnabled = true;
   if (raw.voiceReplyEnabled === false) out.voiceReplyEnabled = false;
   if (raw.voiceReplyKeepText === false) out.voiceReplyKeepText = false;
@@ -1145,7 +1147,8 @@ export function createQqBridgeRuntime({ log, fetchImpl } = {}) {
         return out;
       }
       out.attempted = true;
-      out.keepText = cfg.voiceReplyKeepText !== false;
+      // keepText 只有显式 true 才带文字版；缺省/写 false 都是「语音成功就不发文字」（互斥默认）。
+      out.keepText = cfg.voiceReplyKeepText === true;
       const synth = await synthesizeDetail({ text: body, voiceCfg, fetchImpl: voiceFetchImpl });
       if (synth.ok !== true) {
         bumpVoiceFailStreak(`TTS 合成失败（${synth.code}）：${synth.error.slice(0, 120)}`);
@@ -1195,10 +1198,11 @@ export function createQqBridgeRuntime({ log, fetchImpl } = {}) {
   }
 
   /**
-   * 发送回复（2026-12-04 语音优先出口）：
-   *   1. 门禁通过 → 先 TTS 合成，成功则整段话作为一条语音发出（先语音后文字）；
-   *      voiceReplyKeepText=false 且语音发成功 → 文字不再发，到此为止。
-   *   2. 其余情况（没试 / 失败 / keepText 开）→ 原文字分条路径（行为与改造前一致）。
+   * 发送回复（2026-12-04 语音优先出口；keepText 默认反转为互斥）：
+   *   1. 门禁通过 → 先 TTS 合成，成功则整段话作为一条语音发出；
+   *      keepText=false（默认）→ 文字不再发，到此为止（有语音就不发文字）。
+   *   2. keepText=true（设置页显式开的对照模式）或语音没发成（没试/合成失败/发送失败）→
+   *      原文字分条路径（行为与改造前一致）。
    */
   async function sendReply(kind, targetId, text) {
     const chunks = splitReply(text);
