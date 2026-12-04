@@ -302,7 +302,9 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
 
   /**
    * 全局派发是否生效：enabled 且 work 段至少指定了会话或工作区之一。
-   * 生效时所有通道共用这一份绑定（优先级高于通道绑定）。
+   * 2026-12-04 视频绑定扩展后，全局降级为兜底：只有通道没配自己的绑定
+   * （工作区/会话都空）才回落到它——多平台可以同时各绑各的（B站绑 A、
+   * 抖音绑 B，互不覆盖）。
    * chat 段（对话工作区）不参与这个判定——聊天会话归属与派发互不影响。
    */
   function globalActive() {
@@ -314,13 +316,52 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
     return false;
   }
 
+  /** 读通道「自己的」绑定（socialV2.channelBindings[渠道]，数据主权在
+   *  channels.json 顶层 bindings 的对应通道段）。没有有效段、或三项关键字段
+   *  （workspacePath / workspaceId / sessionId）全空 → 返回 null，表示该通道
+   *  没有单独绑定，上层回落全局兜底。 */
+  function channelOwnBinding(channel) {
+    let cfg = null;
+    try { cfg = readCfg(); } catch { return null; }
+    if (!cfg) return null;
+    if (typeof cfg !== 'object') return null;
+    const social = cfg.socialV2;
+    if (!social) return null;
+    if (typeof social !== 'object') return null;
+    const all = social.channelBindings;
+    if (!all) return null;
+    if (typeof all !== 'object') return null;
+    const raw = all[channel];
+    if (!raw) return null;
+    if (typeof raw !== 'object') return null;
+    const workspacePath = str(raw.workspacePath);
+    const workspaceId = str(raw.workspaceId);
+    const sessionId = str(raw.sessionId);
+    const hasOwn = workspacePath !== '' ? true : (workspaceId !== '' ? true : (sessionId !== ''));
+    if (hasOwn !== true) return null;
+    return {
+      workspacePath,
+      workspaceId,
+      sessionId,
+      sessionReuse: str(raw.sessionReuse),
+      dispatchEnabled: raw.dispatchEnabled === true,
+      agentPreset: str(raw.agentPreset),
+      isGlobal: false,
+    };
+  }
+
   /**
-   * 读某通道生效的绑定：
-   *   1. 全局绑定生效（enabled 且有会话/工作区）→ 用全局绑定，dispatchEnabled 恒为 true；
-   *   2. 否则用该通道自己的绑定（向后兼容）。
+   * 读某通道生效的绑定（2026-12-04 视频绑定扩展：通道优先，全局兜底）：
+   *   1. 通道自己配了绑定（工作区/会话任一非空）→ 用它（isGlobal=false）；
+   *      QQ / B站 / 抖音 各存各的，同时绑定互不干扰；
+   *   2. 否则全局绑定生效（enabled 且有会话/工作区）→ 用全局 work 段，
+   *      dispatchEnabled 恒为 true（isGlobal=true）；
+   *   3. 都没有 → 空绑定。
    * isGlobal 标记告诉 persistBinding 回写时写到哪一份。
    */
   function readBinding(channel) {
+    const own = channelOwnBinding(channel);
+    if (own !== null) return own;
     if (globalActive()) {
       const g = readGlobalBinding();
       return {
@@ -333,33 +374,17 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
         isGlobal: true,
       };
     }
-    const empty = { workspacePath: '', workspaceId: '', sessionId: '', sessionReuse: '', dispatchEnabled: false, agentPreset: '', isGlobal: false };
-    let cfg = null;
-    try { cfg = readCfg(); } catch { return empty; }
-    if (!cfg || typeof cfg !== 'object') return empty;
-    const social = cfg.socialV2;
-    if (!social || typeof social !== 'object') return empty;
-    const all = social.channelBindings;
-    if (!all || typeof all !== 'object') return empty;
-    const raw = all[channel];
-    if (!raw || typeof raw !== 'object') return empty;
-    return {
-      workspacePath: str(raw.workspacePath),
-      workspaceId: str(raw.workspaceId),
-      sessionId: str(raw.sessionId),
-      sessionReuse: str(raw.sessionReuse),
-      dispatchEnabled: raw.dispatchEnabled === true,
-      agentPreset: str(raw.agentPreset),
-      isGlobal: false,
-    };
+    return { workspacePath: '', workspaceId: '', sessionId: '', sessionReuse: '', dispatchEnabled: false, agentPreset: '', isGlobal: false };
   }
 
-  /** 回写绑定：全局生效时写回全局绑定的 work 段（dispatch-service 侧 writeCfg
-   *  只把 target='global' 的 patch 并进 work 段，chat 段原样保留），否则写回该通道自己的绑定。
-   *  writeCfg 由 dispatch-service 注入，target 是 'global' 或通道名。 */
+  /** 回写绑定（2026-12-04 视频绑定扩展：目标跟随生效绑定）：通道自己配了绑定
+   *  （或全局也没配）→ 写回该通道自己的绑定；回落全局时写回全局绑定的 work 段
+   *  （dispatch-service 侧 writeCfg 只把 target='global' 的 patch 并进 work 段，
+   *  chat 段原样保留）。writeCfg 由 dispatch-service 注入，target 是 'global' 或通道名。 */
   function persistBinding(channel, patch) {
     try {
-      const target = globalActive() ? 'global' : channel;
+      const own = channelOwnBinding(channel);
+      const target = (own === null ? (globalActive() ? 'global' : channel) : channel);
       writeCfg(target, patch);
     } catch (error) {
       note(`${channelLabel(channel)} 绑定写回配置失败：${shortError(error)}`);

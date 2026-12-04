@@ -668,7 +668,7 @@ window.__ModuleLoader__.load({
       };
 
       const rows = [];
-      rows.push(h("p", null, "全局绑定分两个角色：对话工作区（日常聊天会话住的地方）和工作工作区（工作工作区：与记忆 work 域配套，派发长任务的归属目录）。顶部开关一起控制，两个区块各自独立保存；全局绑定的优先级高于各通道页签里的单独绑定。"));
+      rows.push(h("p", null, "全局绑定分两个角色：对话工作区（日常聊天会话住的地方）和工作工作区（工作工作区：与记忆 work 域配套，派发长任务的归属目录）。顶部开关一起控制，两个区块各自独立保存；全局绑定是兜底：哪个通道在页签里单独绑定了工作区/会话，就按它自己的来，没单独绑定的通道才回落到这里的工作工作区。"));
       if (status === "loading") {
         rows.push(h("div", { className: "cqw-hint", style: { marginTop: "6px" } }, "读取派发配置中…"));
       }
@@ -821,7 +821,7 @@ window.__ModuleLoader__.load({
       const switchOn = binding.dispatchEnabled;
       const badge = status === "ready" ? (switchOn ? "开" : "关") : "不可用";
       const rows = [];
-      rows.push(h("p", null, "长任务（超过 40 字，或含帮我 / 整理 / 研究 / 实现 / 修复这类任务词）不再占用当前对话。开着时，" + label + " 里发来的这类话会甩给绑定的 DSH 会话独立执行，每 60 秒盯一次，完成后回报；正常聊天不受影响。如果总览页的全局绑定开着，则以全局绑定（工作工作区）为准，这里的单独绑定不生效。"));
+      rows.push(h("p", null, "长任务（超过 40 字，或含帮我 / 整理 / 研究 / 实现 / 修复这类任务词）不再占用当前对话。开着时，" + label + " 里发来的这类话会甩给绑定的 DSH 会话独立执行，每 60 秒盯一次，完成后回报；正常聊天不受影响。这里的绑定优先生效；没配（工作区、会话都空着）才回落到总览页的全局绑定（工作工作区）。三个通道各绑各的，可以同时用不同工作区。"));
       if (status === "loading") {
         rows.push(h("div", { className: "cqw-hint", style: { marginTop: "6px" } }, "读取派发配置中…"));
       }
@@ -2435,6 +2435,7 @@ window.__ModuleLoader__.load({
               h(Btn, { kind: "primary", onClick: save, disabled: busy === "save" }, busy === "save" ? "保存中…" : "保存")),
             globalMsg),
           h(ProactiveCard),
+          h(DispatchCard, { channel: "qq", scope: "channel" }),
           h("div", { style: { height: "1px" } })) : h("p", null, "配置读取中…");
       } else if (tab === "bili") {
         body = form ? h("div", null,
@@ -2456,6 +2457,7 @@ window.__ModuleLoader__.load({
               h(Btn, { kind: "primary", onClick: save, disabled: busy === "save" }, busy === "save" ? "保存中…" : "保存")),
             globalMsg),
           h(BiliSchedulerCard),
+          h(DispatchCard, { channel: "bili", scope: "channel" }),
           h("div", { style: { height: "1px" } })) : h("p", null, "配置读取中…");
       } else if (tab === "douyin") {
         body = form ? h("div", null,
@@ -2500,6 +2502,7 @@ window.__ModuleLoader__.load({
               h(Btn, { onClick: runDoctor, disabled: busy === "doctor" }, "浏览器检查（自检）")),
             globalMsg),
           h(DouyinBehaviorCard),
+          h(DispatchCard, { channel: "douyin", scope: "channel" }),
           h("div", { style: { height: "1px" } })) : h("p", null, "配置读取中…");
       } else if (tab === "env") {
         body = h("div", null,

@@ -13,7 +13,11 @@
  *      60s 防雪崩窗口内（候选在跑不可复用时）也不重复 create；
  *   7. 路径归一：C:\紫轩 与 C:/紫轩/ 视为同一目录（qq-bridge pickSession 侧）；
  *      busy（running=true）的候选不复用；
- *   8. normalizeBindings 的 sessionReuse 归一（缺省 reuse / 显式 always-new 保留）。
+ *   8. normalizeBindings 的 sessionReuse 归一（缺省 reuse / 显式 always-new 保留）；
+ *   9~14. 视频绑定扩展（2026-12-04）：多平台同时绑定（bili/douyin 各用各的工作区、
+ *      create 的 cwd 强制传绑定路径）、未绑定通道回落 global.work（复用回写也跟随
+ *      生效绑定写到 global.work）、同通道连续派发复用同一会话、通道绑定会话失效按
+ *      cwd 最近活跃复用、通道自有绑定优先于全局（readBinding 的 isGlobal 标记）。
  *
  * mock api（不连 DSH）：session/list / session/state / session/create /
  * workspace/* 全部内存假实现；绝不碰真实 channels.json（env 先行 + 动态 import）。
@@ -250,6 +254,98 @@ const hit7d = pickSession(bridgeItems, { sessionId: 'b-old', chatWorkspacePath: 
 check('7d. 显式 sessionId 仍最优先（L690-695 逻辑保留）', hit7d.sessionId === 'b-old', `got ${hit7d.sessionId}`);
 const hit7e = pickSession(bridgeItems, { chatWorkspacePath: 'C:/no-such' });
 check('7e. cwd 不匹配 → null（上层走 create）', hit7e === null);
+
+/* ── 9. 多平台同时绑定：bili 与 douyin 各用各的工作区（2026-12-04 视频绑定扩展） */
+cfg.socialV2.channelBindings.qq = {};
+cfg.socialV2.channelBindings.bili = { workspacePath: 'C:/ws-bili', dispatchEnabled: true };
+cfg.socialV2.channelBindings.douyin = { workspacePath: 'C:/ws-douyin', dispatchEnabled: true };
+cfg.socialV2.globalBinding = { enabled: false, chat: {}, work: {} };
+setItems([
+  { sessionId: 's-bili-1', cwd: 'C:/ws-bili', updatedAt: 100, running: false },
+  { sessionId: 's-douyin-1', cwd: 'C:/ws-douyin', updatedAt: 100, running: false },
+]);
+createdSessions = 0;
+createPayloads.length = 0;
+const sid9b = await dispatcher.ensureSession('bili');
+const sid9d = await dispatcher.ensureSession('douyin');
+check('9a. bili 复用自己工作区的会话', sid9b === 's-bili-1', `got ${sid9b}`);
+check('9b. douyin 复用自己工作区的会话', sid9d === 's-douyin-1', `got ${sid9d}`);
+check('9c. 两个通道互不串目录（不 create）', createdSessions === 0, `created=${createdSessions}`);
+const nineBiliOwn = cfg.socialV2.channelBindings.bili.sessionId === 's-bili-1';
+const nineDouyinOwn = cfg.socialV2.channelBindings.douyin.sessionId === 's-douyin-1';
+check('9d. 复用结果各自回写进各自通道绑定', (nineBiliOwn === true) ? nineDouyinOwn : false, `bili=${cfg.socialV2.channelBindings.bili.sessionId} douyin=${cfg.socialV2.channelBindings.douyin.sessionId}`);
+
+/* ── 10. 多平台同时新建：两个通道 create 的 cwd 各自强制传绑定路径 ─────────── */
+cfg.socialV2.channelBindings.bili = { workspacePath: 'C:/ws-bili2', dispatchEnabled: true };
+cfg.socialV2.channelBindings.douyin = { workspacePath: 'C:/ws-douyin2', dispatchEnabled: true };
+setItems([]);
+createdSessions = 0;
+createPayloads.length = 0;
+await dispatcher.ensureSession('bili');
+await dispatcher.ensureSession('douyin');
+const cwds10 = createPayloads.map((p) => pathKeyOf(String(p.cwd === undefined ? '' : p.cwd)));
+const hasBili2 = cwds10.indexOf(pathKeyOf('C:/ws-bili2')) >= 0;
+const hasDouyin2 = cwds10.indexOf(pathKeyOf('C:/ws-douyin2')) >= 0;
+check('10. 两通道同时新建：cwd 各自落到自己的绑定目录', (cwds10.length === 2) ? ((hasBili2 === true) ? hasDouyin2 : false) : false, `cwds=${cwds10.join(' | ')}`);
+
+/* ── 11. 全局兜底：douyin 未绑定 → 回落 global.work；已绑定通道不受影响 ─────── */
+cfg.socialV2.channelBindings.bili = { workspacePath: 'C:/ws-bili', dispatchEnabled: true };
+cfg.socialV2.channelBindings.douyin = {};
+cfg.socialV2.globalBinding = { enabled: true, chat: {}, work: { workspacePath: 'C:/ws-global', sessionId: 's-global-1' } };
+setItems([
+  { sessionId: 's-global-1', cwd: 'C:/ws-global', updatedAt: 50, running: false },
+  { sessionId: 's-bili-1', cwd: 'C:/ws-bili', updatedAt: 100, running: false },
+]);
+createdSessions = 0;
+createPayloads.length = 0;
+const sid11 = await dispatcher.ensureSession('douyin');
+check('11a. 未绑定通道回落 global.work 的绑定会话', sid11 === 's-global-1', `got ${sid11}`);
+const sid11b = await dispatcher.ensureSession('bili');
+check('11b. 已绑定通道不受全局兜底影响（仍是自己的会话）', sid11b === 's-bili-1', `got ${sid11b}`);
+const dyWritten = cfg.socialV2.channelBindings.douyin.sessionId;
+const dyClean = (dyWritten === undefined) ? true : (dyWritten === '');
+const elevenC = (cfg.socialV2.globalBinding.work.sessionId === 's-global-1') ? dyClean : false;
+check('11c. 复用回写跟随生效绑定（写 global.work，不写未绑定通道）', elevenC, `work=${cfg.socialV2.globalBinding.work.sessionId} douyin=${dyWritten === undefined ? '（空）' : dyWritten}`);
+
+/* ── 12. 同一通道连续两次派发 → 复用同一会话 ──────────────────────────────── */
+cfg.socialV2.channelBindings.douyin = { workspacePath: 'C:/ws-douyin', dispatchEnabled: true };
+cfg.socialV2.channelBindings.bili = {};
+cfg.socialV2.globalBinding = { enabled: false, chat: {}, work: {} };
+setItems([
+  { sessionId: 's-dy-a', cwd: 'C:/ws-douyin', updatedAt: 100, running: false },
+]);
+createdSessions = 0;
+createPayloads.length = 0;
+const first12 = await dispatcher.ensureSession('douyin');
+const second12 = await dispatcher.ensureSession('douyin');
+const twelveOk = (first12 === 's-dy-a') ? ((second12 === first12) ? (createdSessions === 0) : false) : false;
+check('12. 同通道连续两次派发复用同一会话（不新建）', twelveOk, `1st=${first12} 2nd=${second12} created=${createdSessions}`);
+
+/* ── 13. 通道绑定会话失效 → 按 cwd 找最近活跃复用（B站通道）────────────────── */
+cfg.socialV2.channelBindings.bili = { workspacePath: 'C:/ws-bili', sessionId: 's-dead-bili', dispatchEnabled: true };
+setItems([
+  { sessionId: 's-bili-old', cwd: 'C:/ws-bili', updatedAt: 100, running: false },
+  { sessionId: 's-bili-new', cwd: 'C:/ws-bili', updatedAt: 900, running: false },
+  { sessionId: 's-busy-bili', cwd: 'C:/ws-bili', updatedAt: 950, running: true },
+]);
+createdSessions = 0;
+createPayloads.length = 0;
+const sid13 = await dispatcher.ensureSession('bili');
+const thirteenOk = (sid13 === 's-bili-new') ? (createdSessions === 0) : false;
+check('13. B站绑定会话失效 → 复用该 cwd 最近活跃会话（busy 跳过）', thirteenOk, `got ${sid13} created=${createdSessions}`);
+
+/* ── 14. 优先级：通道自有绑定存在时全局不覆盖（readBinding 直读）────────────── */
+cfg.socialV2.channelBindings.bili = { workspacePath: 'C:/ws-bili', dispatchEnabled: true };
+cfg.socialV2.channelBindings.douyin = {};
+cfg.socialV2.globalBinding = { enabled: true, chat: {}, work: { workspacePath: 'C:/ws-global' } };
+const rb14 = dispatcher.readBinding('bili');
+const rb14PathOk = pathKeyOf(rb14.workspacePath) === pathKeyOf('C:/ws-bili');
+const fourteenOk = (rb14PathOk === true) ? (rb14.isGlobal === false) : false;
+check('14. 通道自有绑定优先于全局（isGlobal=false）', fourteenOk, `path=${rb14.workspacePath} isGlobal=${rb14.isGlobal}`);
+const rb14b = dispatcher.readBinding('douyin');
+const rb14bPathOk = pathKeyOf(rb14b.workspacePath) === pathKeyOf('C:/ws-global');
+const fourteenBOk = (rb14bPathOk === true) ? (rb14b.isGlobal === true) : false;
+check('14b. 未绑定通道回落全局（isGlobal=true）', fourteenBOk, `path=${rb14b.workspacePath} isGlobal=${rb14b.isGlobal}`);
 
 /* ── 汇总 ─────────────────────────────────────────────────────────────────── */
 const passed = RESULTS.filter((r) => r.ok === true).length;
