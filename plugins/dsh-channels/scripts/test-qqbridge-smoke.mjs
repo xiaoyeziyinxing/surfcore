@@ -115,7 +115,7 @@ fs.writeFileSync(SURF_CONFIG_TMP, `${JSON.stringify({
 /* ── 动态 import（env 已定型）────────────────────────────────────────────── */
 
 const modUrl = (rel) => pathToFileURL(path.join(PLUGIN_ROOT, rel)).href;
-const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS } = await import(modUrl('lib/qq-bridge.js'));
+const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS, DSH_HTTP_TIMEOUT_MS } = await import(modUrl('lib/qq-bridge.js'));
 const { createChannelsApiHandler } = await import(modUrl('lib/client-api.js'));
 const { maskSecret } = await import(modUrl('lib/store.js'));
 
@@ -388,6 +388,98 @@ let noticeTextMatches = false;
 if (noticeTextOk === true) noticeTextMatches = sentTexts[0] === REPLY_TIMEOUT_NOTICE;
 check('超时提示：文案为中文短提示', noticeTextMatches, `文案=${sentTexts[0]}`);
 rtNotice.stop();
+
+/* ── 10. 底层 HTTP 超时修复（2026-12-04）─────────────────────────────────
+ *   ① ensureDsh 创建 client 显式传 timeoutMs=60000（两处分支都传）；
+ *   ② pollReply 遇 timeout/abort 错误 continue 重试，最终拿到回复；
+ *   ③ session-not-found 仍 throw；④ 未知错误仍 throw。
+ * ------------------------------------------------------------------------- */
+
+check('HTTP 超时：DSH_HTTP_TIMEOUT_MS 常量为 60000', DSH_HTTP_TIMEOUT_MS === 60000, `常量=${DSH_HTTP_TIMEOUT_MS}`);
+const timeoutPassCount = qqBridgeSrc.split('timeoutMs: DSH_HTTP_TIMEOUT_MS').length - 1;
+check('HTTP 超时：ensureDsh 两处 client 创建都传 timeoutMs（首次+漂移重建）', timeoutPassCount === 2, `出现次数=${timeoutPassCount}`);
+const retryBranchHasRegex = qqBridgeSrc.includes('/timeout|aborted|abort|ECONNRESET|network/i.test(message)');
+const retryBranchHasNote = qqBridgeSrc.includes('忽略重试');
+let retryBranchOk = false;
+if (retryBranchHasRegex === true) retryBranchOk = retryBranchHasNote;
+check('HTTP 超时：pollReply 超时重试分支存在（continue + 正则）', retryBranchOk, '静态钉住重试分支');
+check('HTTP 超时：重试日志有节流（最多 3 次）', qqBridgeSrc.includes('timeoutRetryNotes < 3') === true, '节流上限 3');
+
+// ② 第一次抛 timeout、第二次给正常回复 → continue 重试后拿到文本，不 throw。
+const retryLogs = [];
+let retryCalls = 0;
+const recoveryRecord = { event: { type: 'assistant/message', seq: 7, data: { message: { content: [{ type: 'text', text: '长任务终于做完了' }] } } } };
+const rtRetry = createQqBridgeRuntime({
+  log: (m) => retryLogs.push(String(m)),
+  readReplyTimeoutMs: () => 1800000,
+  readWaitValueImpl: async () => {
+    retryCalls += 1;
+    if (retryCalls === 1) throw new Error('The operation was aborted due to timeout');
+    return { running: false, reason: 'idle', output: { records: [recoveryRecord] } };
+  },
+  pollStepMs: 1,
+});
+let retryResult = null;
+let retryThrew = false;
+try { retryResult = await rtRetry.pollReplyOnce('private:10001', Date.now() - 30000); } catch (error) {
+  retryThrew = true;
+}
+check('HTTP 超时：pollReply 遇 timeout 不 throw', retryThrew === false, `threw=${retryThrew}`);
+let retryTextOk = false;
+if (retryResult !== null) retryTextOk = retryResult.text === '长任务终于做完了';
+check('HTTP 超时：continue 重试后拿到回复文本', retryTextOk, retryResult === null ? 'null' : `text=${retryResult.text}`);
+check('HTTP 超时：确实重试过（readWaitValue 被调用 2 次）', retryCalls === 2, `调用次数=${retryCalls}`);
+check('HTTP 超时：重试日志记了一句（节流可见）', retryLogs.some((m) => m.includes('忽略重试')), retryLogs.filter((m) => m.includes('忽略重试')).join('；'));
+rtRetry.stop();
+
+// 节流：连续 5 次 timeout 后恢复 → 只记 3 次重试日志，之后仍继续重试拿到回复。
+const throttleLogs = [];
+let throttleCalls = 0;
+const throttleRecord = { event: { type: 'assistant/message', seq: 9, data: { message: { content: [{ type: 'text', text: '抖动后恢复' }] } } } };
+const rtThrottle = createQqBridgeRuntime({
+  log: (m) => throttleLogs.push(String(m)),
+  readReplyTimeoutMs: () => 1800000,
+  readWaitValueImpl: async () => {
+    throttleCalls += 1;
+    if (throttleCalls <= 5) throw new Error('The operation was aborted due to timeout');
+    return { running: false, reason: 'idle', output: { records: [throttleRecord] } };
+  },
+  pollStepMs: 1,
+});
+const throttleResult = await rtThrottle.pollReplyOnce('private:10001', Date.now() - 30000);
+const throttleNoteCount = throttleLogs.filter((m) => m.includes('忽略重试')).length;
+check('HTTP 超时：重试日志节流最多 3 次', throttleNoteCount === 3, `日志条数=${throttleNoteCount}`);
+check('HTTP 超时：连续 5 次超时仍重试到第 6 次拿到回复', throttleCalls === 6, `调用次数=${throttleCalls}`);
+check('HTTP 超时：节流不挡最终结果（text=抖动后恢复）', throttleResult.text === '抖动后恢复', `text=${throttleResult.text}`);
+rtThrottle.stop();
+
+// ③ session-not-found 仍 throw。
+const rtNotFound = createQqBridgeRuntime({
+  log: () => {},
+  readReplyTimeoutMs: () => 1800000,
+  readWaitValueImpl: async () => { throw new Error('session/not-found: unknown session'); },
+  pollStepMs: 1,
+});
+let notFoundMsg = '';
+try { await rtNotFound.pollReplyOnce('private:10001', Date.now() - 30000); } catch (error) {
+  notFoundMsg = String(error.message ? error.message : error);
+}
+check('HTTP 超时：session-not-found 仍 throw（会话已消失）', notFoundMsg.includes('会话已消失'), `错误=${notFoundMsg}`);
+rtNotFound.stop();
+
+// ④ 未知错误仍 throw（不放宽到吞掉真错误）。
+const rtUnknown = createQqBridgeRuntime({
+  log: () => {},
+  readReplyTimeoutMs: () => 1800000,
+  readWaitValueImpl: async () => { throw new Error('permission denied: bad scope'); },
+  pollStepMs: 1,
+});
+let unknownMsg = '';
+try { await rtUnknown.pollReplyOnce('private:10001', Date.now() - 30000); } catch (error) {
+  unknownMsg = String(error.message ? error.message : error);
+}
+check('HTTP 超时：未知错误仍 throw（不吞真错误）', unknownMsg.includes('permission denied'), `错误=${unknownMsg}`);
+rtUnknown.stop();
 
 /* ── 收尾 ─────────────────────────────────────────────────────────────────── */
 

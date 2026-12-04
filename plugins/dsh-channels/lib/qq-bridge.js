@@ -81,6 +81,13 @@ export const REPLY_TIMEOUT_MIN_MS = 60 * 1000;
 export const REPLY_TIMEOUT_MAX_MS = 60 * 60 * 1000;
 /** 等满上限仍没回复时给 QQ 的一句短提示。 */
 export const REPLY_TIMEOUT_NOTICE = '这个任务还在跑，我先忙完再回你';
+/**
+ * 宿主 HTTP 单次调用超时（2026-12-04）：createDshClient 默认仅 10000 毫秒，
+ * 长任务期间宿主忙，session/wait 这次 RPC 很容易超过 10 秒直接 abort，
+ * 整轮被 throw 掉、QQ 永远收不到回复。这里显式放宽到 60000 毫秒，
+ * 覆盖 session/wait 服务端长轮询 + 宿主繁忙余量。只在此处传参，不改 dispatch-service 默认值。
+ */
+export const DSH_HTTP_TIMEOUT_MS = 60000;
 /** 回复轮询步长（session/wait 每次最多 1 秒，这里再留一点余量）。 */
 export const POLL_STEP_MS = 2500;
 /** 完成判定的静默窗口：prompt 刚入队时别把「还没轮到」误判成「做完了」。 */
@@ -854,12 +861,12 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
     const base = await discoverDshBaseUrl();
     if (!base) throw new Error('未发现正在运行的 DSH（回环探测为空），无法完成宿主调用');
     if (dsh === null) {
-      dsh = createDshClient({ baseUrl: base });
+      dsh = createDshClient({ baseUrl: base, timeoutMs: DSH_HTTP_TIMEOUT_MS });
       dshBase = base;
       return dsh;
     }
     if (dshBase !== base) {
-      dsh = createDshClient({ baseUrl: base });
+      dsh = createDshClient({ baseUrl: base, timeoutMs: DSH_HTTP_TIMEOUT_MS });
       dshBase = base;
     }
     return dsh;
@@ -1063,6 +1070,8 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
 
   async function pollReply(sessionId, sentAt) {
     let observedRunning = false;
+    // 超时/abort 重试日志节流：同一轮最多记 3 次，避免每 2.5 秒刷屏。
+    let timeoutRetryNotes = 0;
     // 回复等待上限（2026-12-04）：配置优先，兜底用常量；deadline 用生效值现算。
     const limit = effectiveReplyTimeoutMs();
     note(`[QQ桥] pollReply 等待上限 ${limit} 毫秒`);
@@ -1077,6 +1086,15 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
         const message = shortError(error);
         if (/not.?found|session\/not-found|unknown session|no such session/i.test(message)) {
           throw new Error('会话已消失（可能被归档或删除），无法取得回复');
+        }
+        // 超时/abort/网络抖动：不整轮 throw，continue 让 while 重新 readWaitValue。
+        // 否则底层单次 HTTP 10 秒 abort 会直接打断长任务等待，QQ 永远收不到回复。
+        if (/timeout|aborted|abort|ECONNRESET|network/i.test(message)) {
+          if (timeoutRetryNotes < 3) {
+            timeoutRetryNotes += 1;
+            note(`[QQ桥] pollReply 等待时遇到网络抖动（第 ${timeoutRetryNotes} 次，忽略重试）：${message.slice(0, 120)}`);
+          }
+          continue;
         }
         throw error;
       }

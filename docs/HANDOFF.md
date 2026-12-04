@@ -5,6 +5,22 @@
 
 ---
 
+## 快照：2026-12-04 22:06（**长任务做完 QQ 不回复真根因：底层 HTTP 10 秒超时**：代码/测试/文档齐，**未重启**）
+### 一句话
+昨天加的 30 分钟只是外层 deadline，底层 `session/wait` 单次 HTTP 默认 10 秒就 abort 并 throw 整轮，根本等不到；这次把 QQ 桥 client 超时调到 60 秒，且遇超时/网络抖动改 continue 重试而不再 throw。
+### 改了什么
+- `plugins/dsh-channels/lib/qq-bridge.js`：新增常量 `DSH_HTTP_TIMEOUT_MS=60000`；`ensureDsh()` 两处 `createDshClient` 都传 `timeoutMs`（未改 dispatch-service 默认值）；`pollReply` catch 里 `/timeout|aborted|abort|ECONNRESET|network/i` 命中 → 记节流日志（同轮最多 3 次）后 continue 重试；session-not-found / 未知错误仍 throw。
+- `plugins/dsh-channels/scripts/test-qqbridge-smoke.mjs`：新增组 10（16 条断言）。
+- 备份 `.bak-waittimeout`（2 文件）；case：`docs/cases/2026-12-04-长任务QQ不回复真根因HTTP10秒超时.md`（含七步逻辑+交接块）；PITFALLS #180。
+### 验证
+- `node --check` 两文件 exit=0；qq-bridge smoke 104/104；九套回归全绿：proactive 148/148 · chat-recall 120/120 · voice-reply 79/79 · bootstrap ALL PASS · selfcontained 51/51 · session-reuse 35/35 · dispatch-card 101/101 · dispatch-engine ALL PASS；新行无 `&&/||/??`；未跑 no-ops-check/fix-ops；凭据未回显。
+### 未验证 / 下一步
+- **未重启**：主人按规矩自行重启 DSH 加载新 qq-bridge。重启后长任务期间宿主繁忙不再因单次 HTTP 10 秒 abort 丢整轮，QQ 应能收到完成回复。
+### 回滚
+- 两份 `.bak-waittimeout` 覆盖还原。
+
+---
+
 ## 快照：2026-12-04 20:54（**B站/抖音长任务派发触发点接线**：代码/测试/文档齐，**未重启**）
 ### 一句话
 视频线 inbound 文本经 behavior-runtime 的 dispatchGate 先过长任务判定 + 去重，命中就转派发到通道绑定会话、跳过本体回复；失败/关开关照旧降级回本体。
