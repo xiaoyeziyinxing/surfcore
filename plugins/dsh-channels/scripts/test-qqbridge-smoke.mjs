@@ -22,6 +22,9 @@
  *   7. 回复分条：40 字/条、最多 3 条
  *   8. 静态断言：qq-bridge.js 无 && / || / ?? 残留（注释除外）、卡片与端点与宿主接线齐全、
  *      package.json 声明 @snowluma/sdk 依赖
+ *   9. 回复等待上限（2026-12-04）：默认 30 分钟 / 配置 30 分钟 deadline 用 1800000 /
+ *      配置缺失回落默认 / 非法值夹到 1~60 分钟 / 等满超时发一句提示且同轮只发一次 /
+ *      正常回复（未超时）行为不变
  *
  * 用法：node plugins/dsh-channels/scripts/test-qqbridge-smoke.mjs
  * 退出码：0 = 全过；1 = 有失败。
@@ -112,7 +115,7 @@ fs.writeFileSync(SURF_CONFIG_TMP, `${JSON.stringify({
 /* ── 动态 import（env 已定型）────────────────────────────────────────────── */
 
 const modUrl = (rel) => pathToFileURL(path.join(PLUGIN_ROOT, rel)).href;
-const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, CONTEXT_SEPARATOR } = await import(modUrl('lib/qq-bridge.js'));
+const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS } = await import(modUrl('lib/qq-bridge.js'));
 const { createChannelsApiHandler } = await import(modUrl('lib/client-api.js'));
 const { maskSecret } = await import(modUrl('lib/store.js'));
 
@@ -309,6 +312,82 @@ check('host.js：桥按开关启动接线', hostSrc.includes('getQqBridge') && h
 
 const pkg = JSON.parse(read(path.join(PLUGIN_ROOT, 'package.json')));
 check('package.json：@snowluma/sdk 已声明依赖', pkg.dependencies !== undefined && pkg.dependencies['@snowluma/sdk'] !== undefined, JSON.stringify(pkg.dependencies));
+
+/* ── 9. 回复等待上限（2026-12-04）───────────────────────────────────────── */
+
+check('回复上限：默认 1800000 毫秒（30 分钟）', bridgeConfigDefaults().replyTimeoutMs === 1800000, `默认=${bridgeConfigDefaults().replyTimeoutMs}`);
+check('回复上限：配置缺失回落默认 1800000', normalizeReplyTimeout({}) === 1800000, `结果=${normalizeReplyTimeout({})}`);
+check('回复上限：非对象入参回落默认 1800000', normalizeReplyTimeout(undefined) === 1800000, `结果=${normalizeReplyTimeout(undefined)}`);
+check('回复上限：非数字回落默认 1800000', normalizeReplyTimeout({ replyTimeoutMs: 'abc' }) === 1800000, `结果=${normalizeReplyTimeout({ replyTimeoutMs: 'abc' })}`);
+check('回复上限：配置 1800000 → 用 1800000', normalizeReplyTimeout({ replyTimeoutMs: 1800000 }) === 1800000, `结果=${normalizeReplyTimeout({ replyTimeoutMs: 1800000 })}`);
+check('回复上限：0 夹到下限 60000（1 分钟）', normalizeReplyTimeout({ replyTimeoutMs: 0 }) === REPLY_TIMEOUT_MIN_MS, `结果=${normalizeReplyTimeout({ replyTimeoutMs: 0 })}`);
+check('回复上限：负数夹到下限 60000', normalizeReplyTimeout({ replyTimeoutMs: -5000 }) === REPLY_TIMEOUT_MIN_MS, `结果=${normalizeReplyTimeout({ replyTimeoutMs: -5000 })}`);
+check('回复上限：超大值夹到上限 3600000（60 分钟）', normalizeReplyTimeout({ replyTimeoutMs: 999999999 }) === REPLY_TIMEOUT_MAX_MS, `结果=${normalizeReplyTimeout({ replyTimeoutMs: 999999999 })}`);
+check('回复上限：合法值 120000 原样保留', normalizeReplyTimeout({ replyTimeoutMs: 120000 }) === 120000, `结果=${normalizeReplyTimeout({ replyTimeoutMs: 120000 })}`);
+check('回复上限：readBridgeConfig 无配置字段时用默认', readBridgeConfig().replyTimeoutMs === 1800000, `当前=${readBridgeConfig().replyTimeoutMs}`);
+
+// 静态钉住：pollReply 的 deadline 必须由生效上限算出，且上限来源为配置/注入点。
+const deadlineUsesLimit = qqBridgeSrc.includes('const limit = effectiveReplyTimeoutMs()');
+const deadlineFromLimit = qqBridgeSrc.includes('const deadline = Date.now() + limit');
+let deadlineOk = false;
+if (deadlineUsesLimit === true) deadlineOk = deadlineFromLimit;
+check('回复上限：pollReply deadline 用 effectiveReplyTimeoutMs', deadlineOk, 'deadline 由生效上限计算');
+check('回复上限：effectiveReplyTimeoutMs 读配置', qqBridgeSrc.includes('return normalizeReplyTimeout(readBridgeConfig().replyTimeoutMs)'), '线上走 channels.json 配置');
+check('回复上限：POLL_STEP_MS 保持 2500', qqBridgeSrc.includes('export const POLL_STEP_MS = 2500') === true, '步长未改');
+
+// 行为验证：注入上限 1800000 + 立刻可用的回复 → pollReply 立刻拿到，日志记录的上限是 1800000。
+const rtLogs = [];
+const assistantRecord = { event: { type: 'assistant/message', seq: 1, data: { message: { content: [{ type: 'text', text: '正常回复' }] } } } };
+const rtFast = createQqBridgeRuntime({
+  log: (m) => rtLogs.push(String(m)),
+  readReplyTimeoutMs: () => 1800000,
+  readWaitValueImpl: async () => ({ running: false, reason: 'idle', output: { records: [assistantRecord] } }),
+  pollStepMs: 1,
+});
+const normalReply = await rtFast.pollReplyOnce('private:10001', Date.now() - 30000);
+check('回复上限：pollReply 用 1800000 作 deadline（日志实证）', rtLogs.some((m) => m.includes('pollReply 等待上限 1800000 毫秒')), rtLogs.filter((m) => m.includes('等待上限')).join('；'));
+check('回复上限：正常回复（未超时）行为不变——拿到文本', normalReply.text === '正常回复', `text=${normalReply.text}`);
+check('回复上限：正常回复（未超时）行为不变——waitState idle', normalReply.waitState === 'idle', `waitState=${normalReply.waitState}`);
+check('回复上限：正常回复不发超时提示', rtLogs.some((m) => m.includes('发一句超时提示')) === false, '无超时提示日志');
+rtFast.stop();
+
+// 行为验证：注入极小上限 + 一直 running → 真实走满 deadline，返回 poll-timeout-running。
+const timeoutLogs = [];
+const rtTimeout = createQqBridgeRuntime({
+  log: (m) => timeoutLogs.push(String(m)),
+  readReplyTimeoutMs: () => 8,
+  readWaitValueImpl: async () => ({ running: true, reason: 'timeout', output: { records: [] } }),
+  pollStepMs: 1,
+});
+const timedOut = await rtTimeout.pollReplyOnce('private:10001', Date.now() - 30000);
+check('回复上限：等满上限返回 poll-timeout-running', timedOut.waitState === 'poll-timeout-running', `waitState=${timedOut.waitState}`);
+check('回复上限：超时不打空回复（text 为空）', timedOut.text === '', `text=${timedOut.text}`);
+rtTimeout.stop();
+
+// 行为验证：超时提示只发一次（同会话同轮去重），且文案为中文短句。
+const sentTexts = [];
+const noticeFetch = async (url, opts) => {
+  try {
+    const body = JSON.parse(String(opts.body === undefined ? '' : opts.body));
+    const segments = Array.isArray(body.message) ? body.message : [];
+    for (const seg of segments) {
+      if (seg.type === 'text') sentTexts.push(String(seg.data.text));
+    }
+  } catch (error) {
+    sentTexts.push('PARSE_ERROR');
+  }
+  return { ok: true, status: 200, json: async () => ({ status: 'ok', retcode: 0 }) };
+};
+const rtNotice = createQqBridgeRuntime({ log: () => {}, fetchImpl: noticeFetch, readReplyTimeoutMs: () => 1800000 });
+const noticeResult = await rtNotice.notifyTimeoutOnce('private:10001', 'private', '10001', 'poll-timeout-running');
+check('超时提示：首调发出（first=true）', noticeResult.first === true, `first=${noticeResult.first}`);
+check('超时提示：同轮第二次不发（second=false）', noticeResult.second === false, `second=${noticeResult.second}`);
+check('超时提示：QQ 实际只收到一条', sentTexts.length === 1, `条数=${sentTexts.length}`);
+const noticeTextOk = sentTexts.length === 1;
+let noticeTextMatches = false;
+if (noticeTextOk === true) noticeTextMatches = sentTexts[0] === REPLY_TIMEOUT_NOTICE;
+check('超时提示：文案为中文短提示', noticeTextMatches, `文案=${sentTexts[0]}`);
+rtNotice.stop();
 
 /* ── 收尾 ─────────────────────────────────────────────────────────────────── */
 

@@ -1569,6 +1569,8 @@ export function createChannelsApiHandler(guards) {
           // 多条消息合并窗口（2026-12-04）：当前生效值 + 待合并条数（设置页回显与排障）。
           mergeWindowMs: cfg.mergeWindowMs,
           mergeMaxWaitMs: cfg.mergeMaxWaitMs,
+          // 回复等待上限（2026-12-04）：回显当前生效毫秒数（1~60 分钟），设置页填分钟。
+          replyTimeoutMs: cfg.replyTimeoutMs,
           pendingCount: status.pendingCount === undefined ? 0 : status.pendingCount,
           sessions: status.sessions,
           proactive: readProactiveConfig(),
@@ -1658,6 +1660,15 @@ export function createChannelsApiHandler(guards) {
         }
         patch.mergeMaxWaitMs = n;
       }
+      // 回复等待上限（2026-12-04）：毫秒数；范围夹到 1~60 分钟交给 readBridgeConfig。
+      if (bodyObj.replyTimeoutMs !== undefined) {
+        const n = Number(bodyObj.replyTimeoutMs);
+        if (Number.isFinite(n) === false) {
+          json(res, 400, { ok: false, code: 'QQ_BRIDGE_REPLY_TIMEOUT', error: 'replyTimeoutMs 必须是数字', hint: '传 60000~3600000 的毫秒数（设置页填分钟，保存时自动换算）' });
+          return;
+        }
+        patch.replyTimeoutMs = n;
+      }
       if (Object.keys(patch).length === 0) {
         json(res, 400, { ok: false, code: 'QQ_BRIDGE_NOTHING', error: '没有可保存的字段', hint: '可写：enabled（布尔）、wsUrl / httpUrl / owner（字符串）、whitelist（数组或逗号分隔字符串）、proactive（对象）、voiceReplyEnabled / voiceReplyKeepText（布尔）、voiceReplyMaxChars / mergeWindowMs / mergeMaxWaitMs（数字）；accessToken 走 set-token' });
         return;
@@ -1681,6 +1692,7 @@ export function createChannelsApiHandler(guards) {
           : '已保存：独立桥保持关闭';
         if (touchesVoice === true) noteText = `${noteText}；语音优先改动即时生效（桥每条回复现读配置，无需重启）`;
         if (touchesMerge === true) noteText = `${noteText}；合并等待改动即时生效（桥有待合并消息时每轮现读配置，无需重启）`;
+        if (Object.prototype.hasOwnProperty.call(patch, 'replyTimeoutMs') === true) noteText = `${noteText}；回复等待上限改动即时生效（桥每次轮询现读配置，无需重启）`;
         json(res, 200, {
           ok: true,
           config: {
@@ -1701,6 +1713,7 @@ export function createChannelsApiHandler(guards) {
               windowMs: after.mergeWindowMs,
               maxWaitMs: after.mergeMaxWaitMs,
             },
+            replyTimeoutMs: after.replyTimeoutMs,
           },
           note: noteText,
         });

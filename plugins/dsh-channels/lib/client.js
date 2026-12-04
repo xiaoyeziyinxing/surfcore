@@ -1274,6 +1274,8 @@ window.__ModuleLoader__.load({
       // 多条消息合并窗口（2026-12-04）：本地编辑态存秒，保存时换算成毫秒。
       const [mergeWindowSec, setMergeWindowSec] = useState("6");
       const [mergeMaxWaitSec, setMergeMaxWaitSec] = useState("20");
+      // 回复等待上限（2026-12-04）：本地编辑态存分钟，保存时换算成毫秒。默认 30，范围 1~60。
+      const [replyTimeoutMin, setReplyTimeoutMin] = useState("30");
       const [busy, setBusy] = useState("");
       const [msg, setMsg] = useState(null);
 
@@ -1289,6 +1291,9 @@ window.__ModuleLoader__.load({
           const mxRaw = Number(r.mergeMaxWaitMs === undefined ? 20000 : r.mergeMaxWaitMs);
           setMergeWindowSec(String(Math.round((Number.isFinite(mwRaw) ? mwRaw : 6000) / 1000)));
           setMergeMaxWaitSec(String(Math.round((Number.isFinite(mxRaw) ? mxRaw : 20000) / 1000)));
+          // 回复等待上限回显：接口回毫秒，界面填分钟；缺失/非法回落 30。
+          const rtRaw = Number(r.replyTimeoutMs === undefined ? 1800000 : r.replyTimeoutMs);
+          setReplyTimeoutMin(String(Math.round((Number.isFinite(rtRaw) ? rtRaw : 1800000) / 60000)));
           setStatus("ready");
           return;
         }
@@ -1303,7 +1308,9 @@ window.__ModuleLoader__.load({
         const body = { action: "set", wsUrl, httpUrl, whitelist: whitelistText,
           // 合并窗口（2026-12-04）：界面填秒，接口收毫秒；空值/非数字回落 6 / 20。
           mergeWindowMs: (Number.isFinite(Number(mergeWindowSec)) ? Number(mergeWindowSec) : 6) * 1000,
-          mergeMaxWaitMs: (Number.isFinite(Number(mergeMaxWaitSec)) ? Number(mergeMaxWaitSec) : 20) * 1000 };
+          mergeMaxWaitMs: (Number.isFinite(Number(mergeMaxWaitSec)) ? Number(mergeMaxWaitSec) : 20) * 1000,
+          // 回复等待上限：界面填分钟，接口收毫秒；空值/非数字回落 30。
+          replyTimeoutMs: (Number.isFinite(Number(replyTimeoutMin)) ? Number(replyTimeoutMin) : 30) * 60000 };
         if (nextEnabled !== undefined) body.enabled = nextEnabled === true;
         const r = await qqBridgeRequest(body);
         setBusy("");
@@ -1313,7 +1320,7 @@ window.__ModuleLoader__.load({
           return;
         }
         setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "保存失败") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
-      }, [wsUrl, httpUrl, whitelistText, mergeWindowSec, mergeMaxWaitSec, load]);
+      }, [wsUrl, httpUrl, whitelistText, mergeWindowSec, mergeMaxWaitSec, replyTimeoutMin, load]);
 
       const saveToken = useCallback(async () => {
         setBusy("token");
@@ -1382,6 +1389,9 @@ window.__ModuleLoader__.load({
           h("input", { className: "cqw-input", type: "number", min: "1", max: "30", step: "1", value: mergeWindowSec, onChange: (e) => setMergeWindowSec(e.target.value) })));
         rows.push(h(Field, { label: "最长等待（秒）", hint: "从第一条消息起算的强制上限：一直在发、静默凑不满时，到点也会先回一条，防止永远不回。默认 20，范围 3~120，且不小于合并等待" },
           h("input", { className: "cqw-input", type: "number", min: "3", max: "120", step: "1", value: mergeMaxWaitSec, onChange: (e) => setMergeMaxWaitSec(e.target.value) })));
+        // 回复等待上限（2026-12-04）：长任务（备份/工具链连跑很多轮）等得久一点，避免 5 分钟超时丢回复。
+        rows.push(h(Field, { label: "回复等待上限（分钟）", hint: "发一句后最多等多久才拿 DSH 的最终答复：长任务会跑很多轮工具，5 分钟太短会丢回复。默认 30，范围 1~60；等满仍没结果会发一句短提示，同会话同轮只发一次。改完点保存配置，即时生效" },
+          h("input", { className: "cqw-input", type: "number", min: "1", max: "60", step: "1", value: replyTimeoutMin, onChange: (e) => setReplyTimeoutMin(e.target.value) })));
         rows.push(h("div", { style: { display: "flex", gap: "8px", marginTop: "10px" } },
           h(Btn, { onClick: () => { void saveConfig(undefined); }, disabled: busy === "save" }, busy === "save" ? "保存中…" : "保存配置"),
           h(Btn, { onClick: () => { void probe(); }, disabled: busy === "probe" }, busy === "probe" ? "探活中…" : "探活")));

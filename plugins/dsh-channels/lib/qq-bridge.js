@@ -70,8 +70,17 @@ export const MERGE_WINDOW_MIN_MS = 1000;
 export const MERGE_WINDOW_MAX_MS = 30000;
 export const MERGE_MAX_WAIT_MIN_MS = 3000;
 export const MERGE_MAX_WAIT_MAX_MS = 120000;
-/** 回复轮询上限：5 分钟没拿到结果就放弃本轮（状态里报轮询超时）。 */
-export const POLL_BUDGET_MS = 5 * 60 * 1000;
+/**
+ * 回复轮询上限（兜底默认，2026-12-04）：30 分钟没拿到结果才放弃本轮。
+ * 原值 5 分钟太短，长任务（备份/工具链连跑很多轮）会超时丢回复；
+ * channels.json qqBridge.replyTimeoutMs 可配 1~60 分钟，运行时以配置为准。
+ */
+export const POLL_BUDGET_MS = 30 * 60 * 1000;
+/** replyTimeoutMs 合法范围（毫秒）：1 分钟 ~ 60 分钟。 */
+export const REPLY_TIMEOUT_MIN_MS = 60 * 1000;
+export const REPLY_TIMEOUT_MAX_MS = 60 * 60 * 1000;
+/** 等满上限仍没回复时给 QQ 的一句短提示。 */
+export const REPLY_TIMEOUT_NOTICE = '这个任务还在跑，我先忙完再回你';
 /** 回复轮询步长（session/wait 每次最多 1 秒，这里再留一点余量）。 */
 export const POLL_STEP_MS = 2500;
 /** 完成判定的静默窗口：prompt 刚入队时别把「还没轮到」误判成「做完了」。 */
@@ -137,6 +146,8 @@ export function bridgeConfigDefaults() {
     // 多条消息合并窗口（2026-12-04）：静默窗口 + 硬上限，毫秒；归一/夹界在 readBridgeConfig。
     mergeWindowMs: MERGE_WINDOW_MS,
     mergeMaxWaitMs: MERGE_MAX_WAIT_MS,
+    // 回复等待上限（2026-12-04）：默认 30 分钟，归一/夹界在 normalizeReplyTimeout。
+    replyTimeoutMs: POLL_BUDGET_MS,
   };
 }
 
@@ -203,6 +214,22 @@ export function normalizeMergeConfig(raw) {
   }
   if (maxWaitMs < windowMs) maxWaitMs = windowMs;
   return { mergeWindowMs: windowMs, mergeMaxWaitMs: maxWaitMs };
+}
+
+/**
+ * 归一「回复等待上限」（2026-12-04）：channels.json qqBridge.replyTimeoutMs，
+ * 缺失/非数字/非法回落默认 30 分钟；数字夹进 1~60 分钟，四舍五入。
+ * 单一入口管住设置页写入、手工改 json 与缺省三条来源。
+ */
+export function normalizeReplyTimeout(raw) {
+  let timeoutMs = POLL_BUDGET_MS;
+  const value = Number(isPlainObject(raw) ? raw.replyTimeoutMs : raw);
+  if (Number.isFinite(value) === true) {
+    if (value < REPLY_TIMEOUT_MIN_MS) timeoutMs = REPLY_TIMEOUT_MIN_MS;
+    else if (value > REPLY_TIMEOUT_MAX_MS) timeoutMs = REPLY_TIMEOUT_MAX_MS;
+    else timeoutMs = Math.round(value);
+  }
+  return timeoutMs;
 }
 
 /**
@@ -342,6 +369,8 @@ export function readBridgeConfig() {
   const merge = normalizeMergeConfig(raw);
   out.mergeWindowMs = merge.mergeWindowMs;
   out.mergeMaxWaitMs = merge.mergeMaxWaitMs;
+  // 回复等待上限（2026-12-04）：单一归一入口，缺失/非法默认 30 分钟，夹到 1~60 分钟。
+  out.replyTimeoutMs = normalizeReplyTimeout(raw);
   return out;
 }
 
@@ -747,10 +776,14 @@ function readConversations() {
  * 创建桥运行时（进程内单例）。宿主在开关为 true 时调 start()；
  * disabled 时绝不建立连接（测试钉死这条）。
  */
-export function createQqBridgeRuntime({ log, fetchImpl } = {}) {
+export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, readWaitValueImpl, pollStepMs } = {}) {
   const note = typeof log === 'function' ? log : defaultLog;
   /** 语音优先的 fetch 注入点（2026-12-04，冒烟用；不传 = 全局 fetch，线上行为不变）。 */
   const voiceFetchImpl = typeof fetchImpl === 'function' ? fetchImpl : null;
+  /** 回复等待上限/轮询注入点（2026-12-04，冒烟用；线上不传 = 读 channels.json 配置 + 默认步长）。 */
+  const replyTimeoutSource = typeof readReplyTimeoutMs === 'function' ? readReplyTimeoutMs : null;
+  const waitValueSource = typeof readWaitValueImpl === 'function' ? readWaitValueImpl : null;
+  const replyStepMs = Number.isFinite(pollStepMs) === true ? pollStepMs : POLL_STEP_MS;
   const bot = { client: null, wsUrl: '', accessToken: '' };
   const state = {
     enabled: false,
@@ -784,6 +817,11 @@ export function createQqBridgeRuntime({ log, fetchImpl } = {}) {
   });
   /** 正在处理的 key（防同一 key 并发轮次）。 */
   const busy = new Set();
+  /**
+   * 超时提示去重（2026-12-04）：同一会话同一轮只发一次超时短提示，
+   * 避免长任务被多路径（主动开口/联想）重复轮询时刷屏。轮次结束即清。
+   */
+  const timeoutNotified = new Set();
   /**
    * 主动开口的 per-key 生成锁（2026-12-04 防重复第一层）：
    * 生成要等模型回复（pollReply 最长 5 分钟），期间该 key 的其它路径
@@ -991,15 +1029,50 @@ export function createQqBridgeRuntime({ log, fetchImpl } = {}) {
     return chosen.join('\n').trim();
   }
 
+  /**
+   * 生效的回复等待上限（毫秒）。
+   * 线上：读 channels.json（归一夹界 1~60 分钟）；注入点（冒烟）直接采信，
+   * 便于用极小值在毫秒级走完真实超时路径，不改线上夹界保证。
+   */
+  function effectiveReplyTimeoutMs() {
+    if (replyTimeoutSource !== null) {
+      const injected = replyTimeoutSource();
+      if (Number.isFinite(injected) === true) return injected;
+      return POLL_BUDGET_MS;
+    }
+    return normalizeReplyTimeout(readBridgeConfig().replyTimeoutMs);
+  }
+
+  /**
+   * 等满上限仍没拿到回复时，给 QQ 一句短提示（同一会话同一轮只发一次，避免刷屏）。
+   * 失败不抛：超时本身已是降级路径，提示发不出去也只记日志。
+   */
+  async function sendTimeoutNoticeOnce(key, kind, targetId, waitState) {
+    if (timeoutNotified.has(key) === true) return false;
+    timeoutNotified.add(key);
+    const minutes = Math.round(effectiveReplyTimeoutMs() / 60000);
+    note(`[QQ桥] ${key} 等满 ${minutes} 分钟仍未拿到回复（${waitState}），发一句超时提示`);
+    try {
+      const sent = await sendReply(kind, targetId, REPLY_TIMEOUT_NOTICE);
+      return sent === true;
+    } catch (error) {
+      note(`[QQ桥] ${key} 超时提示发送失败（忽略）：${shortError(error).slice(0, 120)}`);
+      return false;
+    }
+  }
+
   async function pollReply(sessionId, sentAt) {
     let observedRunning = false;
-    const deadline = Date.now() + POLL_BUDGET_MS;
+    // 回复等待上限（2026-12-04）：配置优先，兜底用常量；deadline 用生效值现算。
+    const limit = effectiveReplyTimeoutMs();
+    note(`[QQ桥] pollReply 等待上限 ${limit} 毫秒`);
+    const deadline = Date.now() + limit;
     let lastRunning = false;
     while (Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, POLL_STEP_MS));
+      await new Promise((resolve) => setTimeout(resolve, replyStepMs));
       let value = null;
       try {
-        value = await readWaitValue(sessionId);
+        value = waitValueSource === null ? await readWaitValue(sessionId) : await waitValueSource(sessionId);
       } catch (error) {
         const message = shortError(error);
         if (/not.?found|session\/not-found|unknown session|no such session/i.test(message)) {
@@ -1435,7 +1508,15 @@ export function createQqBridgeRuntime({ log, fetchImpl } = {}) {
       if (reply.text === '') {
         note(`[QQ桥] ${key} 本轮没拿到回复（${reply.waitState}），不回复空消息`);
         setState({ lastError: `轮询超时：${reply.waitState}` });
-        return { waitState: reply.waitState };
+        // 等满上限才发一句短提示（同一会话同一轮只发一次）；非超时的空回复不惊扰。
+        let noticeSent = false;
+        if (reply.waitState === 'poll-timeout-running') {
+          noticeSent = await sendTimeoutNoticeOnce(key, kind, targetId, reply.waitState);
+        }
+        if (reply.waitState === 'poll-timeout-empty') {
+          noticeSent = await sendTimeoutNoticeOnce(key, kind, targetId, reply.waitState);
+        }
+        return { waitState: reply.waitState, noticeSent };
       }
       const sent = await sendReply(kind, targetId, reply.text);
       rememberTurn(key, { lastReplyAt: Date.now() });
@@ -1465,6 +1546,8 @@ export function createQqBridgeRuntime({ log, fetchImpl } = {}) {
       return { error: message };
     } finally {
       busy.delete(key);
+      // 超时提示去重按「轮」生效：本轮结束即清，下一轮真又超时才再提示一次。
+      timeoutNotified.delete(key);
       if (recallSeed !== '') {
         // 先记轮次（供 minTurns 判定），再异步跑联想；不 await，绝不拖慢/打断主回复。
         try { chatRecall.noteTurn(key); } catch { /* 计数失败只是联想更频繁 */ }
@@ -1731,6 +1814,16 @@ export function createQqBridgeRuntime({ log, fetchImpl } = {}) {
     tick,
     handleIncoming,
     dispatchTurn,
+    /** 回复等待上限（2026-12-04）：冒烟/排障读当前生效毫秒数。 */
+    effectiveReplyTimeoutMs,
+    /** 回复等待上限（2026-12-04）：冒烟用短值直接跑真实轮询路径（线上不调）。 */
+    pollReplyOnce: pollReply,
+    /** 超时提示去重冒烟（2026-12-04）：同一 key 连调两次，验证同轮只发一句。线上不走此入口。 */
+    notifyTimeoutOnce: async (key, kind, targetId, waitState) => {
+      const first = await sendTimeoutNoticeOnce(key, kind, targetId, waitState);
+      const second = await sendTimeoutNoticeOnce(key, kind, targetId, waitState);
+      return { first, second };
+    },
     /** 语音优先出口（2026-12-04）：冒烟/调试直接驱动发送层（正常轮次/主动开口/联想都从这里走）。 */
     sendReply,
     /** 主动开口：手动触发一次（API trigger-now 用；忽略时间条件）。 */
@@ -1807,6 +1900,7 @@ export function createQqBridgeRuntime({ log, fetchImpl } = {}) {
         // 合并窗口（2026-12-04）：当前生效值 + 待合并条数（排障「为什么还没回」用）。
         mergeWindowMs: mc.mergeWindowMs,
         mergeMaxWaitMs: mc.mergeMaxWaitMs,
+        replyTimeoutMs: mc.replyTimeoutMs,
         pendingCount: mergeQueue.size(),
         proactive: proactive.status(),
         voiceReply: {
@@ -1847,6 +1941,7 @@ export function bridgeStatusView() {
     wsUrl: cfg.wsUrl,
     mergeWindowMs: cfg.mergeWindowMs,
     mergeMaxWaitMs: cfg.mergeMaxWaitMs,
+    replyTimeoutMs: cfg.replyTimeoutMs,
     pendingCount: 0,
   };
 }
@@ -1867,8 +1962,12 @@ export default {
   readProactiveConfig,
   normalizeWhitelist,
   normalizeMergeConfig,
+  normalizeReplyTimeout,
   createMergeQueue,
   migrateAccessTokenIfMissing,
   bridgeConfigDefaults,
   CONTEXT_SEPARATOR,
+  REPLY_TIMEOUT_NOTICE,
+  REPLY_TIMEOUT_MIN_MS,
+  REPLY_TIMEOUT_MAX_MS,
 };
