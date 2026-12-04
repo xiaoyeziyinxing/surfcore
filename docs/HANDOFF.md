@@ -5,6 +5,40 @@
 
 ---
 
+## 快照：2026-12-04 23:19（**拍板回复不拆解：要点文字完整发 + 收尾单独语音**：代码/测试/文档齐，**未重启**）
+### 一句话
+主人反馈长任务补发被 `simplifyForQQ` 一刀切压成短句，把「要你点头的三件：一、…二、…三、…你拍板，我再往下走」的三点压没了。要求：需要拍板的回复，要点用文字完整发，收尾「你拍板，我再往下走」单独一条语音。
+### 改了什么
+- `plugins/dsh-channels/lib/qq-bridge.js`：新增纯函数 `detectDecisionReply(raw)`（关键词闸门 + 编号行/收尾句正则 + 单行断行；命中返回 `{hit,points,tail}`，要点≤3 条每条≤40 字）；`simplifyForQQ` 入口前置调用命中直接返回 `points`；新增 `sendDecisionReply`（要点走 `sendTextChunks` 文字、收尾走 `trySendVoiceReply` 语音、失败降级文字 + note）；`runPendingReplyTick` 第⑤步先判拍板再分流；runtime 新增 `detectVoiceImpl` 注入点 + `sendDecisionReplyOnce` 导出；默认导出 `detectDecisionReply`。
+- `plugins/dsh-channels/scripts/test-qqbridge-smoke.mjs`：新增组 12（31 条断言）。
+- 备份 `.bak-decisionreply`（2 文件）；case：`docs/cases/2026-12-04-拍板回复要点文字收尾语音.md`（含七步逻辑 + 交接块）。
+### 验证
+- `node --check` 两文件 exit=0；qq-bridge smoke **179/179**；18 套回归全绿：bilidouyin 27/27 · bootstrap ALL PASS · chat-recall 120/120 · dispatch-card 101/101 · dispatch-engine ALL PASS · dispatch-report 20/20 · dispatch-selfheal ALL PASS · dsh-auth ALL PASS · emotion 64/64 · memory-v2-link 18/18 · merge-window 59/59 · port-probe ALL PASS · proactive 148/148 · prompt-sync 16/16 · qq-bridge 179/179 · selfcontained 51/51 · session-reuse 35/35 · voice-reply 79/79；`&&/||/??` 行数 current=1 backup=1（零增量）；未跑 no-ops-check/fix-ops；凭据未回显。
+### 未验证 / 下一步
+- **未重启**：主人自行重启 DSH 加载新 qq-bridge。重启后从 QQ 发一条「要你点头的三件：一、…二、…三、…你拍板」的长任务，应收到 3 条文字要点 + 1 条语音收尾；语音失败时收尾降级文字。
+### 回滚
+- 两份 `.bak-decisionreply` 覆盖还原。
+
+---
+
+## 快照：2026-12-04 22:40（**QQ 桥长任务不再死等：快速窗口 + 待补发队列 + 简化补发**：代码/测试/文档齐，**未重启**）
+### 一句话
+主人拍板「等 DSH 长任务做完，重新打开桥接、简化语言再发」：主轮次只等 quickReplyMs（默认 20 秒），拿到（seq>基线）照旧立即发；没拿到登记进 channels.json 顶层 `bridgePendingReplies`（上限 50），后台每 20 秒查一次，DSH 做完后 `simplifyForQQ`（纯本地，去代码块/Markdown、取末尾 3 句、每条 ≤40 字）主动发 QQ；防重复靠基线 seq + enqueue 去重 + 直发后清理旧 pending；超 60 分钟发中文收尾句并移除。
+### 改了什么
+- `plugins/dsh-channels/lib/qq-bridge.js`：新常量（QUICK_REPLY_MS/PENDING_REPLY_* /SIMPLIFY_FALLBACK）；`normalizeQuickReply` + readBridgeConfig 补 `quickReplyMs`；纯函数 `simplifyForQQ` / `maxAssistantSeqFromRecords` / `latestAssistantFromRecords`；`pollReply` 加 limitOverride + baselineSeqOverride（seq 过滤取代 SETTLE_MS，短任务更快；不传回落老路径，主动开口/联想零变化）；`dispatchTurn` 投 prompt 前记基线、超窗登记 pending 不再发超时提示、直发后 `dropPendingRepliesBefore` 清旧 pending；`enqueuePendingReply`（同 session 同 baseline 去重）/ `runPendingReplyTick`（20 秒 tick：超期收尾/正忙跳过/抖动保留+节流日志/补发成功即移除）；`start()` 起 pendingTimerRef、`stop()` 清；status 补 quickReplyMs/pendingReplies。
+- `plugins/dsh-channels/lib/client-api.js`：GET /qq-bridge 回显 quickReplyMs；POST set 接受 quickReplyMs（400 QQ_BRIDGE_QUICK_REPLY）；note 提示即时生效。
+- `plugins/dsh-channels/lib/client.js`：QqBridgeCard 新增「快速回复等待（秒）」输入（5~60，默认 20），回显/保存毫秒⇄秒。
+- `plugins/dsh-channels/scripts/test-qqbridge-smoke.mjs`：组 11 新增 41 条；组 9 静态断言随 pollReply 签名升级。
+- 备份 `.bak-pendingreply`（4 文件）；case：`docs/cases/2026-12-04-QQ桥长任务待补发队列.md`（含七步逻辑+交接块）；PITFALLS #181。
+### 验证
+- `node --check` 四文件 exit=0；qq-bridge smoke **148/148**；九套回归全绿：proactive 148/148 · chat-recall 120/120 · voice-reply 79/79 · bootstrap ALL PASS · selfcontained 51/51 · session-reuse 35/35 · dispatch-card 101/101 · dispatch-engine ALL PASS；新行无 `&&/||/??`；未跑 no-ops-check/fix-ops；凭据未回显。
+### 未验证 / 下一步
+- **未重启**：主人按规矩自行重启 DSH 加载新 qq-bridge。重启后从 QQ 发长任务：20 秒内拿不到回复不再死等（也不发超时提示），等 DSH 做完后 20 秒内会收到 1~3 条简化短句；短任务秒回不变。
+### 回滚
+- 四份 `.bak-pendingreply` 覆盖还原。
+
+---
+
 ## 快照：2026-12-04 22:06（**长任务做完 QQ 不回复真根因：底层 HTTP 10 秒超时**：代码/测试/文档齐，**未重启**）
 ### 一句话
 昨天加的 30 分钟只是外层 deadline，底层 `session/wait` 单次 HTTP 默认 10 秒就 abort 并 throw 整轮，根本等不到；这次把 QQ 桥 client 超时调到 60 秒，且遇超时/网络抖动改 continue 重试而不再 throw。

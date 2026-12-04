@@ -736,6 +736,8 @@ export function splitReply(text) {
  */
 export function simplifyForQQ(raw) {
   let body = String(raw === undefined ? '' : raw);
+  const decision = detectDecisionReply(body);
+  if (decision.hit === true) return decision.points;
   // 去 fenced 代码块（含语言标记），整块丢掉。
   body = body.replace(/```[\s\S]*?```/g, ' ');
   // 去行内反引号包裹的代码片段。
@@ -773,6 +775,75 @@ export function simplifyForQQ(raw) {
   }
   if (out.length === 0) return [SIMPLIFY_FALLBACK];
   return out;
+}
+
+/* ── 拍板识别（2026-12-04）：需要主人点头的回复要点不压缩、收尾单独走语音 ── */
+
+/** 命中任一说法就算「要主人拍板」；中文原文按字面匹配，不靠英文引号。 */
+const DECISION_CUE_RE = /要你点头|要确定|要拍板|你拍板|我需要你确认|等你点头|等你拍板|由你决定/;
+/** 编号行：一、 / 1. / 第一， / 第二， 等，整行作为一个要点。 */
+const DECISION_POINT_RE = /^(?:[一二三四五六七八九十]、|\d+[.、)]|第[一二三四五六七八九十]+[、，,]?)/;
+/** 收尾句：明确「你拍板我再往下走」这一类，或最后的请求确认句。 */
+const DECISION_TAIL_RE = /(?:你拍板|你点头|确认|决定)[，,、]?(?:我)?(?:再|才)?(?:往下走|继续|动手|开工|执行)/;
+/** 拍板要点最多 3 条（与人设「一次 1~3 条」一致），多出的并入最后一条。 */
+const DECISION_MAX_POINTS = 3;
+
+/**
+ * 判断一段话是不是「要主人拍板」，并按编号拆出要发的文字要点。
+ * 命中时返回 { hit:true, points:[...], tail:'你拍板，我再往下走。' }；
+ * 未命中返回 { hit:false, points:[], tail:'' }。
+ * 纯函数：只做字符串处理，不动配置、不碰网络。
+ */
+export function detectDecisionReply(raw) {
+  const body = String(raw === undefined ? '' : raw)
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`]*`/g, ' ')
+    .replace(/\*\*|__/g, '')
+    .replace(/^\s*#{1,6}\s*/gm, '')
+    .replace(/\\/g, '');
+  if (DECISION_CUE_RE.test(body) === false) return { hit: false, points: [], tail: '' };
+  // 归一化：把行内的「……二、」「……你拍板」也断成新行，兼容单行原文。
+  const normalized = body
+    .replace(/([：:。！？!?；;…]+)\s*(?=[一二三四五六七八九十]、|\d+[.、)]|第[一二三四五六七八九十]+[、，,])/g, '$1\n')
+    .replace(/([。！？!?…]+)\s*(你拍板|你点头|等你点头|等你拍板)/g, '$1\n$2');
+  const lines = normalized.split(/\r?\n/).map((one) => one.trim().replace(/\s+/g, ' ')).filter((one) => one !== '');
+  const points = [];
+  let tail = '';
+  for (const line of lines) {
+    if (DECISION_TAIL_RE.test(line) === true) {
+      tail = line;
+      continue;
+    }
+    if (DECISION_POINT_RE.test(line) === true) {
+      points.push(line);
+      continue;
+    }
+    // 无编号行：若已有要点就当续行并入上一条，否则是引导语丢弃。
+    if (points.length > 0) points[points.length - 1] = `${points[points.length - 1]} ${line}`.trim();
+  }
+  if (points.length === 0) {
+    if (tail === '') {
+      const whole = lines.join(' ').trim();
+      return whole === '' ? { hit: false, points: [], tail: '' } : { hit: true, points: [whole], tail: '' };
+    }
+    return { hit: true, points: [], tail };
+  }
+  // 压缩到 <=3 条：超出的并进最后一条，绝不静默丢要点。
+  while (points.length > DECISION_MAX_POINTS) {
+    const dropped = points.splice(DECISION_MAX_POINTS - 1);
+    points[DECISION_MAX_POINTS - 1] = `${points[DECISION_MAX_POINTS - 1]} ${dropped.join(' ')}`.trim();
+  }
+  // 每条 <=40 字：按标点在语义边界断，绝不跨要点合并。
+  const chunks = [];
+  for (const point of points) {
+    const pieces = splitReply(point);
+    for (const piece of pieces) {
+      if (chunks.length >= DECISION_MAX_POINTS) break;
+      if (piece.trim() !== '') chunks.push(piece.trim());
+    }
+  }
+  if (chunks.length === 0) return { hit: false, points: [], tail: '' };
+  return { hit: true, points: chunks, tail };
 }
 
 /* ── 会话选择（给 whitelist key 一个稳定 DSH 会话） ────────────────────────── */
@@ -942,10 +1013,12 @@ function latestAssistantFromRecords(records, baseline) {
  * 创建桥运行时（进程内单例）。宿主在开关为 true 时调 start()；
  * disabled 时绝不建立连接（测试钉死这条）。
  */
-export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, readWaitValueImpl, pollStepMs } = {}) {
+export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, readWaitValueImpl, pollStepMs, detectVoiceImpl } = {}) {
   const note = typeof log === 'function' ? log : defaultLog;
   /** 语音优先的 fetch 注入点（2026-12-04，冒烟用；不传 = 全局 fetch，线上行为不变）。 */
   const voiceFetchImpl = typeof fetchImpl === 'function' ? fetchImpl : null;
+  /** 拍板收尾语音注入点（冒烟用）；不传 = 复用线上 trySendVoiceReply 同一条语音链路。 */
+  const detectVoiceImplFn = typeof detectVoiceImpl === 'function' ? detectVoiceImpl : null;
   /** 回复等待上限/轮询注入点（2026-12-04，冒烟用；线上不传 = 读 channels.json 配置 + 默认步长）。 */
   const replyTimeoutSource = typeof readReplyTimeoutMs === 'function' ? readReplyTimeoutMs : null;
   const waitValueSource = typeof readWaitValueImpl === 'function' ? readWaitValueImpl : null;
@@ -1545,6 +1618,58 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
   }
 
   /**
+   * 拍板回复（2026-12-04）：要点只走文字、收尾只走语音，内容不重复。
+   *   · points 用 sendTextChunks（不走 sendReply，避免被语音优先抢走）；
+   *   · tail 用 trySendVoiceReply 发一条语音（复用现有 voice_say/onebotSendVoice 通道）；
+   *   · 语音失败（没试/合成失败/发送失败/超长）→ 收尾句降级为文字，绝不静默丢；
+   *   · 注入 detectVoiceImpl 时用它替代真实语音链路（冒烟用，线上不传）。
+   * 返回 { sentAny, voiceSent }，供 tick 判断是否需要保留队列重试。
+   */
+  async function sendDecisionReply(kind, targetId, decision) {
+    const result = { sentAny: false, voiceSent: false };
+    const points = Array.isArray(decision.points) ? decision.points : [];
+    const tail = String(decision.tail === undefined ? '' : decision.tail).trim();
+    if (points.length > 0) {
+      try {
+        const sent = await sendTextChunks(kind, targetId, points);
+        if (sent === true) result.sentAny = true;
+      } catch (error) {
+        note(`[QQ桥] 拍板要点发送失败（${kind}:${targetId}）：${shortError(error).slice(0, 120)}`);
+      }
+    }
+    if (tail !== '') {
+      let voice = null;
+      if (detectVoiceImplFn !== null) {
+        try {
+          voice = await detectVoiceImplFn(kind, targetId, tail);
+        } catch (error) {
+          voice = { attempted: false, sent: false, reason: 'error' };
+        }
+      } else {
+        voice = await trySendVoiceReply(kind, targetId, tail);
+      }
+      let voiceSent = false;
+      if (isPlainObject(voice) === true) {
+        if (voice.sent === true) voiceSent = true;
+      }
+      if (voiceSent === true) {
+        result.voiceSent = true;
+        result.sentAny = true;
+      } else {
+        // 语音失败降级为文字：收尾句单独发，不与要点重复。
+        try {
+          const sent = await sendTextChunks(kind, targetId, [tail]);
+          if (sent === true) result.sentAny = true;
+          note(`[QQ桥] 拍板收尾语音未发成（${isPlainObject(voice) ? String(voice.reason) : 'unknown'}），已降级为文字`);
+        } catch (error) {
+          note(`[QQ桥] 拍板收尾降级文字也失败（${kind}:${targetId}）：${shortError(error).slice(0, 120)}`);
+        }
+      }
+    }
+    return result;
+  }
+
+  /**
    * 后台补发 tick（默认 20 秒一轮；start() 起 setInterval，冒烟可直调）。
    * 遍历 pending：
    *   · 超 60 分钟没结果 → 发一句收尾并移除（防无限堆积）；
@@ -1618,9 +1743,19 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
           kept.push(item);
           continue;
         }
-        // ⑤ 简化成 1~3 条短句主动发 QQ。
-        const chunks = simplifyForQQ(hit.text);
-        const sentAny = await sendSimplifiedReply(kind, targetId, chunks);
+        // ⑤ 拍板识别：命中 → 要点文字 + 收尾语音；未命中 → 原压缩逻辑。
+        const decision = detectDecisionReply(hit.text);
+        let sentAny = false;
+        let sentNote = '';
+        if (decision.hit === true) {
+          const outcome = await sendDecisionReply(kind, targetId, decision);
+          sentAny = outcome.sentAny;
+          sentNote = `已按拍板格式补发（${decision.points.length} 条要点文字 + ${outcome.voiceSent === true ? '收尾语音' : '收尾降级文字'}）`;
+        } else {
+          const chunks = simplifyForQQ(hit.text);
+          sentAny = await sendSimplifiedReply(kind, targetId, chunks);
+          sentNote = `已简化补发（${chunks.length} 条）`;
+        }
         if (sentAny !== true) {
           if (pendingTickNoteBudget > 0) {
             pendingTickNoteBudget -= 1;
@@ -1630,7 +1765,7 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
           continue;
         }
         rememberTurn(key, { lastReplyAt: Date.now() });
-        note(`[QQ桥] ${key} 长任务完成，已简化补发（seq ${hit.seq} > baseline ${baseline}，${chunks.length} 条），pending 移除`);
+        note(`[QQ桥] ${key} 长任务完成，${sentNote}（seq ${hit.seq} > baseline ${baseline}），pending 移除`);
         changed = true;
       }
       if (changed === true) {
@@ -2207,6 +2342,8 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
     },
     /** 语音优先出口（2026-12-04）：冒烟/调试直接驱动发送层（正常轮次/主动开口/联想都从这里走）。 */
     sendReply,
+    /** 拍板回复出口（2026-12-04）：冒烟/调试直接驱动「要点文字 + 收尾语音」分工发送。 */
+    sendDecisionReplyOnce: sendDecisionReply,
     /** 主动开口：手动触发一次（API trigger-now 用；忽略时间条件）。 */
     triggerProactiveNow,
     /** 主动开口：状态视图（配置 + 上次检查结果）。 */
@@ -2357,6 +2494,7 @@ export default {
   normalizeReplyTimeout,
   normalizeQuickReply,
   simplifyForQQ,
+  detectDecisionReply,
   createMergeQueue,
   migrateAccessTokenIfMissing,
   bridgeConfigDefaults,

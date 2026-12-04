@@ -115,7 +115,7 @@ fs.writeFileSync(SURF_CONFIG_TMP, `${JSON.stringify({
 /* ── 动态 import（env 已定型）────────────────────────────────────────────── */
 
 const modUrl = (rel) => pathToFileURL(path.join(PLUGIN_ROOT, rel)).href;
-const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, normalizeQuickReply, simplifyForQQ, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS, DSH_HTTP_TIMEOUT_MS, QUICK_REPLY_MS, QUICK_REPLY_MIN_MS, QUICK_REPLY_MAX_MS, PENDING_REPLY_MAX, PENDING_REPLY_MAX_AGE_MS, PENDING_REPLY_GIVEUP_NOTICE, SIMPLIFY_FALLBACK } = await import(modUrl('lib/qq-bridge.js'));
+const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, normalizeQuickReply, simplifyForQQ, detectDecisionReply, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS, DSH_HTTP_TIMEOUT_MS, QUICK_REPLY_MS, QUICK_REPLY_MIN_MS, QUICK_REPLY_MAX_MS, PENDING_REPLY_MAX, PENDING_REPLY_MAX_AGE_MS, PENDING_REPLY_GIVEUP_NOTICE, SIMPLIFY_FALLBACK } = await import(modUrl('lib/qq-bridge.js'));
 const { createChannelsApiHandler } = await import(modUrl('lib/client-api.js'));
 const { maskSecret } = await import(modUrl('lib/store.js'));
 
@@ -649,6 +649,140 @@ check('待补发：直发后清理更旧 pending', qqBridgeSrc.includes('dropPen
 check('设置端点：GET/POST 支持 quickReplyMs', clientApiSrc.includes('QQ_BRIDGE_QUICK_REPLY') === true, 'client-api 接线');
 check('设置页：快速回复秒数输入存在', clientSrc.includes('快速回复等待（秒）') === true, 'client.js 接线');
 check('设置页：quickReplyMs 保存接线', clientSrc.includes('quickReplyMs:') === true, 'client.js 保存字段');
+
+/* ── 12. 拍板识别：要点走文字 + 收尾走语音（2026-12-04）─────────────────────
+ *   ① detectDecisionReply：多行编号 / 单行原文 / 未命中三种形状；
+ *   ② sendDecisionReplyOnce：要点分条文字、收尾一条语音、内容不重复；
+ *   ③ 语音失败降级：收尾句改走文字，不静默丢；
+ *   ④ tick 端到端：命中拍板 → 文字要点 + 收尾语音；未命中 → 原压缩逻辑。
+ * ------------------------------------------------------------------------- */
+
+// ① 多行编号原文（主人拍板的真实形状）。
+const decisionMulti = [
+  '要你点头的三件：',
+  '一、备份工具修好、把记忆全纳入',
+  '二、人格正文进 v2 当 long 条目',
+  '三、心情定 channels 为唯一权威',
+  '你拍板，我再往下走。',
+].join('\n');
+const dMulti = detectDecisionReply(decisionMulti);
+check('拍板识别：多行原文命中', dMulti.hit === true, `hit=${dMulti.hit}`);
+check('拍板识别：拆出 3 个要点', dMulti.points.length === 3, `points=${dMulti.points.length}，内容=${dMulti.points.join('｜')}`);
+check('拍板识别：保留编号结构', dMulti.points[0].startsWith('一、') === true ? (dMulti.points[1].startsWith('二、') === true ? dMulti.points[2].startsWith('三、') : false) : false, dMulti.points.join('｜'));
+check('拍板识别：收尾句单独抽出', dMulti.tail.includes('你拍板') === true, `tail=${dMulti.tail}`);
+check('拍板识别：要点不含收尾句', dMulti.points.join('').includes('你拍板') === false, dMulti.points.join('｜'));
+let dMultiShort = true;
+for (const p of dMulti.points) { if (p.length > 40) dMultiShort = false; }
+check('拍板识别：每条要点 <=40 字', dMultiShort === true, dMulti.points.map((p) => p.length).join(','));
+
+// 单行原文（主人截图里那种一句话连写）。
+const decisionInline = '要你点头的三件：一、备份先修。二、人格进 v2。三、心情定权威。你拍板，我再往下走。';
+const dInline = detectDecisionReply(decisionInline);
+check('拍板识别：单行连写也命中', dInline.hit === true, `hit=${dInline.hit}`);
+check('拍板识别：单行拆出 3 要点', dInline.points.length === 3, `points=${dInline.points.length}，内容=${dInline.points.join('｜')}`);
+check('拍板识别：单行收尾抽出', dInline.tail.includes('你拍板') === true, `tail=${dInline.tail}`);
+
+// 未命中：普通长回复不让拍板逻辑误伤。
+const dMiss = detectDecisionReply('今天扫描了目录，收集文件清单，最后备份全部成功，文件都在。');
+check('拍板识别：普通回复不命中', dMiss.hit === false, `hit=${dMiss.hit}`);
+check('拍板识别：未命中时 points 为空', dMiss.points.length === 0, `points=${dMiss.points.length}`);
+
+// ② sendDecisionReplyOnce：注入语音出口，分离文字/语音两个通道。
+const decisionTexts = [];
+const decisionVoiceCalls = [];
+const decisionCapture = async (url, opts) => {
+  try {
+    const body = JSON.parse(String(opts.body === undefined ? '' : opts.body));
+    const segments = Array.isArray(body.message) ? body.message : [];
+    for (const seg of segments) {
+      if (seg.type === 'text') decisionTexts.push(String(seg.data.text));
+    }
+  } catch (error) {
+    decisionTexts.push('PARSE_ERROR');
+  }
+  return { ok: true, status: 200, json: async () => ({ status: 'ok', retcode: 0 }) };
+};
+let voiceMode = 'sent';
+const rtDecision = createQqBridgeRuntime({
+  log: () => {},
+  fetchImpl: decisionCapture,
+  detectVoiceImpl: async (kind, targetId, text) => {
+    decisionVoiceCalls.push(text);
+    if (voiceMode === 'sent') return { attempted: true, sent: true, keepText: false, reason: 'sent' };
+    return { attempted: true, sent: false, keepText: true, reason: 'tts-failed' };
+  },
+  pollStepMs: 1,
+});
+const dOutcome = await rtDecision.sendDecisionReplyOnce('private', '10001', dMulti);
+check('拍板发送：报告至少发出一条', dOutcome.sentAny === true, `sentAny=${dOutcome.sentAny}`);
+check('拍板发送：语音成功时 voiceSent=true', dOutcome.voiceSent === true, `voiceSent=${dOutcome.voiceSent}`);
+check('拍板发送：文字恰好 3 条要点', decisionTexts.length === 3, `文字条数=${decisionTexts.length}，内容=${decisionTexts.join('｜')}`);
+check('拍板发送：语音恰好 1 条收尾', decisionVoiceCalls.length === 1, `语音条数=${decisionVoiceCalls.length}，内容=${decisionVoiceCalls.join('｜')}`);
+check('拍板发送：收尾语音内容正确', decisionVoiceCalls[0].includes('你拍板') === true, decisionVoiceCalls[0]);
+check('拍板发送：要点文字与收尾不重复', decisionTexts.join('').includes('你拍板') === false, decisionTexts.join('｜'));
+
+// ③ 语音失败降级：收尾句改走文字。
+decisionTexts.length = 0;
+decisionVoiceCalls.length = 0;
+voiceMode = 'failed';
+const dFallback = await rtDecision.sendDecisionReplyOnce('private', '10001', dMulti);
+check('拍板降级：语音失败时 voiceSent=false', dFallback.voiceSent === false, `voiceSent=${dFallback.voiceSent}`);
+check('拍板降级：语音仍尝试过一次', decisionVoiceCalls.length === 1, `语音条数=${decisionVoiceCalls.length}`);
+check('拍板降级：收尾句降级为文字（共 4 条）', decisionTexts.length === 4, `文字条数=${decisionTexts.length}，内容=${decisionTexts.join('｜')}`);
+check('拍板降级：收尾文字内容正确', decisionTexts[decisionTexts.length - 1].includes('你拍板') === true, decisionTexts[decisionTexts.length - 1]);
+rtDecision.stop();
+
+// ④ tick 端到端：命中拍板 → 文字要点 + 收尾语音；未命中 → 原压缩逻辑。
+const tickTexts = [];
+const tickVoices = [];
+const tickCapture = async (url, opts) => {
+  try {
+    const body = JSON.parse(String(opts.body === undefined ? '' : opts.body));
+    const segments = Array.isArray(body.message) ? body.message : [];
+    for (const seg of segments) {
+      if (seg.type === 'text') tickTexts.push(String(seg.data.text));
+    }
+  } catch (error) {
+    tickTexts.push('PARSE_ERROR');
+  }
+  return { ok: true, status: 200, json: async () => ({ status: 'ok', retcode: 0 }) };
+};
+let tickWaitValue = null;
+const rtDecisionTick = createQqBridgeRuntime({
+  log: () => {},
+  fetchImpl: tickCapture,
+  readWaitValueImpl: async () => tickWaitValue,
+  detectVoiceImpl: async (kind, targetId, text) => {
+    tickVoices.push(text);
+    return { attempted: true, sent: true, keepText: false, reason: 'sent' };
+  },
+  pollStepMs: 1,
+});
+const decisionRecord = { event: { type: 'assistant/message', seq: 88, data: { message: { content: [{ type: 'text', text: decisionMulti }] } } } };
+writeChannelsJson({ bridgePendingReplies: [{ key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-d', baselineSeq: 10, queuedAt: Date.now() }] });
+tickWaitValue = { running: false, reason: 'idle', output: { records: [decisionRecord] } };
+await rtDecisionTick.runPendingReplyTick();
+check('拍板 tick：命中后要点走文字', tickTexts.length === 3, `文字条数=${tickTexts.length}，内容=${tickTexts.join('｜')}`);
+check('拍板 tick：收尾走语音一次', tickVoices.length === 1, `语音条数=${tickVoices.length}，内容=${tickVoices.join('｜')}`);
+check('拍板 tick：发出后 pending 移除', readChannelsJson().bridgePendingReplies.length === 0, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
+
+// 未命中拍板：沿用原压缩逻辑（回归）。
+tickTexts.length = 0;
+tickVoices.length = 0;
+const plainRecord = { event: { type: 'assistant/message', seq: 99, data: { message: { content: [{ type: 'text', text: '长任务做完啦，备份全部成功，文件都在，随时可以查。' }] } } } };
+writeChannelsJson({ bridgePendingReplies: [{ key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-p', baselineSeq: 10, queuedAt: Date.now() }] });
+tickWaitValue = { running: false, reason: 'idle', output: { records: [plainRecord] } };
+await rtDecisionTick.runPendingReplyTick();
+check('回归：未命中拍板仍走压缩逻辑', tickTexts.length >= 1 ? (tickTexts.length <= 3 ? true : false) : false, `文字条数=${tickTexts.length}`);
+check('回归：未命中拍板不触发收尾语音', tickVoices.length === 0, `语音条数=${tickVoices.length}`);
+rtDecisionTick.stop();
+
+// 静态接线断言。
+check('拍板识别：simplifyForQQ 前置调用 detectDecisionReply', qqBridgeSrc.includes('if (decision.hit === true) return decision.points;') === true, '简化入口接线');
+check('拍板识别：tick 命中走 sendDecisionReply', qqBridgeSrc.includes('const outcome = await sendDecisionReply(kind, targetId, decision);') === true, 'tick 接线');
+check('拍板识别：收尾复用 trySendVoiceReply 通道', qqBridgeSrc.includes('voice = await trySendVoiceReply(kind, targetId, tail);') === true, '语音复用接线');
+check('拍板识别：语音失败降级为文字', qqBridgeSrc.includes('已降级为文字') === true, '失败可见');
+check('拍板识别：新行无 &&/||/?? 增量', qqOps.length === 0, `operators=${qqOps.join(',')}`);
 
 /* ── 收尾 ─────────────────────────────────────────────────────────────────── */
 
