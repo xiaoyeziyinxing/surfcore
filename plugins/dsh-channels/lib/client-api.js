@@ -1743,7 +1743,39 @@ export function createChannelsApiHandler(guards) {
         return;
       }
     }
-    json(res, 400, { ok: false, code: 'QQ_PROACTIVE_ACTION', error: `不支持的动作：${action === '' ? '（空）' : action}`, hint: '可用动作：status / trigger-now' });
+    if (action === 'recall-now') {
+      // 聊天中联想：立即对该会话跑一次（忽略概率与间隔轮数；仍要求召回非空）。
+      const key = typeof bodyObj.key === 'string' ? bodyObj.key.trim() : '';
+      if (key === '') {
+        json(res, 400, { ok: false, code: 'QQ_CHAT_RECALL_KEY_MISSING', error: '没传会话 key', hint: 'POST { action: "recall-now", key: "private:1427162657" }（key 见 /qq-bridge 的 sessions）' });
+        return;
+      }
+      try {
+        const bridge = getQqBridge(linkLog);
+        const report = await bridge.triggerChatRecallNow({ key });
+        const reportObj = plainObjectOf(report) ? report : {};
+        if (reportObj.ok === false) {
+          json(res, 400, { ok: false, code: String(reportObj.code ? reportObj.code : 'QQ_CHAT_RECALL_KEY'), error: String(reportObj.error ? reportObj.error : '会话 key 认不出'), hint: String(reportObj.hint ? reportObj.hint : 'key 形如 private:1427162657 或 group:123456') });
+          return;
+        }
+        const sent = reportObj.sent === true;
+        json(res, 200, {
+          ok: true,
+          key,
+          sent,
+          reason: typeof reportObj.reason === 'string' ? reportObj.reason : '',
+          preview: typeof reportObj.preview === 'string' ? reportObj.preview : '',
+          note: sent
+            ? '已追加一条联想消息（预览已截断；这是独立的一条，不混进正常回复）'
+            : '这轮没发出去：看 reason（no-memory 表示没有可用的记忆召回，不会硬编话题；in-flight 表示会话还在忙）',
+        });
+        return;
+      } catch (error) {
+        json(res, 500, { ok: false, code: 'QQ_CHAT_RECALL_TRIGGER', error: `联想失败：${String(error ? error.message : error)}`, hint: '确认 DSH 在线、独立 QQ 桥已开启、该会话已存在，然后重试' });
+        return;
+      }
+    }
+    json(res, 400, { ok: false, code: 'QQ_PROACTIVE_ACTION', error: `不支持的动作：${action === '' ? '（空）' : action}`, hint: '可用动作：status / trigger-now / recall-now' });
   }
 
   /* ── B站 行为调度器 + 抖音行为（2026-12-03 架构独立化 Phase E）──────────────

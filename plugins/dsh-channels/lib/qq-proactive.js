@@ -30,6 +30,12 @@ export const PROACTIVE_TICK_MS = 5 * 60 * 1000;
 /**
  * 配置默认值（channels.json 顶层 qqBridge.proactive）。
  * enabled 默认关：主动开口是「会主动发消息」的能力，必须主人自己在设置页开启。
+ *
+ * chatRecall*（2026-12-04）：聊天中的记忆联想找话题，复用同一段配置，不新增顶层字段。
+ * 默认关、20% 概率、至少隔 3 轮——「偶尔」而不是「每轮都补一句」。
+ * 光靠概率挡不住连续触发（2026-12-04 主人要求「每轮找话题做个上限，不要一直触发」），
+ * 再加两道次数硬上限：chatRecallMaxPerDay 每天 2 次、chatRecallMaxPerSession 每段
+ * 对话 5 次；0 = 不限，enabled 仍是总闸。判定顺序：总闸 → 两道上限 → 概率。
  */
 export function proactiveDefaults() {
   return {
@@ -39,6 +45,11 @@ export function proactiveDefaults() {
     quietStart: '23:30',
     quietEnd: '08:30',
     maxPerDay: 3,
+    chatRecallEnabled: false,
+    chatRecallChance: 0.2,
+    chatRecallMinTurns: 3,
+    chatRecallMaxPerDay: 2,
+    chatRecallMaxPerSession: 5,
   };
 }
 
@@ -115,6 +126,28 @@ export function normalizeProactive(raw) {
   if (qs >= 0) out.quietStart = String(raw.quietStart).trim();
   const qe = parseHHMM(raw.quietEnd);
   if (qe >= 0) out.quietEnd = String(raw.quietEnd).trim();
+  // 聊天中联想（2026-12-04）：概率夹在 0~1，间隔轮数取 >= 0 的整数。
+  if (typeof raw.chatRecallEnabled === 'boolean') out.chatRecallEnabled = raw.chatRecallEnabled;
+  const chance = finiteOr(raw.chatRecallChance, NaN);
+  if (Number.isFinite(chance)) {
+    if (chance >= 0) {
+      if (chance <= 1) out.chatRecallChance = chance;
+      else out.chatRecallChance = 1;
+    }
+  }
+  const gap = finiteOr(raw.chatRecallMinTurns, NaN);
+  if (Number.isFinite(gap)) {
+    if (gap >= 0) out.chatRecallMinTurns = Math.floor(gap);
+  }
+  // 次数硬上限（2026-12-04）：>= 0 的整数，0 表示不限；非法 / 缺失回落默认 2 / 5。
+  const recallDayCap = finiteOr(raw.chatRecallMaxPerDay, NaN);
+  if (Number.isFinite(recallDayCap)) {
+    if (recallDayCap >= 0) out.chatRecallMaxPerDay = Math.floor(recallDayCap);
+  }
+  const recallSessionCap = finiteOr(raw.chatRecallMaxPerSession, NaN);
+  if (Number.isFinite(recallSessionCap)) {
+    if (recallSessionCap >= 0) out.chatRecallMaxPerSession = Math.floor(recallSessionCap);
+  }
   return out;
 }
 
@@ -272,6 +305,179 @@ export function buildProactivePrompt({ idleHours, memoryContext } = {}) {
   return lines.join('\n');
 }
 
+/* ── 聊天中联想（对话内追加一条，2026-12-04） ─────────────────────────────── */
+
+/**
+ * 「跳过」的标记：内部 prompt 让模型不想说时只回一个短横线。
+ * 只要回复里去掉空白与常见包装后等于它（或空），就当作「不发送」。
+ */
+export const CHAT_RECALL_SKIP = '-';
+
+/** 去掉包裹用的引号/括号/句末标点，用于判定「这就是个跳过标记」。 */
+function bareMarker(text) {
+  let s = String(text === undefined ? '' : (text === null ? '' : text)).trim();
+  s = s.replace(/^[「『"'“”‘’（(【\[]+/, '');
+  s = s.replace(/[」』"'“”‘’）)】\]]+$/, '');
+  s = s.replace(/[。．.，,！!~～\s]+$/g, '');
+  return s.trim();
+}
+
+/**
+ * 这一句该不该发出去？
+ *
+ * 拒绝口径（宁可少发，不要发一句「好」「嗯」来凑）：
+ *   · 空串 / 只有标点 → 不发
+ *   · 等于跳过标记（-、—、无、跳过、算了）→ 不发
+ *   · 明显是拒绝/自我说明（不想说、跳过、没什么可说、这段是系统提示…）→ 不发
+ *   · 纯英文占位（none / skip / null）→ 不发
+ */
+export function shouldSendChatRecall(text) {
+  const raw = String(text === undefined ? '' : (text === null ? '' : text)).trim();
+  if (raw === '') return false;
+  const bare = bareMarker(raw);
+  if (bare === '') return false;
+  const marks = ['-', '--', '—', '——', '无', '没有', '跳过', '算了', '不说', '不想说'];
+  for (const mark of marks) {
+    if (bare === mark) return false;
+  }
+  const lower = bare.toLowerCase();
+  const placeholders = ['none', 'skip', 'null', 'n/a', 'na', 'no'];
+  for (const one of placeholders) {
+    if (lower === one) return false;
+  }
+  // 模型把「我该不该说」的想法写出来了：不是要发的话。
+  const refusals = ['不想说', '没什么可说', '没什么好说', '跳过', '这不合适', '就不说了'];
+  for (const one of refusals) {
+    if (bare.includes(one)) return false;
+  }
+  if (/^（?系统提示/.test(bare)) return false;
+  return true;
+}
+
+/* ── 联想的次数上限（2026-12-04：光靠概率会连续触发，加两道硬上限） ───────── */
+
+/**
+ * 「一段对话」的切分阈值：距主人上次消息（lastIncomingAt）超过 30 分钟，
+ * 视为新的一段对话，段计数归零（主人要求）。
+ */
+export const CHAT_RECALL_SESSION_GAP_MS = 30 * 60 * 1000;
+
+/** 今日已联想次数（chatRecallDay 不是今天就按 0 算：跨天自动重置）。 */
+export function chatRecallDayCountOf(conv, now) {
+  const c = isPlainObject(conv) ? conv : {};
+  const today = localDayKey(now);
+  const storedDay = String(c.chatRecallDay === undefined ? '' : (c.chatRecallDay === null ? '' : c.chatRecallDay));
+  if (storedDay !== today) return 0;
+  return Math.max(0, Math.floor(numOr0(c.chatRecallDayCount)));
+}
+
+/** 本段对话已联想次数（距主人上次消息超过 30 分钟 → 新一段，按 0 算）。 */
+export function chatRecallSessionCountOf(conv, now) {
+  const c = isPlainObject(conv) ? conv : {};
+  const count = Math.max(0, Math.floor(numOr0(c.chatRecallSessionCount)));
+  const lastIn = numOr0(c.lastIncomingAt);
+  if (lastIn <= 0) return count;
+  const at = finiteOr(now, Date.now());
+  if (at - lastIn > CHAT_RECALL_SESSION_GAP_MS) return 0;
+  return count;
+}
+
+/**
+ * 聊天中联想的判定（纯函数）。
+ *
+ * 条件（按序检查，全部满足才联想）：
+ *   1. config.chatRecallEnabled === true（总闸，始终最先看）
+ *   2. 该会话不在轮次中（inFlight === false）
+ *   3. 今日次数 < chatRecallMaxPerDay（0 = 不限）—— 硬上限，概率再高也不触发
+ *   4. 本段对话次数 < chatRecallMaxPerSession（0 = 不限）—— 同上
+ *   5. 随机命中（rand < chatRecallChance；chance <= 0 直接不联想）
+ *   6. 距上次联想 >= chatRecallMinTurns 轮（用 turnCount - lastChatRecallTurn 算）
+ *
+ * 上限计数带惰性重置：chatRecallDay 不是今天就按 0 算（跨天重置）；距主人上次
+ * 消息超过 30 分钟段计数按 0 算（新一段对话）。真正的写回发生在联想成功后
+ * （两个计数各 +1，见 attemptOne），被上限挡住的轮次不计数。
+ *
+ * @param {{ conv: object, config: object, inFlight: boolean, rand: number, force: boolean, now: number }} input
+ * @returns {{ trigger: boolean, reason: string, turnGap: number, dayCount: number, sessionCount: number }}
+ */
+export function decideChatRecall(input = {}) {
+  const i = isPlainObject(input) ? input : {};
+  const cfg = normalizeProactive(i.config);
+  const conv = isPlainObject(i.conv) ? i.conv : {};
+  const at = finiteOr(i.now, Date.now());
+  const turns = Math.max(0, Math.floor(numOr0(conv.turnCount)));
+  const lastTurn = Math.max(0, Math.floor(numOr0(conv.lastChatRecallTurn)));
+  const turnGap = lastTurn <= 0 ? turns : turns - lastTurn;
+  const dayCount = chatRecallDayCountOf(conv, at);
+  const sessionCount = chatRecallSessionCountOf(conv, at);
+  const out = { trigger: false, reason: '', turnGap, dayCount, sessionCount };
+  if (i.inFlight === true) {
+    out.reason = 'in-flight';
+    return out;
+  }
+  if (i.force !== true) {
+    if (cfg.chatRecallEnabled !== true) {
+      out.reason = 'disabled';
+      return out;
+    }
+    // 两道次数上限先于概率（2026-12-04 主人要求）：任一到达就不再触发。
+    if (cfg.chatRecallMaxPerDay > 0) {
+      if (dayCount >= cfg.chatRecallMaxPerDay) {
+        out.reason = 'max-per-day';
+        return out;
+      }
+    }
+    if (cfg.chatRecallMaxPerSession > 0) {
+      if (sessionCount >= cfg.chatRecallMaxPerSession) {
+        out.reason = 'max-per-session';
+        return out;
+      }
+    }
+    if (cfg.chatRecallChance <= 0) {
+      out.reason = 'chance-zero';
+      return out;
+    }
+    if (cfg.chatRecallMinTurns > 0) {
+      if (lastTurn > 0) {
+        if (turnGap < cfg.chatRecallMinTurns) {
+          out.reason = 'min-turns';
+          return out;
+        }
+      }
+    }
+    const r = finiteOr(i.rand, NaN);
+    if (Number.isFinite(r)) {
+      if (r >= cfg.chatRecallChance) {
+        out.reason = 'miss';
+        return out;
+      }
+    }
+  }
+  out.trigger = true;
+  out.reason = i.force === true ? 'forced' : 'hit';
+  return out;
+}
+
+/**
+ * 聊天中联想的内部 prompt。
+ *
+ * 与主动开口的关键区别：这段**不塞进 composePrompt**，它是一次独立的 session/prompt，
+ * 发完单独取回复、单独发一条消息。composePrompt 仍然是纯原话（2026-12-03 修复不能被破坏）。
+ *
+ * 必须写清「这是给你自己看的，不是主人说的话」，否则模型会把它当主人发言回答。
+ */
+export function buildChatRecallPrompt({ lastText, memoryContext } = {}) {
+  const said = clip(String(lastText === undefined ? '' : (lastText === null ? '' : lastText)).replace(/\s+/g, ' ').trim(), 120);
+  const memory = String(memoryContext === undefined ? '' : (memoryContext === null ? '' : memoryContext)).trim();
+  const lines = [];
+  lines.push('（系统提示：这段是给你自己看的，不是主人说的话。');
+  if (said !== '') lines.push(`刚才聊到：${said}`);
+  lines.push(`相关记忆：\n${memory}`);
+  lines.push('如果你想顺着记忆补一句相关的话题，就用你平时的口吻说一句短的；');
+  lines.push(`不想说就只回复一个「${CHAT_RECALL_SKIP}」表示跳过，什么都别发。）`);
+  return lines.join('\n');
+}
+
 /* ── key 解析（private:123 / group:456） ──────────────────────────────────── */
 
 /** 'private:123' → { kind:'private', targetId:'123' }；认不出给空 kind。 */
@@ -289,6 +495,217 @@ export function splitConversationKey(key) {
 }
 
 /* ── 控制器（依赖全注入，冒烟纯内存） ─────────────────────────────────────── */
+
+/**
+ * 聊天中联想的控制器（2026-12-04）。
+ *
+ * 与 createProactiveController 的分工：那个是「主人很久没说话 → 主动开口」的定时路径，
+ * 这个是「刚正常回完一句 → 偶尔顺着记忆再补一句」的对话内路径。两者共用
+ * channels.json 的 qqBridge.proactive 配置段，但判定与记账互不影响。
+ *
+ * deps：
+ *   readConfig()        → qqBridge.proactive 原始对象
+ *   readConversations() → bridgeConversations（key → 会话状态）
+ *   remember(key, patch) → 写回会话状态（复用 rememberTurn；只并字段、不覆盖）
+ *   inFlight(key)       → 该会话是否还在轮次中
+ *   recall({ key, text }) → 记忆召回文本（异步；空串=没有可用记忆）
+ *   generate({ key, kind, targetId, conv, config, lastText, memoryContext }) → 文本（异步）
+ *   send({ key, kind, targetId, text }) → 是否发出（异步布尔）
+ *   rand()              → 0~1 随机数（测试注入确定值）
+ *   log(msg)
+ *   nowFn()
+ */
+export function createChatRecallController(deps = {}) {
+  const d = isPlainObject(deps) ? deps : {};
+  const log = typeof d.log === 'function' ? d.log : () => {};
+  const nowFn = typeof d.nowFn === 'function' ? d.nowFn : () => Date.now();
+  const readConfig = typeof d.readConfig === 'function' ? d.readConfig : () => ({});
+  const readConversations = typeof d.readConversations === 'function' ? d.readConversations : () => ({});
+  const remember = typeof d.remember === 'function' ? d.remember : () => {};
+  const inFlight = typeof d.inFlight === 'function' ? d.inFlight : () => false;
+  const recall = typeof d.recall === 'function' ? d.recall : null;
+  const generate = typeof d.generate === 'function' ? d.generate : null;
+  const send = typeof d.send === 'function' ? d.send : null;
+  const rand = typeof d.rand === 'function' ? d.rand : () => Math.random();
+
+  let lastReport = null;
+
+  function configOf() {
+    try {
+      return normalizeProactive(readConfig());
+    } catch {
+      return proactiveDefaults();
+    }
+  }
+
+  function convOf(key) {
+    try {
+      const all = readConversations();
+      if (isPlainObject(all)) {
+        if (isPlainObject(all[key])) return all[key];
+      }
+      return {};
+    } catch {
+      return {};
+    }
+  }
+
+  /**
+   * 对一个会话跑一次联想（在正常回复已经发出之后调用）。
+   *
+   * 任何一步失败都**不抛**：返回 { sent:false, reason }，调用方（dispatchTurn）
+   * 已经发完主回复，这里绝不能让主链路出现异常。
+   */
+  async function attemptOne({ key, kind, targetId, lastText, force, config, now }) {
+    const result = { key, sent: false, reason: '', preview: '', skipped: false };
+    // 调用方没显式传 config（例如桥接在 dispatchTurn 的 finally 里直接调）时，
+    // 必须自己读一次配置——否则归一后成了「全默认=关闭」，功能会静默失效。
+    const cfg = isPlainObject(config) ? normalizeProactive(config) : configOf();
+    const at = Number.isFinite(Number(now)) ? Number(now) : nowFn();
+    const conv = convOf(key);
+    let busyNow = false;
+    try { busyNow = inFlight(key) === true; } catch { busyNow = false; }
+    const verdict = decideChatRecall({
+      conv,
+      config: cfg,
+      inFlight: busyNow,
+      rand: rand(),
+      force,
+      now: at,
+    });
+    if (verdict.trigger !== true) {
+      result.reason = verdict.reason;
+      result.skipped = true;
+      return result;
+    }
+    if (recall === null) {
+      result.reason = 'no-recaller';
+      return result;
+    }
+    let memoryContext = '';
+    try {
+      const recalled = await recall({ key, text: lastText });
+      if (typeof recalled === 'string') memoryContext = recalled.trim();
+    } catch (error) {
+      const msg = error === undefined ? '' : (error.message === undefined ? error : error.message);
+      log(`[聊天联想] ${key} 记忆召回失败（跳过）：${clip(msg, 140)}`);
+      result.reason = 'recall-failed';
+      return result;
+    }
+    if (memoryContext === '') {
+      // 召回为空 → 不硬编话题（需求第 3 条），也不动 prompt。
+      result.reason = 'no-memory';
+      return result;
+    }
+    if (generate === null) {
+      result.reason = 'no-generator';
+      return result;
+    }
+    let text = '';
+    try {
+      const produced = await generate({ key, kind, targetId, conv, config, lastText, memoryContext });
+      if (typeof produced === 'string') text = produced;
+      else if (isPlainObject(produced)) {
+        if (typeof produced.text === 'string') text = produced.text;
+      }
+    } catch (error) {
+      const msg = error === undefined ? '' : (error.message === undefined ? error : error.message);
+      log(`[聊天联想] ${key} 生成失败（不发送）：${clip(msg, 140)}`);
+      result.reason = 'generate-failed';
+      return result;
+    }
+    const candidate = String(text === undefined ? '' : (text === null ? '' : text)).trim();
+    if (shouldSendChatRecall(candidate) !== true) {
+      // 空 / 「-」/ 明显拒绝：不发、不计数（否则会连着一串「嗯」）。
+      log(`[聊天联想] ${key} 这轮没内容（${candidate === '' ? 'empty' : 'declined'}），不发送`);
+      result.reason = candidate === '' ? 'empty-reply' : 'declined';
+      return result;
+    }
+    if (send === null) {
+      result.reason = 'no-sender';
+      return result;
+    }
+    let sentOk = false;
+    try {
+      sentOk = (await send({ key, kind, targetId, text: candidate })) === true;
+    } catch (error) {
+      const msg = error === undefined ? '' : (error.message === undefined ? error : error.message);
+      log(`[聊天联想] ${key} 发送失败：${clip(msg, 140)}`);
+      sentOk = false;
+    }
+    if (sentOk !== true) {
+      result.reason = 'send-failed';
+      return result;
+    }
+    const turns = Math.max(0, Math.floor(numOr0(conv.turnCount)));
+    try {
+      // 只并这几项：不动 lastIncomingAt / lastText / proactive* 等已有字段。
+      remember(key, {
+        lastChatRecallAt: at,
+        lastChatRecallTurn: turns,
+        chatRecallCount: Math.floor(numOr0(conv.chatRecallCount)) + 1,
+        // 两道次数上限的计数（惰性重置在这里一并生效：跨天 / 超 30 分钟按 0 起算再 +1）。
+        chatRecallDay: localDayKey(at),
+        chatRecallDayCount: chatRecallDayCountOf(conv, at) + 1,
+        chatRecallSessionCount: chatRecallSessionCountOf(conv, at) + 1,
+      });
+    } catch (error) {
+      const msg = error === undefined ? '' : (error.message === undefined ? error : error.message);
+      log(`[聊天联想] ${key} 记账失败（消息已发出）：${clip(msg, 120)}`);
+    }
+    log(`[聊天联想] ${key} 已追加一条联想（第 ${turns} 轮）`);
+    result.sent = true;
+    result.reason = 'sent';
+    result.preview = clip(candidate, 80);
+    return result;
+  }
+
+  /** 会话轮次 +1（正常回复发出后由桥接调用），供 minTurns 判定用。 */
+  function noteTurn(key) {
+    const conv = convOf(key);
+    const turns = Math.max(0, Math.floor(numOr0(conv.turnCount))) + 1;
+    try {
+      remember(key, { turnCount: turns });
+    } catch {
+      // 计数写不进去只是让联想更频繁一点，不该影响主链路。
+    }
+    return turns;
+  }
+
+  function status() {
+    const report = lastReport;
+    return {
+      ok: true,
+      config: configOf(),
+      lastAt: report === null ? 0 : numOr0(report.at),
+      lastSent: report === null ? 0 : (report.sent === true ? 1 : 0),
+      lastReason: report === null ? '' : String(report.reason === undefined ? '' : report.reason),
+    };
+  }
+
+  /**
+   * 手动跑一次（API recall-now）：忽略概率、间隔轮数与两道次数上限（明确的人为
+   * 动作，成功后计数照加），仍然跳过进行中的会话、仍然要求召回非空
+   * （否则只会得到一句硬编的话题）。
+   */
+  async function recallNow({ key, kind, targetId, lastText } = {}) {
+    const now = nowFn();
+    const config = configOf();
+    const one = await attemptOne({ key, kind, targetId, lastText, force: true, config, now });
+    const report = {
+      ok: true,
+      forced: true,
+      at: now,
+      sent: one.sent === true,
+      reason: one.reason,
+      preview: one.preview,
+    };
+    lastReport = report;
+    return report;
+  }
+
+  return { attemptOne, recallNow, noteTurn, status, config: configOf };
+}
 
 /**
  * 主动开口控制器。
@@ -491,6 +908,14 @@ export default {
   cooldownBaseOf,
   decideProactive,
   buildProactivePrompt,
+  CHAT_RECALL_SKIP,
+  CHAT_RECALL_SESSION_GAP_MS,
+  chatRecallDayCountOf,
+  chatRecallSessionCountOf,
+  shouldSendChatRecall,
+  decideChatRecall,
+  buildChatRecallPrompt,
+  createChatRecallController,
   splitConversationKey,
   createProactiveController,
   clip,

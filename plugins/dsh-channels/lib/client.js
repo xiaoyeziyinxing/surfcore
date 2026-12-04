@@ -1393,9 +1393,11 @@ window.__ModuleLoader__.load({
      */
     function ProactiveCard() {
       const [status, setStatus] = useState("loading");
-      const [pro, setPro] = useState({ enabled: false, idleHours: "4", cooldownHours: "6", quietStart: "23:30", quietEnd: "08:30", maxPerDay: "3" });
+      const [pro, setPro] = useState({ enabled: false, idleHours: "4", cooldownHours: "6", quietStart: "23:30", quietEnd: "08:30", maxPerDay: "3", chatRecallEnabled: false, chatRecallChance: "20", chatRecallMinTurns: "3", chatRecallMaxPerDay: "2", chatRecallMaxPerSession: "5" });
       const [busy, setBusy] = useState("");
       const [msg, setMsg] = useState(null);
+      const [recallKey, setRecallKey] = useState("");
+      const [sessions, setSessions] = useState([]);
 
       const load = useCallback(async () => {
         const r = await qqBridgeRequest(null);
@@ -1408,7 +1410,14 @@ window.__ModuleLoader__.load({
             quietStart: typeof p.quietStart === "string" ? p.quietStart : "23:30",
             quietEnd: typeof p.quietEnd === "string" ? p.quietEnd : "08:30",
             maxPerDay: String(p.maxPerDay === undefined ? 3 : p.maxPerDay),
+            chatRecallEnabled: p.chatRecallEnabled === true,
+            chatRecallChance: String(Math.round(Number(p.chatRecallChance === undefined ? 0.2 : p.chatRecallChance) * 100)),
+            chatRecallMinTurns: String(p.chatRecallMinTurns === undefined ? 3 : p.chatRecallMinTurns),
+            chatRecallMaxPerDay: String(p.chatRecallMaxPerDay === undefined ? 2 : p.chatRecallMaxPerDay),
+            chatRecallMaxPerSession: String(p.chatRecallMaxPerSession === undefined ? 5 : p.chatRecallMaxPerSession),
           });
+          const list = Array.isArray(r.sessions) ? r.sessions : [];
+          setSessions(list);
           setStatus("ready");
           return;
         }
@@ -1430,6 +1439,11 @@ window.__ModuleLoader__.load({
             quietStart: pro.quietStart,
             quietEnd: pro.quietEnd,
             maxPerDay: Number(pro.maxPerDay),
+            chatRecallEnabled: pro.chatRecallEnabled === true,
+            chatRecallChance: Number(pro.chatRecallChance) / 100,
+            chatRecallMinTurns: Number(pro.chatRecallMinTurns),
+            chatRecallMaxPerDay: Number(pro.chatRecallMaxPerDay),
+            chatRecallMaxPerSession: Number(pro.chatRecallMaxPerSession),
           },
         });
         setBusy("");
@@ -1466,12 +1480,33 @@ window.__ModuleLoader__.load({
         setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "触发失败") + "\n→ " + (r.hint ? r.hint : "确认独立 QQ 桥已开启、会话已存在") });
       }, [load]);
 
+      // 聊天中联想：立即对该会话跑一次（忽略概率与间隔轮数，仍要求召回非空）。
+      const recallNow = useCallback(async () => {
+        const key = String(recallKey === "" ? (sessions.length > 0 ? sessions[0] : "") : recallKey).trim();
+        if (key === "") {
+          setMsg({ kind: "warn", text: "先填一个会话 key（形如 private:1427162657），或先让桥接跑过一轮对话" });
+          return;
+        }
+        setBusy("recall");
+        const r = await qqProactiveRequest({ action: "recall-now", key });
+        setBusy("");
+        if (r.ok === true) {
+          if (r.sent === true) {
+            setMsg({ kind: "ok", text: "✓ " + key + " 已追加一条联想：" + (r.preview ? r.preview : "（已发出）") + "\n" + (r.note ? r.note : "") });
+          } else {
+            setMsg({ kind: "warn", text: "✗ " + key + " 没发出去（" + (r.reason ? r.reason : "未知") + "）\n→ " + (r.note ? r.note : "") });
+          }
+          await load();
+          return;
+        }
+        setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "联想失败") + "\n→ " + (r.hint ? r.hint : "确认独立 QQ 桥已开启、会话已存在") });
+      }, [recallKey, sessions, load]);
+
       if (status === "unavailable") {
         return h("div", { className: "cqw-card" },
           h("h4", null, "主动开口（自动聊天）", h("span", { className: "cqw-badge" }, "不可用")),
           msg !== null ? h("div", { className: "cqw-msg cqw-err" }, msg.text) : null);
       }
-
       const rows = [];
       rows.push(h("p", null, "最后一次聊天超过设定时长后，自己结合记忆联想主动说一句。只在独立 QQ 桥开启时工作；安静时段、两次间隔内、当天次数用完时都不会发。"));
       if (status === "loading") {
@@ -1490,9 +1525,30 @@ window.__ModuleLoader__.load({
           h("input", { className: "cqw-input", value: pro.quietStart, onChange: (e) => setPro({ ...pro, quietStart: e.target.value }), placeholder: "23:30" })));
         rows.push(h(Field, { label: "安静时段（结束）", hint: "北京时间 HH:MM；两个时间填一样表示不设安静时段" },
           h("input", { className: "cqw-input", value: pro.quietEnd, onChange: (e) => setPro({ ...pro, quietEnd: e.target.value }), placeholder: "08:30" })));
+
+        // ── 聊天中联想找话题（2026-12-04）──
+        rows.push(h("div", { className: "cqw-hint", style: { marginTop: "12px", paddingTop: "10px", borderTop: ".5px solid var(--dsw-alias-border-l2)" } },
+          "下面这组管聊天中的联想：正常回复发出之后，偶尔顺着记忆再补一句。补的那句是单独一条消息，不会混进正常回复里。每天和每段对话的次数到了上限就不再补。"));
+        rows.push(h(Field, { label: "聊天中联想找话题", hint: "默认关；开启后按下面的概率偶尔追加一条，记忆召回为空就不发" },
+          h(Check, { checked: pro.chatRecallEnabled === true, onChange: (e) => setPro({ ...pro, chatRecallEnabled: e.target.checked }) })));
+        rows.push(h(Field, { label: "每轮触发概率（%）", hint: "0~100；默认 20。填 0 等于不发，填 100 每轮都试一次" },
+          h("input", { className: "cqw-input", type: "number", min: "0", max: "100", step: "5", value: pro.chatRecallChance, onChange: (e) => setPro({ ...pro, chatRecallChance: e.target.value }) })));
+        rows.push(h(Field, { label: "最少间隔轮数", hint: "距上次联想至少隔几轮；默认 3，防止连着补话" },
+          h("input", { className: "cqw-input", type: "number", min: "0", step: "1", value: pro.chatRecallMinTurns, onChange: (e) => setPro({ ...pro, chatRecallMinTurns: e.target.value }) })));
+        rows.push(h(Field, { label: "每天最多几次", hint: "聊天中联想每天最多补几句；按本地日期算，跨天自动重置；默认 2；填 0 表示不限" },
+          h("input", { className: "cqw-input", type: "number", min: "0", step: "1", value: pro.chatRecallMaxPerDay, onChange: (e) => setPro({ ...pro, chatRecallMaxPerDay: e.target.value }) })));
+        rows.push(h(Field, { label: "每段对话最多几次", hint: "同一段连续聊天里最多补几句；隔了 30 分钟没说话就算新一段；默认 5；填 0 表示不限" },
+          h("input", { className: "cqw-input", type: "number", min: "0", step: "1", value: pro.chatRecallMaxPerSession, onChange: (e) => setPro({ ...pro, chatRecallMaxPerSession: e.target.value }) })));
+
         rows.push(h("div", { style: { display: "flex", gap: "8px", marginTop: "8px" } },
           h(Btn, { onClick: () => { void save(undefined); }, disabled: busy === "save" }, busy === "save" ? "保存中…" : "保存设置"),
           h(Btn, { onClick: () => { void trigger(); }, disabled: busy === "trigger" }, busy === "trigger" ? "触发中…" : "立即试一次")));
+
+        rows.push(h(Field, { label: "联想手动测试（会话 key）", hint: "填 private:1427162657 或 group:123456；留空用最近一个会话" },
+          h("input", { className: "cqw-input cqw-wide", value: recallKey, placeholder: sessions.length > 0 ? sessions[0] : "private:1427162657", onChange: (e) => setRecallKey(e.target.value) })));
+        rows.push(h("div", { style: { display: "flex", gap: "8px", marginTop: "8px" } },
+          h(Btn, { onClick: () => { void recallNow(); }, disabled: busy === "recall" }, busy === "recall" ? "联想中…" : "立即联想一次")));
+
         if (msg !== null) {
           const cls = msg.kind === "ok" ? "cqw-msg cqw-ok" : (msg.kind === "err" ? "cqw-msg cqw-err" : "cqw-msg cqw-warn");
           rows.push(h("div", { className: cls, style: { whiteSpace: "pre-wrap" } }, msg.text));

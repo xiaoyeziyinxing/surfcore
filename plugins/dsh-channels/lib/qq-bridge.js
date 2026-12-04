@@ -36,8 +36,11 @@ import { createDshClient, discoverDshBaseUrl, unwrap, getDispatchService } from 
 import {
   PROACTIVE_TICK_MS,
   createProactiveController,
+  createChatRecallController,
   normalizeProactive,
   buildProactivePrompt,
+  buildChatRecallPrompt,
+  splitConversationKey,
   proactiveDefaults,
 } from './qq-proactive.js';
 
@@ -904,10 +907,97 @@ export function createQqBridgeRuntime({ log } = {}) {
     log: note,
   });
 
+  /* ── 聊天中联想（对话内追加一条，2026-12-04）──────────────────────────────
+   * 与主动开口是**两条独立路径**：主动开口由定时器按「多久没说话」触发；
+   * 这条是在正常回复已经发出之后，按概率顺着记忆再补一句。
+   *
+   * 关键：绝不把联想内容塞进 composePrompt（那会污染记忆，2026-12-03 修过）。
+   * 这里发的是**另一条独立的 session/prompt**，取回复后**另外发一条 QQ 消息**。 */
+
+  /** 记忆召回：不可用 / 失败都降级为空串（上层据此跳过，不硬编话题）。 */
+  async function recallForChat({ key, text }) {
+    try {
+      const recalled = await memoryLink.buildContext({ text: text, key });
+      if (typeof recalled === 'string') return recalled;
+      return '';
+    } catch (error) {
+      note(`[聊天联想] ${key} 记忆召回失败（降级为空）：${shortError(error).slice(0, 120)}`);
+      return '';
+    }
+  }
+
+  /** 生成一句联想（内部 prompt → session/prompt → pollReply）。失败返回空串。 */
+  async function generateChatRecall({ key, lastText, memoryContext }) {
+    const prompt = buildChatRecallPrompt({ lastText, memoryContext });
+    const { sessionId } = await ensureSessionForKey(key);
+    const sentAt = Date.now();
+    const api = await ensureDsh();
+    const response = await api.callUnary('session/prompt', { sessionId, mode: 'queue', content: [{ type: 'text', text: prompt }] });
+    const value = unwrap(response, 'session/prompt');
+    const accepted = isPlainObject(value) ? value.accepted : true;
+    if (accepted === false) throw new Error('session/prompt 被拒绝（会话可能刚发过请求）');
+    const reply = await pollReply(sessionId, sentAt);
+    if (reply.text === '') {
+      note(`[聊天联想] ${key} 没拿到内容（${reply.waitState}）`);
+      return '';
+    }
+    return reply.text;
+  }
+
+  /** 联想消息的发送：复用分条发送；也记 lastReplyAt（我确实说了话）。 */
+  async function sendChatRecall({ key, kind, targetId, text }) {
+    const ok = await sendReply(kind, targetId, text);
+    if (ok === true) rememberTurn(key, { lastReplyAt: Date.now() });
+    return ok === true;
+  }
+
+  const chatRecall = createChatRecallController({
+    readConfig: () => readProactiveConfig(),
+    readConversations,
+    remember: (key, patch) => { rememberTurn(key, patch); },
+    inFlight: (key) => {
+      if (busy.has(key)) return true;
+      return pending.has(key);
+    },
+    recall: recallForChat,
+    generate: generateChatRecall,
+    send: sendChatRecall,
+    log: note,
+  });
+
+  /**
+   * 主回复发出后的一次联想尝试。
+   *
+   * 硬要求：**绝不能**影响主链路 —— dispatchTurn 已经发完回复，这里任何异常
+   * 都只落一行日志并返回 null，绝不向上抛、不重试。
+   */
+  async function runChatRecall({ key, kind, targetId, lastText }) {
+    try {
+      return await chatRecall.attemptOne({ key, kind, targetId, lastText });
+    } catch (error) {
+      note(`[聊天联想] ${key} 联想失败（不影响主回复）：${shortError(error).slice(0, 160)}`);
+      return null;
+    }
+  }
+
+  /** 手动测试（API recall-now）：忽略概率与间隔轮数，仍要求召回非空。 */
+  async function triggerChatRecallNow({ key }) {
+    const parts = splitConversationKey(key);
+    if (parts.kind === '') {
+      return { ok: false, code: 'QQ_CHAT_RECALL_KEY', error: '会话 key 认不出（要 private:123 或 group:456）', hint: '传 { action: "recall-now", key: "private:1427162657" }' };
+    }
+    const conv = readConversations()[key];
+    const lastText = isPlainObject(conv) ? String(conv.lastText === undefined ? '' : conv.lastText) : '';
+    return chatRecall.recallNow({ key, kind: parts.kind, targetId: parts.targetId, lastText });
+  }
+
   /** 一条完整轮次：过滤 → 派发判定 → prompt → 投递 → 轮询回复 → 发回 → 情绪/记忆。 */
   async function dispatchTurn({ key, kind, targetId, text, atMe, botId }) {
     if (busy.has(key)) return { skipped: true, reason: 'busy' };
     busy.add(key);
+    // 主回复发出后要不要跑一次联想：先把「种子」记下来，等 busy 释放后再跑
+    // （联想本身要再投一次 prompt，若还在 busy 里会被自己的 inFlight 判定挡掉）。
+    let recallSeed = '';
     try {
       if (state.enabled !== true) return { skipped: true, reason: 'disabled' };
       const cfg = readBridgeConfig();
@@ -956,6 +1046,7 @@ export function createQqBridgeRuntime({ log } = {}) {
       }
       const sent = await sendReply(kind, targetId, reply.text);
       rememberTurn(key, { lastReplyAt: Date.now() });
+      if (sent === true) recallSeed = incoming;
       // 情绪联动（autoEmotionFromText → recordEmotion；失败不拦）。
       try {
         const mood = autoEmotionFromText(reply.text);
@@ -981,6 +1072,13 @@ export function createQqBridgeRuntime({ log } = {}) {
       return { error: message };
     } finally {
       busy.delete(key);
+      if (recallSeed !== '') {
+        // 先记轮次（供 minTurns 判定），再异步跑联想；不 await，绝不拖慢/打断主回复。
+        try { chatRecall.noteTurn(key); } catch { /* 计数失败只是联想更频繁 */ }
+        void runChatRecall({ key, kind, targetId, lastText: recallSeed }).catch((error) => {
+          note(`[聊天联想] ${key} 异常（已忽略）：${shortError(error).slice(0, 160)}`);
+        });
+      }
     }
   }
 
@@ -1251,6 +1349,12 @@ export function createQqBridgeRuntime({ log } = {}) {
     proactiveStatus: () => proactive.status(),
     /** 主动开口：跑一次定时检查（冒烟/调试直接调，不依赖定时器）。 */
     runProactiveTick,
+    /** 聊天中联想：主回复后的一次尝试（冒烟/调试直接调）。 */
+    runChatRecall,
+    /** 聊天中联想：手动对该会话跑一次（API recall-now；忽略概率与间隔轮数）。 */
+    triggerChatRecallNow,
+    /** 聊天中联想：状态视图。 */
+    chatRecallStatus: () => chatRecall.status(),
     status: () => ({
       ok: true,
       enabled: state.enabled,
