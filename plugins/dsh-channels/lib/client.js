@@ -1398,6 +1398,10 @@ window.__ModuleLoader__.load({
       const [msg, setMsg] = useState(null);
       const [recallKey, setRecallKey] = useState("");
       const [sessions, setSessions] = useState([]);
+      // 语音优先回复（2026-12-04）：三个配置的本地编辑态；总开关直接由开关组件给值。
+      const [voiceEnabled, setVoiceEnabled] = useState(false);
+      const [voiceMaxChars, setVoiceMaxChars] = useState("80");
+      const [voiceKeepText, setVoiceKeepText] = useState(true);
 
       const load = useCallback(async () => {
         const r = await qqBridgeRequest(null);
@@ -1416,6 +1420,10 @@ window.__ModuleLoader__.load({
             chatRecallMaxPerDay: String(p.chatRecallMaxPerDay === undefined ? 2 : p.chatRecallMaxPerDay),
             chatRecallMaxPerSession: String(p.chatRecallMaxPerSession === undefined ? 5 : p.chatRecallMaxPerSession),
           });
+          const vr = r.voiceReply ? r.voiceReply : {};
+          setVoiceEnabled(vr.enabled === true);
+          setVoiceMaxChars(String(vr.maxChars === undefined ? 80 : vr.maxChars));
+          setVoiceKeepText(vr.keepText !== false);
           const list = Array.isArray(r.sessions) ? r.sessions : [];
           setSessions(list);
           setStatus("ready");
@@ -1502,6 +1510,36 @@ window.__ModuleLoader__.load({
         setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "联想失败") + "\n→ " + (r.hint ? r.hint : "确认独立 QQ 桥已开启、会话已存在") });
       }, [recallKey, sessions, load]);
 
+      // 语音优先（2026-12-04）：保存三个开关（不传 nextEnabled = 保持当前开关值，只改字数/文字版）。
+      const saveVoiceReply = useCallback(async (nextEnabled) => {
+        setBusy("voice");
+        const r = await qqBridgeRequest({
+          action: "set",
+          voiceReplyEnabled: nextEnabled === undefined ? voiceEnabled === true : nextEnabled === true,
+          voiceReplyMaxChars: Number(voiceMaxChars),
+          voiceReplyKeepText: voiceKeepText === true,
+        });
+        setBusy("");
+        if (r.ok === true) {
+          await load();
+          setMsg({ kind: "ok", text: "✓ " + (r.note ? r.note : "语音优先设置已保存") });
+          return;
+        }
+        setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "保存失败") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
+      }, [voiceEnabled, voiceMaxChars, voiceKeepText, load]);
+
+      // 语音优先（2026-12-04）：TTS 通路测试 —— 只合成不发送，不碰会话与配额。
+      const runVoiceTest = useCallback(async () => {
+        setBusy("voicetest");
+        const r = await qqProactiveRequest({ action: "voice-test" });
+        setBusy("");
+        if (r.ok === true) {
+          setMsg({ kind: "ok", text: "✓ TTS 通路正常\n" + (r.note ? r.note : "") + "\n测试音频（路径已脱敏）：" + (r.path ? r.path : "（未返回路径）") + (r.exists === true ? "（已落盘）" : "") });
+          return;
+        }
+        setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "TTS 通路测试失败") + "\n→ " + (r.hint ? r.hint : "确认本地 TTS 服务（8765）在跑") + "\n聊天回复不受影响：语音失败会自动降级为文字" });
+      }, []);
+
       if (status === "unavailable") {
         return h("div", { className: "cqw-card" },
           h("h4", null, "主动开口（自动聊天）", h("span", { className: "cqw-badge" }, "不可用")),
@@ -1548,6 +1586,19 @@ window.__ModuleLoader__.load({
           h("input", { className: "cqw-input cqw-wide", value: recallKey, placeholder: sessions.length > 0 ? sessions[0] : "private:1427162657", onChange: (e) => setRecallKey(e.target.value) })));
         rows.push(h("div", { style: { display: "flex", gap: "8px", marginTop: "8px" } },
           h(Btn, { onClick: () => { void recallNow(); }, disabled: busy === "recall" }, busy === "recall" ? "联想中…" : "立即联想一次")));
+
+        // ── 语音优先回复（2026-12-04）──
+        rows.push(h("div", { className: "cqw-hint", style: { marginTop: "12px", paddingTop: "10px", borderTop: ".5px solid var(--dsw-alias-border-l2)" } },
+          "下面这组管语音优先回复：开着的时候，不超过字数上限的回复会先合成一条语音发出来（用「语音」页签里配的音色），主动开口与聊天联想同样生效。TTS 失败或网关不支持语音时自动退回文字，不会卡住正常聊天；连续 3 次失败会自动停用本轮语音（重启 DSH 恢复）。"));
+        rows.push(h(Field, { label: "语音优先回复", hint: "默认关；正常回复、主动开口、聊天联想三条路径统一生效" },
+          h(Check, { checked: voiceEnabled === true, onChange: (e) => { setVoiceEnabled(e.target.checked); void saveVoiceReply(e.target.checked); } })));
+        rows.push(h(Field, { label: "超过多少字仍发文字", hint: "回复超过这个字数就只发文字（长内容语音体验差）；默认 80，范围 10~600" },
+          h("input", { className: "cqw-input", type: "number", min: "10", max: "600", step: "10", value: voiceMaxChars, onChange: (e) => setVoiceMaxChars(e.target.value) })));
+        rows.push(h(Field, { label: "同时发文字版", hint: "语音发出后是否把文字也发一遍，方便对照；默认开" },
+          h(Check, { checked: voiceKeepText === true, onChange: (e) => setVoiceKeepText(e.target.checked) })));
+        rows.push(h("div", { style: { display: "flex", gap: "8px", marginTop: "8px" } },
+          h(Btn, { onClick: () => { void saveVoiceReply(undefined); }, disabled: busy === "voice" }, busy === "voice" ? "保存中…" : "保存语音设置"),
+          h(Btn, { onClick: () => { void runVoiceTest(); }, disabled: busy === "voicetest" }, busy === "voicetest" ? "合成中…" : "测一次 TTS 通路（不真发消息）")));
 
         if (msg !== null) {
           const cls = msg.kind === "ok" ? "cqw-msg cqw-ok" : (msg.kind === "err" ? "cqw-msg cqw-err" : "cqw-msg cqw-warn");

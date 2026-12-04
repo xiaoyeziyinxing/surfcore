@@ -1,0 +1,415 @@
+#!/usr/bin/env node
+/**
+ * 语音优先回复冒烟脚本（plugins/dsh-channels/scripts/test-voice-reply-smoke.mjs）。
+ *
+ * 覆盖（全部离线：fetchImpl 注入 TTS 与 OneBot 两个假端点，不碰真实 8765 / 3000 / channels.json）：
+ *   1. 开关关 → 纯文字（现状行为：零 TTS 调用、零语音段）
+ *   2. 开关开 + TTS 成功 + keepText=true → 先语音后文字（顺序钉死）；语音段 file 是真实存在的 wav 路径
+ *   2b. keepText=false → 只发语音一条，文字不再发
+ *   3. 文本超长（> min(voiceReplyMaxChars, voice.maxChars)）→ 纯文字（门禁先拦，不算失败）
+ *   4. TTS 失败 → 降级纯文字，streak +1
+ *   4b. 连续 3 次 TTS 失败 → 本轮停用语音（streak 锁：第 4 次不再调 TTS，文字照发）
+ *   5. TTS 成功但 OneBot 拒收语音 → 降级纯文字，streak +1；成功一条后 streak 清零
+ *   6. 配置缺失/非法 → 默认关、默认 80、默认 keepText=true，不崩
+ *   6b. effectiveVoiceMaxChars：min(voiceReplyMaxChars, voice.maxChars)
+ *   7. voiceTest（voice-test 端点的运行时入口）：TTS 通 → ok+文件存在；TTS 断 → ok:false + code
+ *   8. qq-voice.js：synthesize 路径/null 口径 + 结构化 code + 无 && / || / ?? 残留
+ *   9. 静态接线：qq-bridge 出口唯一（sendProactive / sendChatRecall 都走 sendReply）、
+ *      client-api 有 voice-test 与 voiceReply 三字段、client.js 设置页三控件 + 测试按钮
+ *
+ * 用法：node plugins/dsh-channels/scripts/test-voice-reply-smoke.mjs
+ * 退出码：0 = 全过；1 = 有失败。
+ *
+ * ## 编码约定
+ *
+ * 本文件不使用逻辑与/或运算符（&& / || / ??），一律 if 分支或三元。
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = path.resolve(HERE, '..');
+const RESULTS = [];
+let failures = 0;
+
+function check(name, ok, detail) {
+  RESULTS.push({ name, ok: ok === true, detail: detail ? String(detail) : '' });
+  process.stdout.write(`${ok === true ? '✓' : '✗'} ${name}${detail ? ` — ${detail}` : ''}\n`);
+  if (ok !== true) failures += 1;
+}
+
+function read(file) {
+  return fs.readFileSync(file, 'utf8');
+}
+
+function stripComments(code) {
+  let out = code.replace(/\/\*[\s\S]*?\*\//g, '');
+  out = out.split('\n').map((line) => {
+    const idx = line.indexOf('//');
+    if (idx < 0) return line;
+    return line.slice(0, idx);
+  }).join('\n');
+  return out;
+}
+
+function findLogicalOps(code) {
+  const hits = [];
+  const lines = code.split('\n');
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.includes('&&')) hits.push(`&& @第 ${i + 1} 行`);
+    if (line.includes('||')) hits.push(`|| @第 ${i + 1} 行`);
+    if (line.includes('??')) hits.push(`?? @第 ${i + 1} 行`);
+  }
+  return hits;
+}
+
+/* ── 环境隔离：所有 env 必须在任何动态 import 之前定型 ─────────────────────── */
+
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-reply-smoke-'));
+const DSH_HOME_TMP = path.join(TMP, 'dsh-home');
+const OUT_DIR_TMP = path.join(DSH_HOME_TMP, 'surfcore', 'voice-tts');
+const OUT_DIR_TMP2 = path.join(DSH_HOME_TMP, 'surfcore', 'voice-tts-b');
+fs.mkdirSync(path.join(DSH_HOME_TMP, 'surfcore'), { recursive: true });
+const CHANNELS_FILE_TMP = path.join(DSH_HOME_TMP, 'surfcore', 'channels.json');
+
+process.env.DSH_HOME = DSH_HOME_TMP;
+process.env.SURFCORE_CHANNELS = CHANNELS_FILE_TMP;
+process.env.DSH_WEB_URL = '';
+
+/** 基础 fixtures：voice 段对齐线上真实形状（enabled/local/route/character/maxChars/timeoutMs）。 */
+function baseConfig(over) {
+  const o = over ? over : {};
+  return {
+    version: 1,
+    owner: { qq: '10001' },
+    memoryV2Enabled: false,
+    voice: {
+      enabled: o.voiceEnabled === false ? false : true,
+      localUrl: 'http://127.0.0.1:8765',
+      cloudUrl: '',
+      route: 'local',
+      timeoutMs: 60000,
+      maxChars: 120,
+      character: 'liuying',
+      outDir: o.outDir === undefined ? OUT_DIR_TMP : o.outDir,
+      styleId: '',
+      styleInstructions: '',
+      emotionFollow: false,
+      voicesDir: '',
+    },
+    qqBridge: o.qqBridge === null ? undefined : {
+      enabled: false,
+      wsUrl: 'ws://127.0.0.1:3001',
+      accessToken: '',
+      httpUrl: 'http://127.0.0.1:3000',
+      owner: '10001',
+      whitelist: [],
+      voiceReplyEnabled: o.voiceReplyEnabled === true,
+      voiceReplyMaxChars: o.voiceReplyMaxChars === undefined ? 80 : o.voiceReplyMaxChars,
+      voiceReplyKeepText: o.voiceReplyKeepText === undefined ? true : o.voiceReplyKeepText,
+    },
+  };
+}
+
+function writeConfig(obj) {
+  fs.writeFileSync(CHANNELS_FILE_TMP, `${JSON.stringify(obj, null, 2)}\n`, 'utf8');
+}
+
+/* ── 动态 import（env 已定型）────────────────────────────────────────────── */
+
+const modUrl = (rel) => pathToFileURL(path.join(PLUGIN_ROOT, rel)).href;
+const { createQqBridgeRuntime, readBridgeConfig, effectiveVoiceMaxChars, VOICE_FAIL_STREAK_LIMIT, VOICE_SEND_TIMEOUT_MS } = await import(modUrl('lib/qq-bridge.js'));
+const qqVoice = await import(modUrl('lib/qq-voice.js'));
+
+/* ── 假端点：TTS（/v1/speak/file）与 OneBot（send_*_msg）──────────────────── */
+
+/** 最小合法 wav（64 字节：44 头 + 20 数据），长度 > 44 过得了 synthesize 的空音频检查。 */
+function tinyWav() {
+  const buf = Buffer.alloc(64);
+  buf.write('RIFF', 0, 'ascii');
+  buf.writeUInt32LE(56, 4);
+  buf.write('WAVE', 8, 'ascii');
+  buf.write('fmt ', 12, 'ascii');
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(24000, 24);
+  buf.writeUInt32LE(48000, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36, 'ascii');
+  buf.writeUInt32LE(20, 40);
+  return buf;
+}
+
+/** 独立 ArrayBuffer（Buffer 底层可能是共享池，直接 .buffer 会错位）。 */
+function tinyWavArrayBuffer() {
+  const b = tinyWav();
+  const ab = new ArrayBuffer(b.length);
+  new Uint8Array(ab).set(b);
+  return ab;
+}
+
+function fakeHeaders(extra) {
+  const map = new Map(extra ? Object.entries(extra) : []);
+  return { get: (k) => (map.has(String(k).toLowerCase()) ? map.get(String(k).toLowerCase()) : null) };
+}
+
+/**
+ * 构造一个注入用 fetchImpl。
+ * opts.ttsFail        → /v1/speak/file 返回 503
+ * opts.rejectVoice    → record 段的 send_*_msg 返回 ok envelope（retcode 100）
+ * opts.textBreak      → 文本段的 send_*_msg 也失败（默认文本段成功）
+ * calls               → 出站调用记录数组（{ kind: 'tts'|'voice'|'text', ... }）
+ */
+function makeFetchImpl(calls, opts) {
+  const o = opts ? opts : {};
+  return async (url, init) => {
+    const u = String(url);
+    let bodyObj = null;
+    try {
+      bodyObj = JSON.parse(String(init === undefined ? '' : init.body));
+    } catch {
+      bodyObj = null;
+    }
+    if (u.includes('/v1/speak/file')) {
+      calls.push({ kind: 'tts', text: bodyObj ? String(bodyObj.text) : '', character: bodyObj ? String(bodyObj.character === undefined ? '' : bodyObj.character) : '' });
+      if (o.ttsFail === true) {
+        return { ok: false, status: 503, headers: fakeHeaders(), json: async () => ({ detail: 'voxd down' }), arrayBuffer: async () => new ArrayBuffer(0) };
+      }
+      return { ok: true, status: 200, headers: fakeHeaders({ 'x-duration-ms': '1200', 'x-cached': '0' }), json: async () => ({}), arrayBuffer: async () => tinyWavArrayBuffer() };
+    }
+    if (u.includes('/send_private_msg') || u.includes('/send_group_msg')) {
+      const segs = bodyObj && Array.isArray(bodyObj.message) ? bodyObj.message : [];
+      const seg = segs.length > 0 ? segs[0] : null;
+      const kindSeg = seg ? String(seg.type) : '?';
+      const entry = { kind: kindSeg, action: u.includes('/send_private_msg') ? 'private' : 'group' };
+      if (seg && seg.data) {
+        if (typeof seg.data.file === 'string') entry.file = seg.data.file;
+        if (typeof seg.data.text === 'string') entry.text = seg.data.text;
+      }
+      calls.push(entry);
+      if (kindSeg === 'record' && o.rejectVoice === true) {
+        return { ok: true, status: 200, headers: fakeHeaders(), json: async () => ({ status: 'failed', retcode: 100, wording: 'record unsupported' }), arrayBuffer: async () => new ArrayBuffer(0) };
+      }
+      if (kindSeg === 'text' && o.textBreak === true) {
+        return { ok: false, status: 500, headers: fakeHeaders(), json: async () => ({ status: 'failed', retcode: 500 }), arrayBuffer: async () => new ArrayBuffer(0) };
+      }
+      return { ok: true, status: 200, headers: fakeHeaders(), json: async () => ({ status: 'ok', retcode: 0, data: { message_id: calls.length } }), arrayBuffer: async () => new ArrayBuffer(0) };
+    }
+    calls.push({ kind: 'other', url: u });
+    return { ok: false, status: 404, headers: fakeHeaders(), json: async () => ({}), arrayBuffer: async () => new ArrayBuffer(0) };
+  };
+}
+
+function callsOf(list, kind) {
+  return list.filter((c) => c.kind === kind);
+}
+
+/* ── 0. 配置默认值与归一 ──────────────────────────────────────────────────── */
+
+writeConfig(baseConfig({}));
+const cfgDefaults = readBridgeConfig();
+check('配置：缺字段默认关（voiceReplyEnabled=false）', cfgDefaults.voiceReplyEnabled === false, `enabled=${cfgDefaults.voiceReplyEnabled}`);
+check('配置：缺字段默认 80（voiceReplyMaxChars）', cfgDefaults.voiceReplyMaxChars === 80, `maxChars=${cfgDefaults.voiceReplyMaxChars}`);
+check('配置：缺字段默认 keepText=true', cfgDefaults.voiceReplyKeepText === true, `keepText=${cfgDefaults.voiceReplyKeepText}`);
+
+writeConfig(baseConfig({ voiceReplyMaxChars: 'abc' }));
+check('配置：非法字数回落 80', readBridgeConfig().voiceReplyMaxChars === 80, `maxChars=${readBridgeConfig().voiceReplyMaxChars}`);
+writeConfig(baseConfig({ voiceReplyMaxChars: 5000 }));
+check('配置：超界字数（5000 > 600）回落 80', readBridgeConfig().voiceReplyMaxChars === 80, `maxChars=${readBridgeConfig().voiceReplyMaxChars}`);
+writeConfig(baseConfig({ voiceReplyMaxChars: 30 }));
+check('配置：合法字数（30）原样收下', readBridgeConfig().voiceReplyMaxChars === 30, `maxChars=${readBridgeConfig().voiceReplyMaxChars}`);
+check('配置：VOICE_SEND_TIMEOUT_MS = 20000（比文本 15s 稍宽，给 SILK 转码留余量）', VOICE_SEND_TIMEOUT_MS === 20000, String(VOICE_SEND_TIMEOUT_MS));
+check('配置：VOICE_FAIL_STREAK_LIMIT = 3', VOICE_FAIL_STREAK_LIMIT === 3, String(VOICE_FAIL_STREAK_LIMIT));
+
+check('门禁：min(80, voice.maxChars=120) = 80', effectiveVoiceMaxChars({ voiceReplyMaxChars: 80 }, { maxChars: 120 }) === 80, '80');
+check('门禁：voice.maxChars=60 比 80 严 → 60', effectiveVoiceMaxChars({ voiceReplyMaxChars: 80 }, { maxChars: 60 }) === 60, '60');
+check('门禁：cfg 非法（1 < 10）回落 80', effectiveVoiceMaxChars({ voiceReplyMaxChars: 1 }, { maxChars: 120 }) === 80, '80');
+check('门禁：voiceCfg 缺 maxChars → 只用 bridge 值', effectiveVoiceMaxChars({ voiceReplyMaxChars: 80 }, {}) === 80, '80');
+
+/* ── 1. 开关关 → 纯文字（现状行为）───────────────────────────────────────── */
+
+writeConfig(baseConfig({ voiceReplyEnabled: false }));
+const callsA = [];
+const rtA = createQqBridgeRuntime({ log: () => {}, fetchImpl: makeFetchImpl(callsA) });
+const r1 = await rtA.sendReply('private', '10001', '你好呀，今天忙不忙？');
+check('开关关：sendReply 仍返回 true（文字发成功）', r1 === true, String(r1));
+check('开关关：零 TTS 调用', callsOf(callsA, 'tts').length === 0, `tts=${callsOf(callsA, 'tts').length}`);
+check('开关关：零语音段', callsOf(callsA, 'record').length === 0, `record=${callsOf(callsA, 'record').length}`);
+check('开关关：文字 1 条照发', callsOf(callsA, 'text').length === 1, `text=${callsOf(callsA, 'text').length}`);
+check('开关关：streak 保持 0', rtA.voiceStatus().failStreak === 0, JSON.stringify(rtA.voiceStatus()));
+
+/* ── 2. 开关开 + TTS 成功 + keepText=true → 先语音后文字 ──────────────────── */
+
+writeConfig(baseConfig({ voiceReplyEnabled: true, voiceReplyKeepText: true }));
+const callsB = [];
+const rtB = createQqBridgeRuntime({ log: () => {}, fetchImpl: makeFetchImpl(callsB) });
+const r2 = await rtB.sendReply('private', '10001', '在的，刚看到消息啦。');
+const orderB = callsB.map((c) => c.kind);
+check('开关开+TTS 成功+keepText：sendReply true', r2 === true, String(r2));
+check('开关开+TTS 成功+keepText：顺序是 语音→文字', orderB.join(',') === 'tts,record,text', orderB.join(','));
+check('开关开+TTS 成功+keepText：TTS 请求带 character=liuying', callsOf(callsB, 'tts')[0].character === 'liuying', callsOf(callsB, 'tts')[0].character);
+const voiceFile = callsOf(callsB, 'record')[0].file;
+check('开关开+TTS 成功+keepText：语音段带本地 wav 路径且真实存在', typeof voiceFile === 'string' && voiceFile.toLowerCase().endsWith('.wav') && fs.existsSync(voiceFile), voiceFile);
+check('开关开+TTS 成功+keepText：文字版内容完整', callsOf(callsB, 'text')[0].text === '在的，刚看到消息啦。', callsOf(callsB, 'text')[0].text);
+check('开关开+TTS 成功：streak 清零', rtB.voiceStatus().failStreak === 0, String(rtB.voiceStatus().failStreak));
+
+/* ── 2b. keepText=false → 只发语音 ────────────────────────────────────────── */
+
+writeConfig(baseConfig({ voiceReplyEnabled: true, voiceReplyKeepText: false }));
+const callsB2 = [];
+const rtB2 = createQqBridgeRuntime({ log: () => {}, fetchImpl: makeFetchImpl(callsB2) });
+await rtB2.sendReply('private', '10001', '只发语音的场合。');
+check('keepText=false：只有 语音 一段（tts→record，无文字）', callsB2.map((c) => c.kind).join(',') === 'tts,record', callsB2.map((c) => c.kind).join(','));
+
+/* ── 3. 文本超长 → 纯文字（门禁先拦，不算失败）────────────────────────────── */
+
+writeConfig(baseConfig({ voiceReplyEnabled: true, voiceReplyKeepText: true, voiceReplyMaxChars: 80 }));
+const callsC = [];
+const rtC = createQqBridgeRuntime({ log: () => {}, fetchImpl: makeFetchImpl(callsC) });
+// 16 字/句 × 6 = 96 字：> 80（voiceReplyMaxChars）且 ≤ 120（voice.maxChars），门禁必拦。
+const longText = '今天的事情挺多的，我慢慢跟你说。'.repeat(6);
+check('超长文本构造：>80 字', longText.length > 80, `${longText.length} 字`);
+const r3 = await rtC.sendReply('private', '10001', longText);
+check('超长：sendReply true（文字发成功）', r3 === true, String(r3));
+check('超长：零 TTS 调用', callsOf(callsC, 'tts').length === 0, `tts=${callsOf(callsC, 'tts').length}`);
+check('超长：零语音段', callsOf(callsC, 'record').length === 0, `record=${callsOf(callsC, 'record').length}`);
+check('超长：文字分条 ≤3 条', callsOf(callsC, 'text').length >= 1 && callsOf(callsC, 'text').length <= 3, `text=${callsOf(callsC, 'text').length}`);
+check('超长：streak 保持 0（门禁跳过不算失败）', rtC.voiceStatus().failStreak === 0, String(rtC.voiceStatus().failStreak));
+
+/* ── 4. TTS 失败 → 降级纯文字 + streak；连续 3 次 → 锁 ────────────────────── */
+
+writeConfig(baseConfig({ voiceReplyEnabled: true, voiceReplyKeepText: true }));
+const callsD = [];
+const rtD = createQqBridgeRuntime({ log: () => {}, fetchImpl: makeFetchImpl(callsD, { ttsFail: true }) });
+await rtD.sendReply('private', '10001', '这句合成会失败一。');
+check('TTS 失败：仍降级发出文字 1 条', callsOf(callsD, 'text').length === 1, `text=${callsOf(callsD, 'text').length}`);
+check('TTS 失败：streak=1', rtD.voiceStatus().failStreak === 1, String(rtD.voiceStatus().failStreak));
+check('TTS 失败：未锁（<3）', rtD.voiceStatus().locked === false, String(rtD.voiceStatus().locked));
+await rtD.sendReply('private', '10001', '这句合成会失败二。');
+await rtD.sendReply('private', '10001', '这句合成会失败三。');
+check('连续 3 次 TTS 失败：streak=3 且锁定', rtD.voiceStatus().failStreak === 3 && rtD.voiceStatus().locked === true, JSON.stringify(rtD.voiceStatus()));
+const ttsBefore = callsOf(callsD, 'tts').length;
+check('连续 3 次：TTS 只被调了 3 次（不再重试）', ttsBefore === 3, `tts=${ttsBefore}`);
+const textBefore = callsOf(callsD, 'text').length;
+await rtD.sendReply('private', '10001', '锁住之后这句只发文字。');
+check('锁后：不再调 TTS', callsOf(callsD, 'tts').length === ttsBefore, `tts=${callsOf(callsD, 'tts').length}`);
+check('锁后：文字照发（主链路不受影响）', callsOf(callsD, 'text').length === textBefore + 1, `text=${callsOf(callsD, 'text').length}`);
+check('锁后：状态带停用说明（失败可见）', rtD.voiceStatus().note.includes('自动停用'), rtD.voiceStatus().note);
+
+/* ── 5. OneBot 拒收语音 → 降级 + streak；成功一条清零 ─────────────────────── */
+
+writeConfig(baseConfig({ voiceReplyEnabled: true, voiceReplyKeepText: true }));
+const callsE = [];
+const rtE = createQqBridgeRuntime({ log: () => {}, fetchImpl: makeFetchImpl(callsE, { rejectVoice: true }) });
+await rtE.sendReply('private', '10001', '网关不支持语音的时候。');
+check('OneBot 拒收：TTS 调过 1 次', callsOf(callsE, 'tts').length === 1, `tts=${callsOf(callsE, 'tts').length}`);
+check('OneBot 拒收：降级发出文字', callsOf(callsE, 'text').length === 1, `text=${callsOf(callsE, 'text').length}`);
+check('OneBot 拒收：streak=1', rtE.voiceStatus().failStreak === 1, String(rtE.voiceStatus().failStreak));
+
+writeConfig(baseConfig({ voiceReplyEnabled: true, voiceReplyKeepText: true }));
+const callsF = [];
+const rtF = createQqBridgeRuntime({ log: () => {}, fetchImpl: makeFetchImpl(callsF, { rejectVoice: true }) });
+await rtF.sendReply('private', '10001', '拒收一。');
+await rtF.sendReply('private', '10001', '拒收二。');
+await rtF.sendReply('private', '10001', '拒收三。');
+check('OneBot 连续拒收 3 次：锁定', rtF.voiceStatus().failStreak === 3 && rtF.voiceStatus().locked === true, JSON.stringify(rtF.voiceStatus()));
+
+/* ── 6. 配置缺失（无 qqBridge / voice 段）→ 默认关，不崩 ───────────────────── */
+
+writeConfig({ version: 1, owner: { qq: '10001' }, memoryV2Enabled: false });
+const cfgMissing = readBridgeConfig();
+check('配置缺失：默认关', cfgMissing.voiceReplyEnabled === false, `enabled=${cfgMissing.voiceReplyEnabled}`);
+check('配置缺失：默认 80', cfgMissing.voiceReplyMaxChars === 80, `maxChars=${cfgMissing.voiceReplyMaxChars}`);
+const callsG = [];
+const rtG = createQqBridgeRuntime({ log: () => {}, fetchImpl: makeFetchImpl(callsG) });
+let threwG = false;
+let rG = null;
+try {
+  rG = await rtG.sendReply('private', '10001', '没有配置也不崩。');
+} catch {
+  threwG = true;
+}
+check('配置缺失：sendReply 不抛错', threwG === false, threwG ? 'threw' : 'ok');
+check('配置缺失：文字照发（TTS 未被调用）', rG === true && callsOf(callsG, 'tts').length === 0 && callsOf(callsG, 'text').length === 1, `r=${rG} tts=${callsOf(callsG, 'tts').length} text=${callsOf(callsG, 'text').length}`);
+check('配置缺失：voiceStatus 可读（streak 0 / 未锁）', rtG.voiceStatus().failStreak === 0 && rtG.voiceStatus().locked === false, JSON.stringify(rtG.voiceStatus()));
+
+/* ── 7. voiceTest（voice-test 端点的运行时入口）───────────────────────────── */
+
+writeConfig(baseConfig({ voiceReplyEnabled: true }));
+const callsH = [];
+const rtH = createQqBridgeRuntime({ log: () => {}, fetchImpl: makeFetchImpl(callsH) });
+const vt1 = await rtH.voiceTest();
+check('voiceTest：TTS 通 → ok=true 且文件存在', vt1.ok === true && vt1.exists === true && vt1.path.toLowerCase().endsWith('.wav'), JSON.stringify({ ok: vt1.ok, exists: vt1.exists, path: vt1.path.slice(-12) }));
+check('voiceTest：不真发 QQ 消息（无 record/text 段）', callsOf(callsH, 'record').length === 0 && callsOf(callsH, 'text').length === 0, `record=${callsOf(callsH, 'record').length} text=${callsOf(callsH, 'text').length}`);
+check('voiceTest：不写 streak（手动测试不罚会话）', rtH.voiceStatus().failStreak === 0, String(rtH.voiceStatus().failStreak));
+
+// ⚠️ 用独立 outDir：上一段 voiceTest 已把同一句话写进内容寻址缓存，不换目录会命中缓存、测不到失败分支。
+writeConfig(baseConfig({ voiceReplyEnabled: true, outDir: OUT_DIR_TMP2 }));
+const callsI = [];
+const rtI = createQqBridgeRuntime({ log: () => {}, fetchImpl: makeFetchImpl(callsI, { ttsFail: true }) });
+const vt2 = await rtI.voiceTest();
+check('voiceTest：TTS 断 → ok=false 且 code=TTS_HTTP_ERROR', vt2.ok === false && vt2.code === 'TTS_HTTP_ERROR' && vt2.error !== '' && vt2.hint !== '', JSON.stringify({ ok: vt2.ok, code: vt2.code }));
+check('voiceTest：TTS 断 → exists=false', vt2.exists === false, String(vt2.exists));
+
+writeConfig({ version: 1, owner: { qq: '10001' }, voice: { enabled: false } });
+const rtJ = createQqBridgeRuntime({ log: () => {}, fetchImpl: makeFetchImpl([]) });
+const vt3 = await rtJ.voiceTest();
+check('voiceTest：voice 段关 → ok=false code=VOICE_DISABLED', vt3.ok === false && vt3.code === 'VOICE_DISABLED', JSON.stringify({ ok: vt3.ok, code: vt3.code }));
+
+/* ── 8. qq-voice.js：synthesize 路径/null 口径 + 运算符红线 ───────────────── */
+
+writeConfig(baseConfig({}));
+const synthOk = await qqVoice.synthesize({ text: '薄适配入口测试。', fetchImpl: makeFetchImpl([]) });
+check('qq-voice.synthesize：成功返回 wav 绝对路径', typeof synthOk === 'string' && synthOk.toLowerCase().endsWith('.wav'), String(synthOk).slice(-20));
+const synthNull = await qqVoice.synthesize({ text: '这句必然失败。', fetchImpl: makeFetchImpl([], { ttsFail: true }) });
+check('qq-voice.synthesize：失败返回 null（任务口径）', synthNull === null, String(synthNull));
+const detailFail = await qqVoice.synthesizeDetail({ text: '   ', fetchImpl: makeFetchImpl([]) });
+check('qq-voice.synthesizeDetail：空文本 → code=EMPTY_TEXT', detailFail.ok === false && detailFail.code === 'EMPTY_TEXT', JSON.stringify({ code: detailFail.code }));
+const detailCfg = await qqVoice.synthesizeDetail({ text: '随便一句。', voiceCfg: { enabled: false }, fetchImpl: makeFetchImpl([]) });
+check('qq-voice.synthesizeDetail：voice 段关 → code=VOICE_DISABLED（不崩）', detailCfg.ok === false && detailCfg.code === 'VOICE_DISABLED', JSON.stringify({ code: detailCfg.code }));
+const qqVoiceOps = findLogicalOps(stripComments(read(path.join(PLUGIN_ROOT, 'lib', 'qq-voice.js'))));
+check('qq-voice.js：无 && / || / ?? 残留（注释除外）', qqVoiceOps.length === 0, qqVoiceOps.slice(0, 5).join('；'));
+
+/* ── 9. 静态接线断言 ──────────────────────────────────────────────────────── */
+
+const qqBridgeSrc = read(path.join(PLUGIN_ROOT, 'lib', 'qq-bridge.js'));
+const bridgeOps = findLogicalOps(stripComments(qqBridgeSrc));
+check('qq-bridge.js：无 && / || / ?? 残留（注释除外）', bridgeOps.length === 0, bridgeOps.slice(0, 5).join('；'));
+check('qq-bridge.js：三条出站路径统一走 sendReply 出口', qqBridgeSrc.includes('const ok = await sendReply(kind, targetId, text);') === true && qqBridgeSrc.includes('sendChatRecall'), 'sendProactive / sendChatRecall 都调 sendReply');
+check('qq-bridge.js：语音优先门禁在 sendReply 层', qqBridgeSrc.includes('trySendVoiceReply(kind, targetId, chunks.join(') === true, 'sendReply → trySendVoiceReply');
+check('qq-bridge.js：voiceFetchImpl 注入覆盖 TTS 与 OneBot', qqBridgeSrc.split('voiceFetchImpl === null ? fetch : voiceFetchImpl').length >= 3, 'synthesize / onebotSend / onebotSendVoice 三处');
+check('qq-bridge.js：status 暴露 voiceReply（失败可见）', qqBridgeSrc.includes('voiceReply: {') === true && qqBridgeSrc.includes('failStreak'), 'status() 带 streak');
+
+const clientApiSrc = read(path.join(PLUGIN_ROOT, 'lib', 'client-api.js'));
+check('client-api.js：/qq-proactive 注册了 voice-test', clientApiSrc.includes("if (action === 'voice-test')") === true, 'voice-test 动作');
+check('client-api.js：voice-test 不落 streak 的提示在（手动测试不罚会话）', clientApiSrc.includes('不写 streak') === true, '注释与实现一致');
+check('client-api.js：set 动作可写三个语音字段', clientApiSrc.includes('voiceReplyEnabled') && clientApiSrc.includes('voiceReplyMaxChars') && clientApiSrc.includes('voiceReplyKeepText'), '三字段');
+check('client-api.js：非法布尔会被 400 拒掉', clientApiSrc.includes("code: 'QQ_BRIDGE_VOICE_REPLY'") === true, '结构化报错');
+
+const clientSrc = read(path.join(PLUGIN_ROOT, 'lib', 'client.js'));
+check('client.js：设置页有「语音优先回复」开关', clientSrc.includes('label: "语音优先回复"') === true, 'ProactiveCard');
+check('client.js：设置页有「超过多少字仍发文字」输入', clientSrc.includes('超过多少字仍发文字') === true, '数字输入');
+check('client.js：设置页有「同时发文字版」开关', clientSrc.includes('同时发文字版') === true, 'keepText');
+check('client.js：设置页有 TTS 通路测试按钮', clientSrc.includes('测一次 TTS 通路') === true, 'voice-test 按钮');
+check('client.js：保存走现有 config 保存逻辑（action:set）', clientSrc.includes('action: "set"') === true, 'saveVoiceReply 复用 /qq-bridge set');
+check('client.js：UI 无英文双引号文案（中文文案用「」）', clientSrc.includes('“语音优先回复”') === false && clientSrc.includes('“测一次') === false, '中文引号口径');
+
+const voiceSrc = read(path.join(PLUGIN_ROOT, 'lib', 'voice.js'));
+check('voice.js：synthesize 支持 fetchImpl 注入（向后兼容）', voiceSrc.includes('typeof fetchImpl === \'function\' ? fetchImpl : fetch') === true, '默认仍走全局 fetch');
+
+/* ── 收尾 ─────────────────────────────────────────────────────────────────── */
+
+for (const rt of [rtA, rtB, rtB2, rtC, rtD, rtE, rtF, rtG, rtH, rtI, rtJ]) {
+  rt.stop();
+}
+try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { /* 临时目录清不掉不影响结论 */ }
+
+const total = RESULTS.length;
+const passed = total - failures;
+process.stdout.write(`\nvoice-reply smoke: ${passed}/${total} pass, ${failures} fail\n`);
+process.exit(failures === 0 ? 0 : 1);

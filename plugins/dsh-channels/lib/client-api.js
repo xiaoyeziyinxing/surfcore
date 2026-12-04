@@ -29,8 +29,8 @@
  *   POST /memory-v2/remember   surfcore 桥接运行时回调：{ text, mood, intensity, sessionId } → 写 shallow + 心境
  *   GET  /emotion         当前情绪（读本插件自己的 channels-emotion.json）
  *   POST /emotion         set/clear（沿用旧 /dsh-surfcore/api/emotion 语义；source 可选 auto-turn）
- *   GET  /qq-bridge       独立 QQ 桥状态（config 掩码 + 运行时状态 + bridgeSessions 键）
- *   POST /qq-bridge       set / set-token（凭据单独写，只回掩码）/ status（WS+HTTP 探活）
+ *   GET  /qq-bridge       独立 QQ 桥状态（config 掩码 + 运行时状态 + bridgeSessions 键 + voiceReply 三开关）
+ *   POST /qq-bridge       set（含语音优先三字段）/ set-token（凭据单独写，只回掩码）/ status（WS+HTTP 探活）
  *
  * ## 安全
  *
@@ -1564,6 +1564,12 @@ export function createChannelsApiHandler(guards) {
           merged: status.merged,
           sessions: status.sessions,
           proactive: readProactiveConfig(),
+          // 语音优先回复（2026-12-04）：三个开关的当前值（设置页回显用）。
+          voiceReply: {
+            enabled: cfg.voiceReplyEnabled === true,
+            maxChars: cfg.voiceReplyMaxChars,
+            keepText: cfg.voiceReplyKeepText === true,
+          },
           note: cfg.enabled === true
             ? '独立桥已开启：确认 SurfCore 桥接已关闭（两个桥同时连会重复回复）'
             : '独立桥未开启：开启前先在 SurfCore 设置里关掉它的桥接（两个桥同时连会重复回复）',
@@ -1604,12 +1610,45 @@ export function createChannelsApiHandler(guards) {
         }
         patch.proactive = normalizeProactive(bodyObj.proactive);
       }
+      // 语音优先回复（2026-12-04）：布尔严格判型；字数归一交给 readBridgeConfig 的有界兜底（10~600）。
+      if (bodyObj.voiceReplyEnabled !== undefined) {
+        if (typeof bodyObj.voiceReplyEnabled !== 'boolean') {
+          json(res, 400, { ok: false, code: 'QQ_BRIDGE_VOICE_REPLY', error: 'voiceReplyEnabled 必须是布尔', hint: '传 true / false' });
+          return;
+        }
+        patch.voiceReplyEnabled = bodyObj.voiceReplyEnabled;
+      }
+      if (bodyObj.voiceReplyKeepText !== undefined) {
+        if (typeof bodyObj.voiceReplyKeepText !== 'boolean') {
+          json(res, 400, { ok: false, code: 'QQ_BRIDGE_VOICE_REPLY', error: 'voiceReplyKeepText 必须是布尔', hint: '传 true / false' });
+          return;
+        }
+        patch.voiceReplyKeepText = bodyObj.voiceReplyKeepText;
+      }
+      if (bodyObj.voiceReplyMaxChars !== undefined) {
+        const n = Number(bodyObj.voiceReplyMaxChars);
+        if (Number.isFinite(n) === false) {
+          json(res, 400, { ok: false, code: 'QQ_BRIDGE_VOICE_REPLY', error: 'voiceReplyMaxChars 必须是数字', hint: '传 10~600 之间的数字，默认 80' });
+          return;
+        }
+        patch.voiceReplyMaxChars = n;
+      }
       if (Object.keys(patch).length === 0) {
-        json(res, 400, { ok: false, code: 'QQ_BRIDGE_NOTHING', error: '没有可保存的字段', hint: '可写：enabled（布尔）、wsUrl / httpUrl / owner（字符串）、whitelist（数组或逗号分隔字符串）、proactive（对象）；accessToken 走 set-token' });
+        json(res, 400, { ok: false, code: 'QQ_BRIDGE_NOTHING', error: '没有可保存的字段', hint: '可写：enabled（布尔）、wsUrl / httpUrl / owner（字符串）、whitelist（数组或逗号分隔字符串）、proactive（对象）、voiceReplyEnabled / voiceReplyKeepText（布尔）、voiceReplyMaxChars（数字）；accessToken 走 set-token' });
         return;
       }
       try {
         const after = writeQqBridgePatch(patch);
+        // 语音优先字段是桥每条回复现读的（readBridgeConfig），保存即生效，不用重启。
+        const voiceKeys = ['voiceReplyEnabled', 'voiceReplyMaxChars', 'voiceReplyKeepText'];
+        let touchesVoice = false;
+        for (const vk of voiceKeys) {
+          if (Object.prototype.hasOwnProperty.call(patch, vk) === true) touchesVoice = true;
+        }
+        let noteText = after.enabled === true
+          ? '已保存并开启：重启 DSH 后 bridge-lite 生效（运行中改动下次启动生效）'
+          : '已保存：独立桥保持关闭';
+        if (touchesVoice === true) noteText = `${noteText}；语音优先改动即时生效（桥每条回复现读配置，无需重启）`;
         json(res, 200, {
           ok: true,
           config: {
@@ -1621,10 +1660,13 @@ export function createChannelsApiHandler(guards) {
             accessTokenMasked: maskSecret(after.accessToken),
             tokenPresent: after.accessToken !== '',
             proactive: readProactiveConfig(),
+            voiceReply: {
+              enabled: after.voiceReplyEnabled === true,
+              maxChars: after.voiceReplyMaxChars,
+              keepText: after.voiceReplyKeepText === true,
+            },
           },
-          note: after.enabled === true
-            ? '已保存并开启：重启 DSH 后 bridge-lite 生效（运行中改动下次启动生效）'
-            : '已保存：独立桥保持关闭',
+          note: noteText,
         });
         return;
       } catch (error) {
@@ -1668,6 +1710,8 @@ export function createChannelsApiHandler(guards) {
 
   /* ── 主动开口（自动聊天）手动测试入口（2026-12-04）─────────────────────────
    * POST /qq-proactive  action: status（只读状态）| trigger-now（忽略时间条件立即跑一轮）
+   *   trigger-now 撞上进行中的定时 tick 时返回 reason='tick-in-progress'（不排队、不等待）
+   *   voice-test（2026-12-04）：跑一遍 TTS 合成（不真发 QQ 消息），验「语音优先」通路
    * 走同一套主人闸门（guard）；返回触发了哪些 key、是否发出、内容预览（截断）。
    * 凭据永不回显 —— 这里根本不读 token。 */
 
@@ -1713,6 +1757,7 @@ export function createChannelsApiHandler(guards) {
         const bridge = getQqBridge(linkLog);
         const report = await bridge.triggerProactiveNow();
         const reportObj = plainObjectOf(report) ? report : {};
+        const tickInProgress = reportObj.reason === 'tick-in-progress';
         const triggered = Array.isArray(reportObj.triggered) ? reportObj.triggered : [];
         const sentList = [];
         for (const one of triggered) {
@@ -1733,9 +1778,12 @@ export function createChannelsApiHandler(guards) {
           sent: Number(reportObj.sent === undefined ? 0 : reportObj.sent),
           failed: Number(reportObj.failed === undefined ? 0 : reportObj.failed),
           skipped: Array.isArray(reportObj.skipped) ? reportObj.skipped : [],
+          reason: typeof reportObj.reason === 'string' ? reportObj.reason : '',
           note: anySent
             ? '已主动发出（内容预览见 triggered[].preview，已截断）'
-            : '本轮没有发出去：看 skipped 的原因（无历史会话 / 会话正在忙 / 生成不出内容 / 发送失败）',
+            : (tickInProgress
+              ? '上一轮主动开口检查还在进行中，本次手动触发已跳过（不排队、不等待），稍后再试'
+              : '本轮没有发出去：看 skipped 的原因（无历史会话 / 会话正在忙 / 生成不出内容 / 发送失败）'),
         });
         return;
       } catch (error) {
@@ -1775,7 +1823,32 @@ export function createChannelsApiHandler(guards) {
         return;
       }
     }
-    json(res, 400, { ok: false, code: 'QQ_PROACTIVE_ACTION', error: `不支持的动作：${action === '' ? '（空）' : action}`, hint: '可用动作：status / trigger-now / recall-now' });
+    if (action === 'voice-test') {
+      // 语音优先（2026-12-04）：TTS 通路测试 —— 只合成、不发送、不写 streak（手动测试不该让桥停用语音）。
+      try {
+        const bridge = getQqBridge(linkLog);
+        const r = await bridge.voiceTest();
+        const rObj = plainObjectOf(r) ? r : {};
+        const ok = rObj.ok === true;
+        json(res, 200, {
+          ok,
+          code: String(rObj.code ? rObj.code : 'VOICE_TEST'),
+          error: String(rObj.error ? rObj.error : ''),
+          hint: String(rObj.hint ? rObj.hint : ''),
+          text: String(rObj.text ? rObj.text : ''),
+          path: String(rObj.path ? rObj.path : ''),
+          exists: rObj.exists === true,
+          note: ok === true
+            ? 'TTS 通路正常：测试音频已合成并落盘（未发任何 QQ 消息）；聊天回复会按「语音优先」配置先发这条音色'
+            : 'TTS 通路测试失败：按 error / hint 处理后再试；聊天回复不受影响（会自动降级为文字）',
+        });
+        return;
+      } catch (error) {
+        json(res, 500, { ok: false, code: 'QQ_VOICE_TEST', error: `语音测试失败：${String(error ? error.message : error)}`, hint: '确认本地 TTS 服务（8765）在跑，然后重试' });
+        return;
+      }
+    }
+    json(res, 400, { ok: false, code: 'QQ_PROACTIVE_ACTION', error: `不支持的动作：${action === '' ? '（空）' : action}`, hint: '可用动作：status / trigger-now / recall-now / voice-test' });
   }
 
   /* ── B站 行为调度器 + 抖音行为（2026-12-03 架构独立化 Phase E）──────────────

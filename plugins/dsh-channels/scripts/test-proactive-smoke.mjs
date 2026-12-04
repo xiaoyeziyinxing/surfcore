@@ -11,6 +11,7 @@
  *   7. 跨天计数重置
  *   8. 回复为空 → 不发送、不增计数
  *   9. stop() 后 tick 不再触发（用定时器替身验证：清掉后不再调用 runProactiveTick）
+ *   10. 防重复三层（2026-12-04）：生成锁挡并发 tick/force、手动触发走 tick 守卫、dup-text 不重发
  *
  * 另外钉住：配置缺失/非法兜底、key 解析、内部 prompt 标注、静态接线断言。
  *
@@ -259,7 +260,11 @@ function makeHarness(opts) {
       const cur = store.conversations[key] === undefined ? {} : store.conversations[key];
       store.conversations[key] = { ...cur, ...patch };
     },
-    inFlight: (key) => inFlightKeys.has(key),
+    inFlight: (key) => {
+      // 防重复用例需要复刻桥接的 inFlight（busy/pending 之外加查生成锁集合）。
+      if (typeof o.inFlightFn === 'function') return o.inFlightFn(key) === true;
+      return inFlightKeys.has(key);
+    },
     generate: async (ctx) => {
       generated.push(ctx);
       if (typeof o.generate === 'function') return o.generate(ctx);
@@ -402,6 +407,91 @@ const st = hStatus.controller.status();
 check('status：带 config（含 idleHours）', st.ok === true && st.config.idleHours === 4, JSON.stringify(st.config));
 check('status：带 lastRunAt / lastSent', rStatus.sent === 1 && st.lastRunAt === now && st.lastSent === 1, `sent=${rStatus.sent} lastRunAt=${st.lastRunAt} lastSent=${st.lastSent}`);
 
+/* ── 21. 防重复第一层：生成进行中 → 同 key 的第二次 tick / force 跳过 ────── */
+
+// 复刻桥接接线：生成 dep 开头 add、finally delete；inFlight dep 查该集合
+// （qq-bridge.js 的真实接线由下方静态断言钉住；这里动态验证「生成挂起时判定被挡」）。
+const lockSet = new Set();
+let releaseGenerate = null;
+const generateGate = new Promise((resolve) => { releaseGenerate = resolve; });
+let generateStartedResolve = null;
+const generateStarted = new Promise((resolve) => { generateStartedResolve = resolve; });
+const hLock = makeHarness({
+  config: baseCfg,
+  conversations: { 'private:10001': { lastIncomingAt: now - 5 * HOUR, lastReplyAt: now - 5 * HOUR } },
+  generate: async (ctx) => {
+    lockSet.add(ctx.key);
+    generateStartedResolve();
+    try {
+      await generateGate; // 挂起：模拟 pollReply 最长 5 分钟的等待窗口
+      return '哼，谁等你了…不过你倒是说句话啊。';
+    } finally {
+      lockSet.delete(ctx.key);
+    }
+  },
+  inFlightFn: (key) => lockSet.has(key),
+});
+const lockFirst = hLock.controller.tick(); // 不 await：卡在生成里
+await generateStarted; // 生成已进入（锁已持有）
+const lockSecond = await hLock.controller.tick({ force: true }); // 定时/手动第二路径
+check('防重1：生成挂起时第二次 tick（force）不检查任何会话', lockSecond.checked === 0, `checked=${lockSecond.checked}`);
+check('防重1：同 key 被 inFlight 挡下（force 也不插队）', lockSecond.skipped.length === 1 && lockSecond.skipped[0].key === 'private:10001' && lockSecond.skipped[0].reason === 'in-flight', JSON.stringify(lockSecond.skipped));
+check('防重1：第二次路径没有再调生成', hLock.generated.length === 1, `generate calls=${hLock.generated.length}`);
+releaseGenerate();
+const lockFirstReport = await lockFirst;
+check('防重1：挂起解除后第一轮正常发完（sent=1）', lockFirstReport.sent === 1, `sent=${lockFirstReport.sent}`);
+check('防重1：生成结束后锁已释放（不锁死会话）', lockSet.has('private:10001') === false, `locked=${lockSet.has('private:10001')}`);
+check('防重1：全程只生成了一次', hLock.generated.length === 1, `generate calls=${hLock.generated.length}`);
+
+/* ── 22. 防重复第三层：同内容不重发（dup-text）───────────────────────────── */
+
+// 场景甲：channels.json 里已有上次说过的话（lastProactiveText），这次又生成出一模一样的一句
+// ——主人实测（2026-12-04 12:49）「同一句连发两次」的形状。
+const dupText = '喂，一下午人都不见了哦…';
+const hDup = makeHarness({
+  config: baseCfg,
+  conversations: { 'private:10001': { lastIncomingAt: now - 5 * HOUR, lastReplyAt: now - 5 * HOUR, lastProactiveText: dupText } },
+  generate: () => dupText,
+});
+const rDup = await hDup.controller.tick();
+check('防重3a：生成内容与 lastProactiveText 相同 → 不发送', hDup.sent.length === 0 && rDup.sent === 0, `sent=${rDup.sent}`);
+check('防重3a：报告原因 dup-text', rDup.triggered.length === 1 && rDup.triggered[0].reason === 'dup-text', JSON.stringify(rDup.triggered));
+const afterDup = hDup.store.conversations['private:10001'];
+check('防重3a：不算开过口（不写 lastProactiveAt、不增当日计数）', afterDup.lastProactiveAt === undefined && afterDup.proactiveCount === undefined, JSON.stringify({ lastProactiveAt: afterDup.lastProactiveAt, proactiveCount: afterDup.proactiveCount }));
+check('防重3a：记一次尝试时间（冷却生效，不会每 5 分钟重新生成重试）', Number(afterDup.lastProactiveAttemptAt) === now, `lastProactiveAttemptAt=${afterDup.lastProactiveAttemptAt}`);
+check('防重3a：日志留一行 dup-text 原因（失败可见）', hDup.logs.some((m) => m.includes('dup-text')), 'dup-text 有日志');
+
+// 场景乙：手动 force 连点两次（第一次发出并记账，第二次生成同样的话）→ 第二次被 dup-text 拦下。
+// send 替身复刻桥接 sendProactive 的记账口径：发送成功才写 lastProactiveText。
+const holder = { store: null };
+const hDup2 = makeHarness({
+  config: baseCfg,
+  conversations: { 'private:20002': { lastIncomingAt: now - 5 * HOUR, lastReplyAt: now - 5 * HOUR } },
+  generate: () => dupText,
+  send: async (ctx) => {
+    const cur = holder.store.conversations[ctx.key] === undefined ? {} : holder.store.conversations[ctx.key];
+    holder.store.conversations[ctx.key] = { ...cur, lastReplyAt: now, lastProactiveText: ctx.text };
+    return true;
+  },
+});
+holder.store = hDup2.store;
+const dup2First = await hDup2.controller.tick({ force: true });
+check('防重3b：第一次 force 正常发出', dup2First.sent === 1 && hDup2.sent.length === 1, `sent=${dup2First.sent}`);
+check('防重3b：发送成功后 lastProactiveText 已记账', hDup2.store.conversations['private:20002'].lastProactiveText === dupText, `lastProactiveText=${hDup2.store.conversations['private:20002'].lastProactiveText}`);
+const dup2Second = await hDup2.controller.tick({ force: true });
+check('防重3b：第二次 force 生成同样的话 → 不发送、计 dup-text', dup2Second.sent === 0 && dup2Second.triggered.length === 1 && dup2Second.triggered[0].reason === 'dup-text', JSON.stringify(dup2Second.triggered));
+check('防重3b：QQ 侧只收到一条', hDup2.sent.length === 1, `send calls=${hDup2.sent.length}`);
+
+// 场景丙：内容不同 → 正常发送（去重不误伤新内容）。
+const hDiff = makeHarness({
+  config: baseCfg,
+  conversations: { 'private:10001': { lastIncomingAt: now - 5 * HOUR, lastReplyAt: now - 5 * HOUR, lastProactiveText: dupText } },
+  generate: () => '人呢？饭都不吃了嘛。',
+});
+const rDiff = await hDiff.controller.tick();
+check('防重3c：生成内容不同 → 正常发送', rDiff.sent === 1 && hDiff.sent.length === 1, `sent=${rDiff.sent}`);
+check('防重3c：报告原因 sent', rDiff.triggered.length === 1 && rDiff.triggered[0].reason === 'sent', JSON.stringify(rDiff.triggered));
+
 /* ── 20. 静态断言：接线齐全 + 无违规运算符 + 定时器可清 ───────────────────── */
 
 const proactiveSrc = read(path.join(PLUGIN_ROOT, 'lib', 'qq-proactive.js'));
@@ -442,6 +532,17 @@ check('client.js：卡片已挂载到 QQ 页签', clientSrc.indexOf('h(Proactive
 check('client.js：卡片走本插件端点', clientSrc.includes('"/dsh-channels/api/qq-proactive"'), '端点正确');
 check('client.js：有「主动开口」中文文案', clientSrc.includes('主动开口'), '中文文案');
 check('client.js：沿用 cqw-* 类', clientSrc.includes('"cqw-card"') && clientSrc.includes('"cqw-input"'), 'cqw-* 类');
+
+// 防重复三层防线的接线断言（2026-12-04）：动态用例在 21/22 节，这里钉住 qq-bridge.js 真实接线。
+check('防重1：generateProactive 持 per-key 生成锁（add/delete）', bridgeSrc.includes('proactiveInFlight.add(key)') && bridgeSrc.includes('proactiveInFlight.delete(key)'), '第一层');
+check('防重1：inFlight 回调加查生成锁（has）', bridgeSrc.includes('if (proactiveInFlight.has(key)) return true;'), '第一层');
+check('防重2：手动触发复用 tick 守卫（triggerProactiveNow 走 runProactiveTick）', bridgeSrc.includes('return runProactiveTick({ force: true });'), '第二层');
+check('防重2：不再裸调控制器（旧写法已移除）', bridgeSrc.includes('proactive.tick({ force: true })') === false, '第二层');
+check('防重2：runProactiveTick 接收 force 参数（定时/手动同一守卫）', bridgeSrc.includes('async function runProactiveTick(opts = {})'), '第二层');
+check('防重2：tick 进行中手动触发返回 tick-in-progress', bridgeSrc.includes("'tick-in-progress'"), '第二层');
+check('防重3：sendProactive 成功后记 lastProactiveText', bridgeSrc.includes('lastProactiveText: text'), '第三层记账');
+check('防重3：attemptOne 有 dup-text 兜底判定', proactiveSrc.includes("'dup-text'"), '第三层判定');
+check('防重3：client-api 透出 tick-in-progress 原因（失败可见）', apiSrc.includes('tickInProgress'), '1.7');
 
 /* ── 收尾 ─────────────────────────────────────────────────────────────────── */
 

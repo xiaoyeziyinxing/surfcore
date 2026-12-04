@@ -350,7 +350,7 @@ export function listVoices(voiceCfg) {
  * @param {object} voiceCfg channels.json 的 voice 段（readVoice 归一化后的）
  * @returns {Promise<{ok:true, path:string, durationMs:number, cached:boolean, url:string, error:string}>}
  */
-export async function synthesize(voiceCfg, { text, character, instructions } = {}) {
+export async function synthesize(voiceCfg, { text, character, instructions, fetchImpl } = {}) {
   const say = String(text === undefined ? '' : text).trim();
   if (!say) {
     return { ok: false, code: 'EMPTY_TEXT', error: '要合成的内容是空的', hint: '给 text 一个非空字符串' };
@@ -400,10 +400,12 @@ export async function synthesize(voiceCfg, { text, character, instructions } = {
   if (emo) body.instructions = emo;
 
   let res;
+  // fetchImpl 可注入（qq-voice 冒烟用；不传 = 全局 fetch，行为与旧版一致）。
+  const doFetch = typeof fetchImpl === 'function' ? fetchImpl : fetch;
   try {
     // ⚠️ 中文编码：先转 UTF-8 字节再交 fetch（与 qq.js 同一条铁律）。
     const bytes = Buffer.from(JSON.stringify(body), 'utf8');
-    res = await fetch(`${baseUrl}/v1/speak/file`, {
+    res = await doFetch(`${baseUrl}/v1/speak/file`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: bytes,

@@ -13,6 +13,10 @@
  *   · 投递：自持一份 DSH HTTP 客户端（createDshClient，与派发服务同一套铸造 Cookie 口径），
  *     每 whitelist key 一个稳定 sessionId（channels.json 顶层 bridgeSessions，失效重建）；
  *   · 回复：session/wait 轮询取 assistant 文本，OneBot HTTP 分条发回（40 字/条，最多 3 条）；
+ *   · 语音优先（2026-12-04 补）：sendReply 出口统一改造 —— 开关开着且文本不超长时先
+ *     TTS 合成、把整段话作为一条语音发出（成功且 keepText=false 时文字不再发）。
+ *     TTS 与发送任一步失败都降级回文字，绝不崩主链路；连续 3 次失败自动停用本轮语音。
+ *     TTS 调用在 lib/qq-voice.js（薄适配，端点契约与 lib/voice.js 对齐）。
  *   · 情绪联动：回复后 recordEmotion（autoEmotionFromText）+ rememberChat（节流由 link 内部管）。
  *
  *   · 主动开口（2026-12-04 补）：最后聊天超时 → 记忆联想 → 主动发一句。判定与编排在
@@ -43,6 +47,7 @@ import {
   splitConversationKey,
   proactiveDefaults,
 } from './qq-proactive.js';
+import { readVoiceConfig, synthesizeDetail } from './qq-voice.js';
 
 /* ── 常量 ─────────────────────────────────────────────────────────────────── */
 
@@ -59,6 +64,10 @@ export const SETTLE_MS = 20 * 1000;
 /** 分条：40 字/条，最多 3 条（与 surfcore 的行为一致）。 */
 export const REPLY_CHUNK_CHARS = 40;
 export const REPLY_MAX_CHUNKS = 3;
+/** 语音优先（2026-12-04）：OneBot 发语音的预算（网关要做一次 SILK 转码，比文本的 15s 稍宽）。 */
+export const VOICE_SEND_TIMEOUT_MS = 20 * 1000;
+/** 语音优先连续失败自动停用阈值：TTS 失败与 OneBot 拒收各计一次，成功发一条即清零；停用后重启桥恢复。 */
+export const VOICE_FAIL_STREAK_LIMIT = 3;
 /** surfcore config.json 迁移候选 1（env SURFCORE_CONFIG_PATH 可覆盖；候选 2 见 migrateAccessTokenIfMissing）。 */
 const SURFCORE_CONFIG_FILE = process.env.SURFCORE_CONFIG_PATH
   ? process.env.SURFCORE_CONFIG_PATH
@@ -105,6 +114,10 @@ export function bridgeConfigDefaults() {
     httpUrl: 'http://127.0.0.1:3000',
     owner: '1427162657',
     whitelist: [],
+    // 语音优先回复（2026-12-04）：默认全关/保守值；TTS 端点等语音通道配置在 voice 段，这里不重复存。
+    voiceReplyEnabled: false,
+    voiceReplyMaxChars: 80,
+    voiceReplyKeepText: true,
   };
 }
 
@@ -128,6 +141,27 @@ export function normalizeWhitelist(raw) {
   return out;
 }
 
+/**
+ * 语音优先的实际长度上限（2026-12-04）：min(voiceReplyMaxChars, voice.maxChars)。
+ * voiceReplyMaxChars 非法（<10）回落 80；voice.maxChars 缺失/非法不参与收紧。
+ * 取 min 的原因：TTS 层（lib/voice.js synthesize）超过 voice.maxChars 会直接拒绝合成，
+ * 门禁在这里先拦，避免「必然失败的合成」白烧一次 streak。
+ */
+export function effectiveVoiceMaxChars(bridgeCfg, voiceCfg) {
+  let limit = 80;
+  const b = Number(isPlainObject(bridgeCfg) ? bridgeCfg.voiceReplyMaxChars : NaN);
+  if (Number.isFinite(b) === true) {
+    if (b >= 10) limit = b;
+  }
+  const v = Number(isPlainObject(voiceCfg) ? voiceCfg.maxChars : NaN);
+  if (Number.isFinite(v) === true) {
+    if (v > 0) {
+      if (v < limit) limit = v;
+    }
+  }
+  return limit;
+}
+
 /** 从 channels.json 读 qqBridge 段（缺字段补默认；迁移在运行时 start() 里做一次）。 */
 export function readBridgeConfig() {
   const cfg = readChannels();
@@ -145,6 +179,17 @@ export function readBridgeConfig() {
     if (raw.owner.trim() !== '') out.owner = raw.owner.trim();
   }
   out.whitelist = normalizeWhitelist(raw.whitelist);
+  // 语音优先（2026-12-04）：布尔严格判型；字数必须是有界正数（10~600，防手滑填 0/负数/超大）。
+  if (raw.voiceReplyEnabled === true) out.voiceReplyEnabled = true;
+  if (raw.voiceReplyEnabled === false) out.voiceReplyEnabled = false;
+  if (raw.voiceReplyKeepText === false) out.voiceReplyKeepText = false;
+  if (raw.voiceReplyKeepText === true) out.voiceReplyKeepText = true;
+  const n = Number(raw.voiceReplyMaxChars);
+  if (Number.isFinite(n) === true) {
+    if (n >= 10) {
+      if (n <= 600) out.voiceReplyMaxChars = Math.round(n);
+    }
+  }
   return out;
 }
 
@@ -539,8 +584,10 @@ function readConversations() {
  * 创建桥运行时（进程内单例）。宿主在开关为 true 时调 start()；
  * disabled 时绝不建立连接（测试钉死这条）。
  */
-export function createQqBridgeRuntime({ log } = {}) {
+export function createQqBridgeRuntime({ log, fetchImpl } = {}) {
   const note = typeof log === 'function' ? log : defaultLog;
+  /** 语音优先的 fetch 注入点（2026-12-04，冒烟用；不传 = 全局 fetch，线上行为不变）。 */
+  const voiceFetchImpl = typeof fetchImpl === 'function' ? fetchImpl : null;
   const bot = { client: null, wsUrl: '', accessToken: '' };
   const state = {
     enabled: false,
@@ -554,6 +601,21 @@ export function createQqBridgeRuntime({ log } = {}) {
   const pending = new Map();
   /** 正在处理的 key（防同一 key 并发轮次）。 */
   const busy = new Set();
+  /**
+   * 主动开口的 per-key 生成锁（2026-12-04 防重复第一层）：
+   * 生成要等模型回复（pollReply 最长 5 分钟），期间该 key 的其它路径
+   * （下一轮定时 tick / 手动 trigger / 正常轮次后的联想）必须跳过，
+   * 否则会起第二次生成、把同一句话发两遍。generateProactive 开头 add、finally delete。
+   */
+  const proactiveInFlight = new Set();
+  /**
+   * 语音优先的连续失败计数（2026-12-04）：TTS 合成失败与 OneBot 拒收语音都 +1，
+   * 成功发出一条语音清零；达到 VOICE_FAIL_STREAK_LIMIT 就停用本轮语音（重启桥/DSH 恢复），
+   * 避免网关不支持语音时每条回复都白跑一遍合成与发送。
+   */
+  let voiceFailStreak = 0;
+  /** 已读已阅：停用原因（进 streak 锁时记一条，状态视图可见，AGENTS 1.7 失败可见）。 */
+  let voiceLockNote = '';
   /** 已投过 prompt 的 key 集合（状态展示用）。 */
   const turnKeys = new Set();
   const memoryLink = createMemoryV2Link({ config: readChannels(), log: note });
@@ -798,7 +860,8 @@ export function createQqBridgeRuntime({ log } = {}) {
       : { group_id: Number(targetId), message: segments };
     const headers = { 'content-type': 'application/json', accept: 'application/json' };
     if (token !== '') headers.authorization = `Bearer ${token}`;
-    const res = await fetch(`${httpUrl}/${action}`, {
+    const doFetch = voiceFetchImpl === null ? fetch : voiceFetchImpl;
+    const res = await doFetch(`${httpUrl}/${action}`, {
       method: 'POST',
       headers,
       body: JSON.stringify(params),
@@ -816,9 +879,125 @@ export function createQqBridgeRuntime({ log } = {}) {
     return body;
   }
 
-  async function sendReply(kind, targetId, text) {
-    const chunks = splitReply(text);
-    if (chunks.length === 0) return false;
+  /* ── 语音优先回复（2026-12-04）──────────────────────────────────────────
+   * 三条出站路径（正常轮次 / 主动开口 / 聊天联想）最终都走 sendReply，
+   * 所以语音优先只改这一层，三条路径统一生效。
+   * 契约：语音支线任何一步失败都降级回文字，绝不抛错、绝不崩主回复链路；
+   * 连续 VOICE_FAIL_STREAK_LIMIT 次失败自动停用本轮语音（成功一条清零，重启桥恢复）。 */
+
+  /** streak +1 并落日志；跨过阈值时记一句停用说明（状态视图可见，AGENTS 1.7 失败可见）。 */
+  function bumpVoiceFailStreak(reason) {
+    voiceFailStreak += 1;
+    note(`[语音优先] 失败 ${voiceFailStreak}/${VOICE_FAIL_STREAK_LIMIT}：${reason}`);
+    if (voiceFailStreak >= VOICE_FAIL_STREAK_LIMIT) {
+      voiceLockNote = `连续 ${VOICE_FAIL_STREAK_LIMIT} 次语音失败，本轮语音优先已自动停用（最后一次：${reason.slice(0, 80)}）；发成功一条即恢复计数，停用状态下重启桥/DSH 恢复`;
+      note(`[语音优先] ${voiceLockNote}`);
+    }
+  }
+
+  /** OneBot 发语音：整段音频作为一条 record 段（SnowLuma 网关自动 SILK 转码；file 收本地绝对路径）。 */
+  async function onebotSendVoice(kind, targetId, filePath) {
+    const cfg = readBridgeConfig();
+    const httpUrl = String(cfg.httpUrl === undefined ? '' : cfg.httpUrl).replace(/\/+$/, '');
+    const token = String(cfg.accessToken === undefined ? '' : cfg.accessToken);
+    const abs = path.resolve(String(filePath === undefined ? '' : filePath));
+    const segment = { type: 'record', data: { file: abs } };
+    const action = kind === 'private' ? 'send_private_msg' : 'send_group_msg';
+    const params = kind === 'private'
+      ? { user_id: Number(targetId), message: [segment] }
+      : { group_id: Number(targetId), message: [segment] };
+    const headers = { 'content-type': 'application/json', accept: 'application/json' };
+    if (token !== '') headers.authorization = `Bearer ${token}`;
+    const doFetch = voiceFetchImpl === null ? fetch : voiceFetchImpl;
+    const res = await doFetch(`${httpUrl}/${action}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(params),
+      signal: AbortSignal.timeout(VOICE_SEND_TIMEOUT_MS),
+    });
+    const body = await res.json().catch(() => null);
+    const okEnvelope = isPlainObject(body) ? (body.status === 'ok' ? (body.retcode === 0 ? true : false) : false) : false;
+    if (!res.ok) {
+      return { ok: false, code: 'VOICE_HTTP_ERROR', error: `OneBot ${action} 发语音失败: HTTP ${res.status}`, hint: '确认 SnowLuma 网关开着、OneBot HTTP 已启用' };
+    }
+    if (okEnvelope !== true) {
+      const retcode = isPlainObject(body) ? String(body.retcode === undefined ? res.status : body.retcode) : String(res.status);
+      return { ok: false, code: 'VOICE_REJECTED', error: `OneBot ${action} 发语音失败: retcode ${retcode}`, hint: '确认 QQ 已登录、音频可读；网关不支持语音时连续失败会自动停用' };
+    }
+    return { ok: true, code: 'SENT', error: '', hint: '' };
+  }
+
+  /**
+   * 语音优先尝试。门禁顺序（任一不过 → 原样文字，不算失败）：
+   *   开关关 → 文字；streak 已锁 → 文字；voice 段关/读不到 → 文字；空文本/超长 → 文字。
+   * 门禁通过才计入 streak：TTS 失败 +1、OneBot 拒收 +1、成功清零。
+   * 本函数绝不抛错 —— 所有异常都折成「本轮降级文字」。
+   */
+  async function trySendVoiceReply(kind, targetId, fullText) {
+    const out = { attempted: false, sent: false, keepText: true, reason: 'disabled' };
+    try {
+      const cfg = readBridgeConfig();
+      if (cfg.voiceReplyEnabled !== true) {
+        out.reason = 'disabled';
+        return out;
+      }
+      if (voiceFailStreak >= VOICE_FAIL_STREAK_LIMIT) {
+        out.reason = 'streak-locked';
+        return out;
+      }
+      const voiceCfg = readVoiceConfig();
+      if (voiceCfg === null) {
+        out.reason = 'voice-cfg-missing';
+        return out;
+      }
+      if (voiceCfg.enabled === false) {
+        out.reason = 'voice-channel-off';
+        return out;
+      }
+      const body = String(fullText === undefined ? '' : fullText).trim();
+      if (body === '') {
+        out.reason = 'empty';
+        return out;
+      }
+      if (body.length > effectiveVoiceMaxChars(cfg, voiceCfg)) {
+        out.reason = 'too-long';
+        return out;
+      }
+      out.attempted = true;
+      out.keepText = cfg.voiceReplyKeepText !== false;
+      const synth = await synthesizeDetail({ text: body, voiceCfg, fetchImpl: voiceFetchImpl });
+      if (synth.ok !== true) {
+        bumpVoiceFailStreak(`TTS 合成失败（${synth.code}）：${synth.error.slice(0, 120)}`);
+        out.reason = 'tts-failed';
+        return out;
+      }
+      let sent = null;
+      try {
+        sent = await onebotSendVoice(kind, targetId, synth.path);
+      } catch (error) {
+        sent = { ok: false, code: 'VOICE_SEND_ERROR', error: shortError(error), hint: '确认 SnowLuma 网关开着' };
+      }
+      if (sent.ok !== true) {
+        bumpVoiceFailStreak(`OneBot 发语音失败（${sent.code}）：${sent.error.slice(0, 120)}`);
+        out.reason = 'send-failed';
+        return out;
+      }
+      voiceFailStreak = 0;
+      voiceLockNote = '';
+      out.sent = true;
+      out.reason = 'sent';
+      return out;
+    } catch (error) {
+      bumpVoiceFailStreak(`语音优先异常：${shortError(error).slice(0, 120)}`);
+      out.attempted = false;
+      out.sent = false;
+      out.reason = 'error';
+      return out;
+    }
+  }
+
+  /** 文字分条发送（原 sendReply 的循环体原样抽出来；语音降级与 keepText 都走这里）。 */
+  async function sendTextChunks(kind, targetId, chunks) {
     let sentAny = false;
     for (const chunk of chunks) {
       try {
@@ -832,6 +1011,22 @@ export function createQqBridgeRuntime({ log } = {}) {
       }
     }
     return sentAny;
+  }
+
+  /**
+   * 发送回复（2026-12-04 语音优先出口）：
+   *   1. 门禁通过 → 先 TTS 合成，成功则整段话作为一条语音发出（先语音后文字）；
+   *      voiceReplyKeepText=false 且语音发成功 → 文字不再发，到此为止。
+   *   2. 其余情况（没试 / 失败 / keepText 开）→ 原文字分条路径（行为与改造前一致）。
+   */
+  async function sendReply(kind, targetId, text) {
+    const chunks = splitReply(text);
+    if (chunks.length === 0) return false;
+    const voice = await trySendVoiceReply(kind, targetId, chunks.join(''));
+    if (voice.sent === true) {
+      if (voice.keepText === false) return true;
+    }
+    return sendTextChunks(kind, targetId, chunks);
   }
 
   function rememberTurn(key, patch) {
@@ -855,30 +1050,37 @@ export function createQqBridgeRuntime({ log } = {}) {
    * 任何一步失败都返回空串（上层据此「不发送、不计额度」）。
    */
   async function generateProactive({ key, conv, config, idleMs }) {
-    let memoryContext = '';
+    // per-key 生成锁（2026-12-04 防重复第一层）：进入生成就占住 key，无论成败
+    // （含抛错）都在 finally 释放——宁可下次再生成，也不能把会话锁死。
+    proactiveInFlight.add(key);
     try {
-      const seed = isPlainObject(conv) ? String(conv.lastText === undefined ? '' : conv.lastText) : '';
-      const recalled = await memoryLink.buildContext({ text: seed, key });
-      if (typeof recalled === 'string') memoryContext = recalled;
-    } catch (error) {
-      note(`[主动开口] ${key} 记忆召回失败（降级为空）：${shortError(error).slice(0, 120)}`);
-      memoryContext = '';
+      let memoryContext = '';
+      try {
+        const seed = isPlainObject(conv) ? String(conv.lastText === undefined ? '' : conv.lastText) : '';
+        const recalled = await memoryLink.buildContext({ text: seed, key });
+        if (typeof recalled === 'string') memoryContext = recalled;
+      } catch (error) {
+        note(`[主动开口] ${key} 记忆召回失败（降级为空）：${shortError(error).slice(0, 120)}`);
+        memoryContext = '';
+      }
+      const hours = numOr0(idleMs) / 3600e3;
+      const prompt = buildProactivePrompt({ idleHours: hours, memoryContext });
+      const { sessionId } = await ensureSessionForKey(key);
+      const sentAt = Date.now();
+      const api = await ensureDsh();
+      const response = await api.callUnary('session/prompt', { sessionId, mode: 'queue', content: [{ type: 'text', text: prompt }] });
+      const value = unwrap(response, 'session/prompt');
+      const accepted = isPlainObject(value) ? value.accepted : true;
+      if (accepted === false) throw new Error('session/prompt 被拒绝（会话可能刚发过请求）');
+      const reply = await pollReply(sessionId, sentAt);
+      if (reply.text === '') {
+        note(`[主动开口] ${key} 没拿到内容（${reply.waitState}）`);
+        return '';
+      }
+      return reply.text;
+    } finally {
+      proactiveInFlight.delete(key);
     }
-    const hours = numOr0(idleMs) / 3600e3;
-    const prompt = buildProactivePrompt({ idleHours: hours, memoryContext });
-    const { sessionId } = await ensureSessionForKey(key);
-    const sentAt = Date.now();
-    const api = await ensureDsh();
-    const response = await api.callUnary('session/prompt', { sessionId, mode: 'queue', content: [{ type: 'text', text: prompt }] });
-    const value = unwrap(response, 'session/prompt');
-    const accepted = isPlainObject(value) ? value.accepted : true;
-    if (accepted === false) throw new Error('session/prompt 被拒绝（会话可能刚发过请求）');
-    const reply = await pollReply(sessionId, sentAt);
-    if (reply.text === '') {
-      note(`[主动开口] ${key} 没拿到内容（${reply.waitState}）`);
-      return '';
-    }
-    return reply.text;
   }
 
   /** 主动开口的发送：复用正常回复的分条发送（40 字/条、最多 3 条）。 */
@@ -886,7 +1088,9 @@ export function createQqBridgeRuntime({ log } = {}) {
     const ok = await sendReply(kind, targetId, text);
     if (ok === true) {
       // 与正常轮次一样记 lastReplyAt：主动说的话也算「我说过话了」。
-      rememberTurn(key, { lastReplyAt: Date.now() });
+      // lastProactiveText（2026-12-04 防重复第三层）：发成功才记这次说过的话，
+      // attemptOne 发送前的 dup-text 检查靠它拦「任何路径漏网重发同一句」。
+      rememberTurn(key, { lastReplyAt: Date.now(), lastProactiveText: text });
     }
     return ok === true;
   }
@@ -896,10 +1100,12 @@ export function createQqBridgeRuntime({ log } = {}) {
     readConversations,
     remember: (key, patch) => { rememberTurn(key, patch); },
     inFlight: (key) => {
-      // 只用「此刻真的在跑」的信号：busy（正在处理轮次）与 pending（合并窗口里还有消息）。
+      // 只用「此刻真的在跑」的信号：busy（正在处理轮次）、pending（合并窗口里还有消息）、
+      // proactiveInFlight（主动开口自己的生成还在跑，2026-12-04 防重复新增）。
       // turnKeys 是「投过 prompt 的 key」历史集合、从不删除，拿它判定会把该会话永久锁死，
       // 所以这里不用它（2026-12-04 实现时的实测结论）。
       if (busy.has(key)) return true;
+      if (proactiveInFlight.has(key)) return true;
       return pending.has(key);
     },
     generate: generateProactive,
@@ -957,6 +1163,8 @@ export function createQqBridgeRuntime({ log } = {}) {
     remember: (key, patch) => { rememberTurn(key, patch); },
     inFlight: (key) => {
       if (busy.has(key)) return true;
+      // 主动开口生成进行中时不叠加联想（2026-12-04 防重复：同一时刻只发一条）。
+      if (proactiveInFlight.has(key)) return true;
       return pending.has(key);
     },
     recall: recallForChat,
@@ -1106,16 +1314,26 @@ export function createQqBridgeRuntime({ log } = {}) {
   /* ── 主动开口定时检查 ─────────────────────────────────────────────────── */
 
   /**
-   * 每 5 分钟一次。并发保护：上一轮还没跑完就跳过本轮（生成要等模型回复，可能几十秒）。
+   * 每 5 分钟一次。并发保护：上一轮还没跑完就跳过本轮（生成要等模型回复，最长 5 分钟）。
+   * 2026-12-04 防重复第二层：手动 trigger（force:true）也走同一个守卫——已有 tick 在跑
+   * 就返回 {ok:false, reason:'tick-in-progress'}（不排队、不等待），不再裸调控制器，
+   * 杜绝「定时 tick 与手动触发并发跑同一会话」。
    * 未开启时立刻返回（几乎零开销）；任何异常只记日志，绝不抛给桥接主链路。
    */
   let proactiveRunning = false;
-  async function runProactiveTick() {
-    if (proactiveRunning) return null;
-    if (readProactiveConfig().enabled !== true) return null;
+  async function runProactiveTick(opts = {}) {
+    const o = isPlainObject(opts) ? opts : {};
+    const force = o.force === true;
+    if (proactiveRunning) {
+      if (force === true) return { ok: false, reason: 'tick-in-progress', hint: '上一轮主动开口检查还在进行中，稍后再试' };
+      return null;
+    }
+    if (force !== true) {
+      if (readProactiveConfig().enabled !== true) return null;
+    }
     proactiveRunning = true;
     try {
-      return await proactive.tick();
+      return await proactive.tick({ force });
     } catch (error) {
       note(`[主动开口] 检查失败（忽略）：${shortError(error).slice(0, 160)}`);
       return null;
@@ -1124,9 +1342,9 @@ export function createQqBridgeRuntime({ log } = {}) {
     }
   }
 
-  /** 手动触发（API trigger-now）：忽略时间条件，但仍跳过进行中的会话。 */
+  /** 手动触发（API trigger-now）：忽略时间条件，复用 runProactiveTick 的并发守卫。 */
   async function triggerProactiveNow() {
-    return proactive.tick({ force: true });
+    return runProactiveTick({ force: true });
   }
 
   /** OneBot 事件入口：只认 private/group 的 message 事件，其余忽略。 */
@@ -1288,6 +1506,9 @@ export function createQqBridgeRuntime({ log } = {}) {
       try { bot.client.close(1000, 'bridge-stop'); } catch { /* 忽略 */ }
       bot.client = null;
     }
+    // 语音优先的 streak 是运行时状态：桥停了就清零（重启桥 = 重新给语音机会）。
+    voiceFailStreak = 0;
+    voiceLockNote = '';
     setState({ enabled: false, connected: false });
     note('[QQ桥] bridge-lite 已停止');
   }
@@ -1343,6 +1564,8 @@ export function createQqBridgeRuntime({ log } = {}) {
     tick,
     handleIncoming,
     dispatchTurn,
+    /** 语音优先出口（2026-12-04）：冒烟/调试直接驱动发送层（正常轮次/主动开口/联想都从这里走）。 */
+    sendReply,
     /** 主动开口：手动触发一次（API trigger-now 用；忽略时间条件）。 */
     triggerProactiveNow,
     /** 主动开口：状态视图（配置 + 上次检查结果）。 */
@@ -1355,6 +1578,52 @@ export function createQqBridgeRuntime({ log } = {}) {
     triggerChatRecallNow,
     /** 聊天中联想：状态视图。 */
     chatRecallStatus: () => chatRecall.status(),
+    /**
+     * 语音优先测试入口（POST /qq-proactive action:voice-test）：只跑 TTS 合成，
+     * 返回成功/失败与文件是否存在，不真发 QQ 消息。不写 streak（手动测试不该让桥停用语音）。
+     */
+    voiceTest: async () => {
+      const voiceCfg = readVoiceConfig();
+      if (voiceCfg === null) {
+        return { ok: false, code: 'VOICE_CFG_MISSING', error: 'voice 配置读不到', hint: '检查 channels.json 的 voice 段', text: '', path: '', exists: false };
+      }
+      const text = '语音通路测试，一切正常。';
+      const r = await synthesizeDetail({ text, voiceCfg, fetchImpl: voiceFetchImpl });
+      let exists = false;
+      if (r.ok === true) {
+        try {
+          const st = fs.statSync(r.path);
+          if (st.isFile() === true) {
+            if (st.size > 44) exists = true;
+          }
+        } catch { /* 文件读不到 → exists=false，进失败分支 */ }
+      }
+      let ok = false;
+      if (r.ok === true) {
+        if (exists === true) ok = true;
+      }
+      return {
+        ok,
+        code: ok === true ? 'OK' : String(r.code ? r.code : 'FILE_MISSING'),
+        error: ok === true ? '' : String(r.error ? r.error : '合成返回的文件不存在或不是有效音频'),
+        hint: ok === true ? '' : String(r.hint ? r.hint : '确认 TTS 服务（8765）在跑、voice.outDir 可写'),
+        text,
+        path: r.path ? maskPathIn(r.path) : '',
+        exists,
+      };
+    },
+    /** 语音优先状态（设置页/排障用）。 */
+    voiceStatus: () => {
+      const cfg = readBridgeConfig();
+      return {
+        replyEnabled: cfg.voiceReplyEnabled === true,
+        maxChars: cfg.voiceReplyMaxChars,
+        keepText: cfg.voiceReplyKeepText === true,
+        failStreak: voiceFailStreak,
+        locked: voiceFailStreak >= VOICE_FAIL_STREAK_LIMIT,
+        note: voiceLockNote,
+      };
+    },
     status: () => ({
       ok: true,
       enabled: state.enabled,
@@ -1367,6 +1636,12 @@ export function createQqBridgeRuntime({ log } = {}) {
       sessions: sessionKeys(),
       wsUrl: bot.wsUrl,
       proactive: proactive.status(),
+      voiceReply: {
+        enabled: readBridgeConfig().voiceReplyEnabled === true,
+        failStreak: voiceFailStreak,
+        locked: voiceFailStreak >= VOICE_FAIL_STREAK_LIMIT,
+        note: voiceLockNote,
+      },
     }),
     config: () => readBridgeConfig(),
     pendingCount: () => pending.size,

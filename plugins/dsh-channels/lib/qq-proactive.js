@@ -753,7 +753,7 @@ export function createProactiveController(deps = {}) {
     }
   }
 
-  /** 单个会话的一次尝试：生成 → 发送 → 记账。失败静默，返回结构化结果。 */
+  /** 单个会话的一次尝试：生成 → 同内容去重 → 发送 → 记账。失败静默，返回结构化结果。 */
   async function attemptOne({ key, kind, targetId, conv, config, now, idleMs }) {
     const result = { key, sent: false, reason: '', preview: '' };
     if (generate === null) {
@@ -779,6 +779,26 @@ export function createProactiveController(deps = {}) {
       log(`[主动开口] ${key} 没生成出内容（不发送、不计当日额度）`);
       result.reason = 'empty-reply';
       return result;
+    }
+    // 同内容去重兜底（2026-12-04 防重复第三层）：发送前再读一次**最新**会话状态，
+    // 与上次主动开口说过的文本完全相同就不发（前两层锁万一漏网时的最后兜底，
+    // 主人实测「同一句连发两次」的形状）。读不到最新状态就不做去重（宁可发，不因读盘失败拦死正常开口）。
+    let prevText = '';
+    try {
+      const freshAll = readConversations();
+      const freshConv = isPlainObject(freshAll[key]) ? freshAll[key] : {};
+      prevText = String(freshConv.lastProactiveText === undefined ? '' : (freshConv.lastProactiveText === null ? '' : freshConv.lastProactiveText)).trim();
+    } catch {
+      prevText = '';
+    }
+    if (prevText !== '') {
+      if (prevText === text) {
+        // 与空跑同口径：不占当日额度，但记一次尝试时间（否则下一 tick 又生成又拦，白烧一次模型）。
+        try { remember(key, { lastProactiveAttemptAt: now }); } catch { /* 忽略 */ }
+        log(`[主动开口] ${key} 生成内容与上次开口完全相同（dup-text），不发送`);
+        result.reason = 'dup-text';
+        return result;
+      }
     }
     if (send === null) {
       result.reason = 'no-sender';
