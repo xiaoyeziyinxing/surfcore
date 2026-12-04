@@ -308,6 +308,195 @@ const bad3 = await call('POST', '/dispatch', { action: 'try-dispatch', channel: 
 if (bad3.status !== 400 || bad3.data.code !== 'DISPATCH_CHANNEL') throw new Error('未知通道应 400 + DISPATCH_CHANNEL');
 console.log('POST 参数校验（空 patch / 坏 action / 未知通道）全部 400 + code + hint');
 
+/* ── 8. 长任务派发触发点（B站/抖音 → 通道绑定会话）──────────────────────── */
+console.log('组 8：长任务派发触发点（behavior-runtime 闸门）');
+
+const { dispatchGate, buildAiRound, __resetDispatchDedup } = await import('../lib/behavior-runtime.js');
+const { DISPATCHED_MARKER, isDispatchedMarker } = await import('../lib/dispatch-marker.js');
+
+// 8-0. 生产接线：B站 pollDm 传 inbound 第三参 + 认派发标记；抖音 /douyin-behavior inbound 端点就位
+{
+  const br = fs.readFileSync(path.join(HERE, '..', 'lib', 'behavior-runtime.js'), 'utf8');
+  const sch = fs.readFileSync(path.join(HERE, '..', 'lib', 'bili', 'scheduler.js'), 'utf8');
+  const dy = fs.readFileSync(path.join(HERE, '..', 'lib', 'douyin-behavior.js'), 'utf8');
+  const api = fs.readFileSync(path.join(HERE, '..', 'lib', 'client-api.js'), 'utf8');
+  if (br.indexOf("dispatchGate(channel, inboundText") < 0) throw new Error('behavior-runtime 未接派发闸门');
+  if (br.indexOf("return DISPATCHED_MARKER") < 0) throw new Error('buildAiRound 未回派发标记');
+  if (sch.indexOf("'dm:reply', inbound") < 0) throw new Error('B站 pollDm 未传 inbound 第三参');
+  if (dy.indexOf('handleInbound') < 0) throw new Error('抖音 behavior 未暴露 handleInbound');
+  if (api.indexOf("action === 'inbound'") < 0) throw new Error('/douyin-behavior 未接 inbound 动作');
+}
+console.log('PASS 生产接线：behavior-runtime 闸门 + B站 dm + 抖音 inbound 端点');
+
+const longTask = '帮我整理一下这几天看过的所有视频，挑出三个值得分享的，写成短评发到群里';
+const shortTask = '嗯';
+const silence = () => {};
+
+function fakeSvc(resultFor) {
+  const calls = [];
+  return {
+    calls,
+    tryDispatch: async (channel, text) => {
+      calls.push({ channel, text });
+      return resultFor(channel, text);
+    },
+  };
+}
+
+// 8a. B站长任务 → tryDispatch('bili')，命中派发
+__resetDispatchDedup();
+{
+  const svc = fakeSvc(() => ({ dispatched: true, taskId: 'dt-bili-1' }));
+  const g = await dispatchGate('bili', longTask, silence, () => svc);
+  if (g.dispatched !== true) throw new Error('B站长任务应派发');
+  if (g.taskId !== 'dt-bili-1') throw new Error('taskId 应回传');
+  if (svc.calls.length !== 1) throw new Error('tryDispatch 应只调一次');
+  if (svc.calls[0].channel !== 'bili') throw new Error('channel 必须是 bili');
+  if (svc.calls[0].text !== longTask) throw new Error('text 应为 inbound 正文');
+}
+console.log('PASS B站长任务 → tryDispatch(bili) + 命中派发');
+
+// 8b. 抖音长任务 → tryDispatch('douyin')
+__resetDispatchDedup();
+{
+  const svc = fakeSvc(() => ({ dispatched: true, taskId: 'dt-dy-1' }));
+  const g = await dispatchGate('douyin', longTask, silence, () => svc);
+  if (g.dispatched !== true) throw new Error('抖音长任务应派发');
+  if (svc.calls[0].channel !== 'douyin') throw new Error('channel 必须是 douyin');
+}
+console.log('PASS 抖音长任务 → tryDispatch(douyin)');
+
+// 8c. 短任务 → 不派发，走本体
+__resetDispatchDedup();
+{
+  const svc = fakeSvc(() => ({ dispatched: true, taskId: 'x' }));
+  const g = await dispatchGate('bili', shortTask, silence, () => svc);
+  if (g.dispatched !== false) throw new Error('短任务不应派发');
+  if (g.reason !== 'short-task') throw new Error('短任务 reason=short-task');
+  if (svc.calls.length !== 0) throw new Error('短任务不应调 tryDispatch');
+}
+console.log('PASS 短任务 → 不派发，走本体');
+
+// 8d. dispatchEnabled=false（tryDispatch 回 disabled）→ 降级本体
+__resetDispatchDedup();
+{
+  const svc = fakeSvc(() => ({ dispatched: false, reason: 'disabled' }));
+  const g = await dispatchGate('bili', longTask, silence, () => svc);
+  if (g.dispatched !== false) throw new Error('开关关应降级');
+  if (g.reason !== 'disabled') throw new Error('reason 应透传 disabled');
+}
+console.log('PASS dispatchEnabled=false → 降级本体');
+
+// 8e. 派发异常 → 降级本体（失败可见：reason=dispatch-error）
+__resetDispatchDedup();
+{
+  const svc = { tryDispatch: async () => { throw new Error('boom'); } };
+  const g = await dispatchGate('bili', longTask, silence, () => svc);
+  if (g.dispatched !== false) throw new Error('派发异常应降级');
+  if (g.reason !== 'dispatch-error') throw new Error('reason=dispatch-error');
+}
+console.log('PASS 派发失败 → 降级本体');
+
+// 8f. 同一消息两次 → tryDispatch 只调一次（去重）
+__resetDispatchDedup();
+{
+  const svc = fakeSvc(() => ({ dispatched: true, taskId: 'dt-dedup' }));
+  const g1 = await dispatchGate('bili', longTask, silence, () => svc);
+  const g2 = await dispatchGate('bili', longTask, silence, () => svc);
+  if (g1.dispatched !== true) throw new Error('首次应派发');
+  if (g2.dispatched !== true) throw new Error('重复也应视为已派发');
+  if (g2.reason !== 'duplicate') throw new Error('第二次 reason=duplicate');
+  if (svc.calls.length !== 1) throw new Error(`去重后 tryDispatch 应只调 1 次，实际 ${svc.calls.length}`);
+}
+console.log('PASS 同一消息两次 → 只派发一次');
+
+// 8g. 跨通道同文 → 各自派发（指纹含 channel，不串味）
+__resetDispatchDedup();
+{
+  const svc = fakeSvc(() => ({ dispatched: true, taskId: 'dt-x' }));
+  await dispatchGate('bili', longTask, silence, () => svc);
+  await dispatchGate('douyin', longTask, silence, () => svc);
+  if (svc.calls.length !== 2) throw new Error('跨通道同文应各自派发');
+}
+console.log('PASS 跨通道同文不串味');
+
+// 8h. buildAiRound 命中派发 → 返回标记，不进 DSH 本体会话
+__resetDispatchDedup();
+{
+  const svc = fakeSvc(() => ({ dispatched: true, taskId: 'dt-round' }));
+  const aiRound = buildAiRound('bili', silence, () => svc);
+  const out = await aiRound('【提示词】', 'dm:reply', longTask);
+  if (out !== DISPATCHED_MARKER) throw new Error('buildAiRound 命中派发应返回标记');
+  if (isDispatchedMarker(out) !== true) throw new Error('标记应被识别');
+}
+console.log('PASS buildAiRound 命中 → 返回派发标记（不进本体会话）');
+
+// 8i. 无 inbound（定时提示词 awaken/follow）→ 不派发（回归：行为不变）
+__resetDispatchDedup();
+{
+  const svc = fakeSvc(() => ({ dispatched: true, taskId: 'x' }));
+  const g = await dispatchGate('douyin', '', silence, () => svc);
+  if (g.dispatched !== false) throw new Error('空 inbound 不应派发');
+  if (svc.calls.length !== 0) throw new Error('定时提示词不应触发 tryDispatch');
+}
+console.log('PASS 无 inbound（定时提示词）→ 不派发，回归不变');
+
+// 8j. B站私信 aiRound 返回派发标记 → 本轮不 dmSend
+{
+  const { createBiliScheduler } = await import('../lib/bili/scheduler.js');
+  const { createBiliMemory } = await import('../lib/bili/memory.js');
+  let dmSendCalls = 0;
+  const sched = createBiliScheduler({
+    apiFactory: () => ({
+      feedPopular: async () => ({ ok: true, items: [] }),
+      dmSessions: async () => ({ ok: true, sessions: [{ talkerId: 't1', name: '路人', unread: 1, lastFromMe: false, lastText: longTask }] }),
+      dmSend: async () => { dmSendCalls += 1; return { ok: true }; },
+    }),
+    aiRound: async () => DISPATCHED_MARKER,
+    memory: createBiliMemory({ stateDir: tmp, log: () => {} }),
+    getConfig: () => ({ enabled: true, dmPollMinutes: 10 }),
+    log: () => {},
+  });
+  const r = await sched.pollDm({ enabled: true });
+  if (r.why !== 'dispatched') throw new Error('pollDm 应 why=dispatched');
+  if (dmSendCalls !== 0) throw new Error('命中派发不应 dmSend');
+}
+console.log('PASS B站私信命中派发 → 不 dmSend（避免重复回答）');
+
+// 8k. 抖音 handleInbound 命中派发 → 不写记忆
+{
+  const { createDouyinBehavior } = await import('../lib/douyin-behavior.js');
+  let wrote = 0;
+  const behavior = createDouyinBehavior({
+    aiRound: async () => DISPATCHED_MARKER,
+    memoryWrite: async () => { wrote += 1; return { ok: true }; },
+    getConfig: () => ({ enabled: true }),
+    log: () => {},
+  });
+  const r = await behavior.handleInbound(longTask);
+  if (r.why !== 'dispatched') throw new Error('handleInbound 应 why=dispatched');
+  if (wrote !== 0) throw new Error('命中派发不应写记忆');
+}
+console.log('PASS 抖音 inbound 命中派发 → 不写记忆（避免重复回答）');
+
+// 8l. 抖音 handleInbound 短任务 → 本体回复写记忆（兜底不变）
+{
+  const { createDouyinBehavior } = await import('../lib/douyin-behavior.js');
+  let wrote = null;
+  const behavior = createDouyinBehavior({
+    aiRound: async () => '好的呀，收到啦',
+    memoryWrite: async (e) => { wrote = e; return { ok: true }; },
+    getConfig: () => ({ enabled: true }),
+    log: () => {},
+  });
+  const r = await behavior.handleInbound(shortTask);
+  if (r.why !== 'replied') throw new Error('短任务应走本体');
+  if (wrote === null) throw new Error('短任务应写记忆');
+}
+console.log('PASS 抖音 inbound 短任务 → 本体回复写记忆');
+
+console.log('ALL PASS（派发触发点段）');
+
 server.close();
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log('ALL PASS');

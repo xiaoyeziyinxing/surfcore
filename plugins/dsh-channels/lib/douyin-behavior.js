@@ -13,10 +13,15 @@
  * 依赖注入：aiRound(prompt, kind) / memoryWrite(entry) / getConfig()，测试可全 fake。
  *
  * 编码约定：本文件不使用逻辑与/或运算符（&& / || / ??），一律 if 分支或三元。
+ *
+ * 长任务派发（2026-12-04）：新增 handleInbound(text) 作为一条 inbound 私信的入口；
+ * inbound 原文经 aiRound 第三参交给派发闸门。命中派发时 aiRound 返回派发标记，
+ * 本轮不写记忆/不回本体；未命中照旧走本体。定时 follow 的 tick 不传 inbound，行为不变。
  */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isDispatchedMarker } from './dispatch-marker.js';
 
 const HOME = process.env.USERPROFILE ? process.env.USERPROFILE : os.homedir();
 const DSH_HOME = process.env.DSH_HOME ? process.env.DSH_HOME : path.join(HOME, '.dsh');
@@ -135,6 +140,33 @@ export function createDouyinBehavior({ aiRound, memoryWrite, getConfig, pluginPa
     }
   }
 
+  /** 一条 inbound 私信：inbound 原文交给 aiRound 第三参走派发闸门；命中则本轮不写记忆。 */
+  async function handleInbound(text) {
+    const inbound = String(text === undefined ? '' : text).trim();
+    if (inbound === '') return { skipped: true, reason: 'empty' };
+    const prompt = [
+      '【抖音私信·口头回复】对方说：' + inbound.slice(0, 200),
+      '用你自己的口吻，只输出一句 20~60 字的回复正文；不要 JSON、不要解释、不要提私人信息。',
+    ].join('\n');
+    try {
+      const replyText = String(await callAi(prompt, 'douyin:inbound', inbound)).trim();
+      if (isDispatchedMarker(replyText)) {
+        note('[douyin-behavior] inbound 长任务已转派发，本轮不写记忆/不回本体');
+        return { ok: true, why: 'dispatched' };
+      }
+      if (replyText === '') return { ok: false, why: 'empty-reply' };
+      await writeMem({ text: replyText.slice(0, 300), source: 'douyin-follow', mood: '' });
+      state.wroteCount += 1;
+      state.lastRun = new Date(clockNow()).toISOString();
+      state.lastError = '';
+      return { ok: true, why: 'replied' };
+    } catch (error) {
+      state.lastError = error ? String(error.message ? error.message : error) : String(error);
+      note(`[douyin-behavior] handleInbound 异常：${state.lastError}`);
+      return { ok: false, why: 'throw' };
+    }
+  }
+
   function start() {
     if (timer) return { ok: true, already: true };
     const cfg = normalizeConfig(readCfg());
@@ -172,7 +204,7 @@ export function createDouyinBehavior({ aiRound, memoryWrite, getConfig, pluginPa
     };
   }
 
-  return { tick, status, start, stop, effectiveEnabled: effective };
+  return { tick, handleInbound, status, start, stop, effectiveEnabled: effective };
 }
 
 export default createDouyinBehavior;

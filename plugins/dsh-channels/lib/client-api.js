@@ -2040,7 +2040,27 @@ export function createChannelsApiHandler(guards) {
         return;
       }
     }
-    json(res, 400, { ok: false, code: 'DOUYIN_BEHAVIOR_ACTION', error: `不支持的动作：${action === '' ? '（空）' : action}`, hint: '可用动作：set' });
+    if (action === 'inbound') {
+      // 一条抖音 inbound 私信：长任务经派发闸门转工作区，短任务走本体（handleInbound 内部判定）。
+      const text = typeof bodyObj.text === 'string' ? bodyObj.text : '';
+      if (text.trim() === '') {
+        json(res, 400, { ok: false, code: 'DOUYIN_INBOUND_EMPTY', error: '没有 inbound 正文', hint: 'POST /douyin-behavior 传 { action: "inbound", text: "对方说的话" }' });
+        return;
+      }
+      try {
+        const behavior = getDouyinBehavior(linkLog);
+        const result = typeof behavior.handleInbound === 'function'
+          ? await behavior.handleInbound(text)
+          : { ok: false, why: 'no-handler' };
+        const okFlag = result.ok === true ? true : (result.why === 'dispatched' ? true : false);
+        json(res, 200, { ok: okFlag, result });
+        return;
+      } catch (error) {
+        json(res, 200, { ok: false, code: 'DOUYIN_INBOUND', error: `inbound 处理失败：${String(error ? error.message : error)}`, hint: '降级：确认抖音绑定会话存在、DSH 在线，再重试一次' });
+        return;
+      }
+    }
+    json(res, 400, { ok: false, code: 'DOUYIN_BEHAVIOR_ACTION', error: `不支持的动作：${action === '' ? '（空）' : action}`, hint: '可用动作：set / inbound' });
   }
 
   /** GET /bootstrap → 运行时状态；POST /bootstrap → start-all / status（主人闸门） */

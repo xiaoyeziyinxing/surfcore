@@ -16,9 +16,13 @@
  * 频控铁律（配置只许更严，硬顶写死）：评论每小时 ≤2；动态每类每日 ≤1；私信回复间隔 ≥60 秒。
  *
  * 编码约定：本文件不使用逻辑与/或运算符（&& / || / ??），一律 if 分支或三元。
+ *
+ * 长任务派发（2026-12-04）：私信 inbound 文本经 aiRound 第三参交给派发闸门；
+ * 命中派发时 aiRound 返回派发标记，本轮不 dmSend（派发任务在绑定会话执行）。
  */
 import { slotDue, parseClock } from './memory.js';
 import { sleep } from './api.js';
+import { isDispatchedMarker } from '../dispatch-marker.js';
 
 export const DYNAMIC_KINDS = ['best', 'game', 'anime', 'gaming'];
 export const KIND_LABELS = { best: '一类·精选', game: '二类·游戏', anime: '三类·动画', gaming: '四类·游戏区' };
@@ -271,7 +275,12 @@ export function createBiliScheduler({ apiFactory, aiRound, memory, getConfig, lo
       note('[bili-scheduler] 私信回复间隔不足 60 秒，本轮跳过');
       return { ok: false, why: 'gap-guard', talkerId: target.talkerId };
     }
-    const replyText = String(await callAi(buildDmReplyPrompt(target), 'dm:reply')).trim();
+    const inbound = String(target.lastText === undefined ? '' : target.lastText);
+    const replyText = String(await callAi(buildDmReplyPrompt(target), 'dm:reply', inbound)).trim();
+    if (isDispatchedMarker(replyText)) {
+      note(`[bili-scheduler] 私信长任务已转派发，本轮不 dmSend（talkerId=${target.talkerId}）`);
+      return { ok: true, why: 'dispatched', talkerId: target.talkerId };
+    }
     const cleaned = replyText.replace(/^【[^】]*】/, '').trim().slice(0, 200);
     if (cleaned === '') {
       note('[bili-scheduler] AI 没有给出私信回复正文，跳过');
