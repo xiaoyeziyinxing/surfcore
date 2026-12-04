@@ -8,7 +8,7 @@
  * 链路（Phase C 之后）：
  *   surfcore 桥接（消息壳）--HTTP try-dispatch--> client-api.js 的 /dispatch
  *   --> dispatch-service.js（本插件进程内）--> 本引擎 --> DSH 宿主 API（session/*）。
- *   任务完成时 onReport 回调 surfcore 的 /dispatch-report，由 surfcore 发 QQ 私信。
+ *   任务完成时 onReport 回报（优先由 dsh-channels 自己发 QQ；surfcore 中转保留兜底）。
  *
  * 设计约束（都是踩过的坑）：
  *   · 副作用全部注入（api / log / unwrap / stateDir / readCfg / writeCfg / onReport），
@@ -213,7 +213,10 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
   const tasksFile = path.join(stateDir, 'dispatch-tasks.json');
   const tasks = new Map();
   const finished = [];
+  /** 内存去重：同一 taskId 只回报一次（与任务表 reported 标记双保险）。 */
+  const reportedIds = new Set();
   let polling = false;
+  let flushingUnreported = false;
 
   function note(message) {
     try { log(`[派发] ${message}`); } catch { /* 日志失败不影响派发 */ }
@@ -260,8 +263,17 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
         });
       }
       const recent = Array.isArray(parsed?.recent) ? parsed.recent : [];
-      for (const one of recent) finished.push(one);
+      for (const one of recent) {
+        if (isPlainBinding(one) === false) continue;
+        finished.push(one);
+        if (one.reported === true) reportedIds.add(str(one.taskId));
+      }
       if (tasks.size > 0) note(`从任务表恢复 ${tasks.size} 个未完成任务`);
+      const pendingCount = recent.filter((one) => {
+        if (isPlainBinding(one) === false) return false;
+        return one.reported !== true;
+      }).length;
+      if (pendingCount > 0) note(`从任务表发现 ${pendingCount} 个已完成未回报任务，稍后补发`);
     } catch (error) {
       if (error?.code !== 'ENOENT') note(`任务表读取失败（按空表继续）：${shortError(error)}`);
     }
@@ -610,6 +622,54 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
     return {};
   }
 
+  /** 回报一条已落盘的任务（内存 Set 去重 + 任务表 reported 标记）。
+   *  onReport 统一返回 { ok }：ok=true 才写 reported，失败留待下次 flush/重启补发。 */
+  async function deliverReport(item) {
+    const taskId = str(item.taskId);
+    if (taskId === '') return false;
+    if (reportedIds.has(taskId)) return false;
+    if (typeof onReport !== 'function') return false;
+    let delivered = false;
+    try {
+      const result = await onReport({
+        taskId,
+        channel: str(item.channel),
+        ok: item.ok === true,
+        summary: str(item.summary),
+      });
+      delivered = isPlainBinding(result) ? result.ok === true : true;
+    } catch (error) {
+      note(`回报失败（${taskId}）：${shortError(error)}`);
+    }
+    if (delivered === true) {
+      reportedIds.add(taskId);
+      item.reported = true;
+      saveTasks();
+      note(`任务 ${taskId} 回报成功（标记 reported）`);
+    }
+    return delivered;
+  }
+
+  /** 启动时补发：扫任务表 recent 里已完成但 reported!==true 的任务。
+   *  只在插件初始化后由 dispatch-service 调一次（或 poll 首次触发），不阻塞启动。 */
+  async function flushUnreported() {
+    if (flushingUnreported) return 0;
+    flushingUnreported = true;
+    let sent = 0;
+    try {
+      for (const item of finished) {
+        if (!isPlainBinding(item)) continue;
+        if (item.reported === true) continue;
+        const done = await deliverReport(item);
+        if (done === true) sent += 1;
+      }
+    } finally {
+      flushingUnreported = false;
+    }
+    if (sent > 0) note(`补发完成：${sent} 条历史未回报任务已发 QQ`);
+    return sent;
+  }
+
   async function finish(record, ok, summary, reason) {
     tasks.delete(record.taskId);
     const settled = {
@@ -620,23 +680,13 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
       summary: str(summary).slice(0, 2000),
       startedAt: record.startedAt,
       finishedAt: Date.now(),
+      reported: false,
     };
     finished.push(settled);
     while (finished.length > DONE_KEEP) finished.shift();
     saveTasks();
     note(`任务 ${record.taskId} 结束（${ok ? '成功' : '失败'} / ${reason}）`);
-    if (typeof onReport === 'function') {
-      try {
-        await onReport({
-          taskId: record.taskId,
-          channel: record.channel,
-          ok,
-          summary: settled.summary,
-        });
-      } catch (error) {
-        note(`回报失败（${record.taskId}）：${shortError(error)}`);
-      }
-    }
+    await deliverReport(settled);
   }
 
   async function inspectTask(record, now) {
@@ -795,7 +845,7 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
 
   loadTasks();
 
-  return { ensureSession, dispatch, poll, list, resetBinding, readBinding, readGlobalBinding, isLongTask, globalActive };
+  return { ensureSession, dispatch, poll, list, resetBinding, readBinding, readGlobalBinding, isLongTask, globalActive, flushUnreported };
 }
 
 export default createTaskDispatcher;

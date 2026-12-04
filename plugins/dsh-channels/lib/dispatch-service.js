@@ -10,9 +10,10 @@
  *      surfcore src/dsh-client.js；端口发现借鉴重写自 src/dsh-port.js——**零跨包 import**），
  *      提供 session/create、session/prompt、session/state、session/wait、
  *      session/list、workspace/create、workspace/rename 六类宿主调用。
- *   3. 创建 task-dispatch 引擎实例，启动 60 秒 poll 循环；任务完成时经
- *      onReport 回调 surfcore 插件的 /dsh-surfcore/api/dispatch-report
- *      （回环 + X-Dispatch-Secret），由 surfcore 侧发 QQ 私信 / 落 pending 文件。
+ *   3. 创建 task-dispatch 引擎实例，启动 60 秒 poll 循环；任务完成时经 onReport 回报——
+ *      先探 surfcore /dispatch-report（成功就不重复发），405/失败就由 dsh-channels
+ *      自己用 QQ 桥 OneBot 直发主人 QQ（summary 经 simplifyForQQ 压成短句）。
+ *      任务表 reported 标记 + 内存 Set 双重去重；启动时扫未完成回报补发。
  *   4. tryDispatch：给 surfcore 桥接的判定入口（开关 → isLongTask → dispatch 全链）。
  *
  * 失败口径（仓库铁律 1.7）：所有外部调用失败只记日志并返回安全值，
@@ -832,6 +833,14 @@ export async function createDispatchService(log, opts) {
     onReport: (report) => reportToSurfcore(report, log),
   });
 
+  /** 重启补发：loadTasks 已把「已完成未回报」读进 finished，启动时补一次。
+   *  即使任务做完那一刻正好赶上 DSH 重启，重启后也能把结果送回 QQ。 */
+  function startUnreportedFlush() {
+    void dispatcher.flushUnreported().catch((error) => {
+      log(`[派发] 启动补发失败：${String(error === undefined ? '' : (error.message === undefined ? error : error.message))}`);
+    });
+  }
+
   /** 60 秒 poll（在宿主进程内跑；poll 自身可重入保护）。 */
   async function pollOnce() {
     try {
@@ -848,6 +857,7 @@ export async function createDispatchService(log, opts) {
     pollTimer = setInterval(() => { void pollOnce(); }, 60 * 1000);
     pollTimer.unref?.();
     log('[派发] 引擎已启动：每 60 秒检查一次在跑的派发任务');
+    startUnreportedFlush();
   }
 
   /** surfcore 桥接的判定入口：开关 → isLongTask → dispatch 全链。 */
@@ -923,42 +933,142 @@ export async function createDispatchService(log, opts) {
   };
 }
 
-/** 任务完成回报：HTTP 回调 surfcore 插件的 /dispatch-report（回环 + 共享密钥）。
- *  失败只记日志（surfcore 侧拿不到摘要就只看到任务表里的记录）。 */
-async function reportToSurfcore({ taskId, channel, ok, summary }, log) {
-  try {
-    const cfg = readChannels();
-    const secret = typeof cfg.dispatchReportSecret === 'string' ? cfg.dispatchReportSecret : '';
-    const base = await discoverDshBaseUrl();
-    if (!base) {
-      log(`[派发] 回报失败（${taskId}）：未发现 DSH 地址，QQ 私信/pending 落盘不会发生`);
-      return { ok: false };
-    }
-    const res = await fetch(`${base}/dsh-surfcore/api/dispatch-report`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'application/json',
-        'x-dispatch-secret': secret,
-      },
-      body: JSON.stringify({ taskId, channel, ok, summary }),
-      signal: AbortSignal.timeout(6000),
-    });
-    if (!res.ok) {
-      await res.body?.cancel?.();
-      log(`[派发] 回报失败（${taskId}）：surfcore 端点 HTTP ${res.status}`);
-      return { ok: false };
-    }
-    const data = await res.json().catch(() => null);
-    if (!data || data.ok !== true) {
-      log(`[派发] 回报被拒（${taskId}）：${String(data === undefined || data === null ? '响应不是 JSON' : (data.error === undefined ? '未知错误' : data.error))}`);
-      return { ok: false };
-    }
-    return { ok: true };
-  } catch (error) {
-    log(`[派发] 回调 surfcore /dispatch-report 失败（${taskId}）：${String(error === undefined ? '' : (error.message === undefined ? error : error.message))}`);
-    return { ok: false };
+/** 回报目标：三通道统一发到主人 QQ（channels.json owner.qq，回落 qqBridge.owner）。
+ *  这是「根据 channel 找目标」的落点——三个通道都归属同一位主人。 */
+export function dispatchReportTarget(cfg) {
+  if (plainObject(cfg.owner)) {
+    const fromOwner = String(cfg.owner.qq === undefined ? '' : cfg.owner.qq).trim();
+    if (fromOwner !== '') return fromOwner;
   }
+  if (plainObject(cfg.qqBridge)) {
+    const fromBridge = String(cfg.qqBridge.owner === undefined ? '' : cfg.qqBridge.owner).trim();
+    if (fromBridge !== '') return fromBridge;
+  }
+  return '';
 }
 
-export default { getDispatchService, discoverDshBaseUrl, unwrap, normalizeBindings };
+/** 默认 QQ 桥工厂（动态 import 规避 dispatch-service ↔ qq-bridge 的循环依赖）。 */
+async function defaultBridgeFactory() {
+  const mod = await import('./qq-bridge.js');
+  return mod.getQqBridge;
+}
+
+/** 默认简化器（同上，动态 import 拿 simplifyForQQ，复用而不复制粘贴）。 */
+async function defaultSimplifyFactory() {
+  const mod = await import('./qq-bridge.js');
+  return mod.simplifyForQQ;
+}
+
+/**
+ * 派发完成回报器（2026-12-04 根治：绕开 surfcore 坏端点）。
+ *
+ * 链路：
+ *   1. 可选探针——POST surfcore /dispatch-report。成功（ok:true）说明 surfcore 已投递 QQ，
+ *      直接返回，**不再自己发**，避免重复打扰；405/没加载/网络错一律视为失败。
+ *   2. 根治路径——dsh-channels 自己用 QQ 桥 OneBot 直发主人。
+ *      summary 先经 simplifyForQQ 压成 1~3 条 ≤40 字短句（无 Markdown/代码块/JSON 碎片），
+ *      空结果兜底一句；逐条 sendReply 到 owner.qq。
+ *
+ * 所有外部依赖可注入（冒烟纯内存 mock，不碰真实端口/凭据）：
+ *   readCfg / discover / fetchImpl / bridgeFactory / simplifyFactory / log
+ * 本文件不使用 && / || / ??（仓库铁律），全部 if 分支或三元。
+ */
+export function createDispatchReporter(deps) {
+  const d = plainObject(deps) ? deps : {};
+  const readCfg = typeof d.readCfg === 'function' ? d.readCfg : readChannels;
+  const discover = typeof d.discover === 'function' ? d.discover : discoverDshBaseUrl;
+  const doFetch = typeof d.fetchImpl === 'function' ? d.fetchImpl : fetch;
+  const bridgeFactory = typeof d.bridgeFactory === 'function' ? d.bridgeFactory : defaultBridgeFactory;
+  const simplifyFactory = typeof d.simplifyFactory === 'function' ? d.simplifyFactory : defaultSimplifyFactory;
+  const note = (msg) => {
+    try { d.log(msg); } catch { /* 日志失败不影响回报 */ }
+  };
+
+  /** 路径 1：surfcore 中转探针（仅用于去重；失败不抛，交给路径 2）。 */
+  async function postSurfcore(report) {
+    try {
+      const cfg = readCfg();
+      let secret = '';
+      if (plainObject(cfg) === true) {
+        if (typeof cfg.dispatchReportSecret === 'string') secret = cfg.dispatchReportSecret;
+      }
+      const base = await discover();
+      if (!base) return { ok: false, reason: 'no-base' };
+      const res = await doFetch(`${base}/dsh-surfcore/api/dispatch-report`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+          'x-dispatch-secret': secret,
+        },
+        body: JSON.stringify(report),
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!res.ok) {
+        await res.body?.cancel?.();
+        note(`[派发] surfcore 中转不可用（HTTP ${res.status}），改走自己发 QQ`);
+        return { ok: false, reason: `http-${res.status}` };
+      }
+      const data = await res.json().catch(() => null);
+      if (!data) return { ok: false, reason: 'bad-json' };
+      if (data.ok !== true) return { ok: false, reason: 'rejected' };
+      return { ok: true, reason: 'surfcore' };
+    } catch (error) {
+      note(`[派发] surfcore 中转探针异常，改走自己发 QQ：${String(error === undefined ? '' : (error.message === undefined ? error : error.message))}`);
+      return { ok: false, reason: 'error' };
+    }
+  }
+
+  /** 路径 2：dsh-channels 自己发 QQ（根治）。 */
+  async function sendViaQQ(report) {
+    const taskId = String(report.taskId === undefined ? '' : report.taskId);
+    const channel = String(report.channel === undefined ? '' : report.channel);
+    try {
+      const cfg = readCfg();
+      const owner = dispatchReportTarget(cfg);
+      if (owner === '') {
+        note(`[派发] 直发 QQ 失败（${taskId}）：channels.json 没配主人 QQ`);
+        return { ok: false, reason: 'no-owner' };
+      }
+      const simplify = await simplifyFactory();
+      const rawSummary = String(report.summary === undefined ? '' : report.summary).trim();
+      // 空结果用派发专用兜底句（不碰 qq-bridge 的待补发兜底文案）；非空复用 simplifyForQQ。
+      const chunks = rawSummary === '' ? ['弄好了，细节在 DSH 里'] : simplify(rawSummary);
+      const getBridge = await bridgeFactory();
+      const bridge = getBridge(d.log);
+      let sentAny = false;
+      for (const chunk of chunks) {
+        const sent = await bridge.sendReply('private', owner, chunk);
+        if (sent === true) sentAny = true;
+      }
+      if (sentAny === true) {
+        note(`[派发] 已直发 QQ 回报（${taskId} / ${channel} / 主人QQ），共 ${chunks.length} 条`);
+        return { ok: true, via: 'qq-bridge', chunks };
+      }
+      note(`[派发] 直发 QQ 回报失败（${taskId}）：OneBot 没发出任何一条`);
+      return { ok: false, reason: 'send-failed' };
+    } catch (error) {
+      note(`[派发] 直发 QQ 回报异常（${taskId}）：${String(error === undefined ? '' : (error.message === undefined ? error : error.message))}`);
+      return { ok: false, reason: 'error' };
+    }
+  }
+
+  return async function reportToSurfcore(report) {
+    const viaSurfcore = await postSurfcore(report);
+    if (viaSurfcore.ok === true) return { ok: true, via: 'surfcore' };
+    const sent = await sendViaQQ(report);
+    if (sent.ok === true) sent.viaSurfcoreReason = viaSurfcore.reason;
+    return sent;
+  };
+}
+
+/** 进程内默认回报器（宿主线程共用；冒烟另造注入实例）。 */
+let defaultReporter = null;
+function reportToSurfcore(report, log) {
+  if (defaultReporter === null) {
+    defaultReporter = createDispatchReporter({ log });
+  }
+  return defaultReporter(report);
+}
+
+export default { getDispatchService, discoverDshBaseUrl, unwrap, normalizeBindings, createDispatchReporter, dispatchReportTarget };
