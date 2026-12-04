@@ -206,6 +206,7 @@ window.__ModuleLoader__.load({
         workspacePath: typeof one.workspacePath === "string" ? one.workspacePath : "",
         workspaceId: typeof one.workspaceId === "string" ? one.workspaceId : "",
         sessionId: typeof one.sessionId === "string" ? one.sessionId : "",
+        sessionReuse: one.sessionReuse === "always-new" ? "always-new" : "reuse",
         dispatchEnabled: one.dispatchEnabled === true,
         enabled: one.enabled === true,
       };
@@ -284,6 +285,7 @@ window.__ModuleLoader__.load({
           workspacePath: typeof safe.workspacePath === "string" ? safe.workspacePath : "",
           workspaceId: typeof safe.workspaceId === "string" ? safe.workspaceId : "",
           sessionId: typeof safe.sessionId === "string" ? safe.sessionId : "",
+          sessionReuse: safe.sessionReuse === "always-new" ? "always-new" : "reuse",
         };
       };
       let workSrc = dispatchObj(top.work);
@@ -629,6 +631,22 @@ window.__ModuleLoader__.load({
         const emptyHint = kind === "chat"
           ? "还没选工作区：想固定聊天会话的归属目录，先在上面的下拉里挑一个。"
           : "还没选工作区：先在上面的下拉里挑一个（或选自动创建），这里才会列出该目录下的会话。";
+        // 会话复用策略只在「工作工作区」暴露：派发的长任务才谈复用/新建（chat 段由桥接自己管）。
+        const reuseRows = [];
+        if (kind === "work") {
+          reuseRows.push(h(Field, { label: "会话复用策略", hint: "优先复用 = 派发前先在工作工作区里找最近的空闲会话接着用，不新建；每次新建 = 每次派发都开一个新会话，会话会越堆越多，慎选" },
+            h("select", {
+              className: "cqw-select",
+              value: partBinding.sessionReuse,
+              disabled: busy === true,
+              onChange: (e) => {
+                const next = e.target.value === "always-new" ? "always-new" : "reuse";
+                void savePart("work", { sessionReuse: next }, next === "always-new" ? "✓ 会话复用策略：每次新建" : "✓ 会话复用策略：优先复用最近会话");
+              },
+            },
+              h("option", { value: "reuse" }, "优先复用最近会话（默认）"),
+              h("option", { value: "always-new" }, "每次新建"))));
+        }
         return h("div", { className: "cqw-card", style: { marginTop: "10px" } },
           h("h5", null, title, h("span", { className: "cqw-badge" }, partBinding.sessionId === "" ? "会话未指定" : "已绑会话")),
           h("p", null, desc),
@@ -640,6 +658,7 @@ window.__ModuleLoader__.load({
             onPickSession: (value, cwd, sessionTitle) => { void pickSession(kind, value, cwd, sessionTitle); },
             onSaveManualPath: (raw) => { void saveManualPath(kind, raw); },
           }),
+          ...reuseRows,
           h("div", { className: "cqw-kv" }, h("span", null, "当前绑定"),
             h("span", { className: "cqw-mono" },
               (partBinding.workspaceId === "" ? "工作区未指定" : partBinding.workspaceId) + " · "
@@ -824,6 +843,18 @@ window.__ModuleLoader__.load({
           onPickSession: (value, cwd, sessionTitle) => { void pickSession(value, cwd, sessionTitle); },
           onSaveManualPath: (raw) => { void saveManualPath(raw); },
         }));
+        rows.push(h(Field, { label: "会话复用策略", hint: "优先复用 = 派发前先在绑定工作区里找最近的空闲会话接着用，不新建；每次新建 = 每次派发都开一个新会话，会话会越堆越多，慎选" },
+          h("select", {
+            className: "cqw-select",
+            value: binding.sessionReuse,
+            disabled: busy === true,
+            onChange: (e) => {
+              const next = e.target.value === "always-new" ? "always-new" : "reuse";
+              void saveBinding({ sessionReuse: next }, next === "always-new" ? "✓ 会话复用策略：每次新建" : "✓ 会话复用策略：优先复用最近会话");
+            },
+          },
+            h("option", { value: "reuse" }, "优先复用最近会话（默认）"),
+            h("option", { value: "always-new" }, "每次新建"))));
         rows.push(h(Field, { label: "开启任务派发", hint: "关 = 本通道一切照旧，长任务也走正常 AI 回合" },
           h(Check, { checked: switchOn, onChange: (e) => { void toggleEnabled(e.target.checked); } })));
         rows.push(h("div", { className: "cqw-kv" }, h("span", null, "当前绑定"),
@@ -1240,6 +1271,9 @@ window.__ModuleLoader__.load({
       const [httpUrl, setHttpUrl] = useState("");
       const [whitelistText, setWhitelistText] = useState("");
       const [tokenInput, setTokenInput] = useState("");
+      // 多条消息合并窗口（2026-12-04）：本地编辑态存秒，保存时换算成毫秒。
+      const [mergeWindowSec, setMergeWindowSec] = useState("6");
+      const [mergeMaxWaitSec, setMergeMaxWaitSec] = useState("20");
       const [busy, setBusy] = useState("");
       const [msg, setMsg] = useState(null);
 
@@ -1250,6 +1284,11 @@ window.__ModuleLoader__.load({
           setWsUrl(typeof r.wsUrl === "string" ? r.wsUrl : "");
           setHttpUrl(typeof r.httpUrl === "string" ? r.httpUrl : "");
           setWhitelistText(Array.isArray(r.whitelist) ? r.whitelist.join(", ") : "");
+          // 合并窗口回显（2026-12-04）：接口回毫秒，界面填秒；缺失/非法回落默认。
+          const mwRaw = Number(r.mergeWindowMs === undefined ? 6000 : r.mergeWindowMs);
+          const mxRaw = Number(r.mergeMaxWaitMs === undefined ? 20000 : r.mergeMaxWaitMs);
+          setMergeWindowSec(String(Math.round((Number.isFinite(mwRaw) ? mwRaw : 6000) / 1000)));
+          setMergeMaxWaitSec(String(Math.round((Number.isFinite(mxRaw) ? mxRaw : 20000) / 1000)));
           setStatus("ready");
           return;
         }
@@ -1261,7 +1300,10 @@ window.__ModuleLoader__.load({
 
       const saveConfig = useCallback(async (nextEnabled) => {
         setBusy("save");
-        const body = { action: "set", wsUrl, httpUrl, whitelist: whitelistText };
+        const body = { action: "set", wsUrl, httpUrl, whitelist: whitelistText,
+          // 合并窗口（2026-12-04）：界面填秒，接口收毫秒；空值/非数字回落 6 / 20。
+          mergeWindowMs: (Number.isFinite(Number(mergeWindowSec)) ? Number(mergeWindowSec) : 6) * 1000,
+          mergeMaxWaitMs: (Number.isFinite(Number(mergeMaxWaitSec)) ? Number(mergeMaxWaitSec) : 20) * 1000 };
         if (nextEnabled !== undefined) body.enabled = nextEnabled === true;
         const r = await qqBridgeRequest(body);
         setBusy("");
@@ -1271,7 +1313,7 @@ window.__ModuleLoader__.load({
           return;
         }
         setMsg({ kind: "err", text: "✗ " + (r.error ? r.error : "保存失败") + "\n→ " + (r.hint ? r.hint : "刷新页面重试") });
-      }, [wsUrl, httpUrl, whitelistText, load]);
+      }, [wsUrl, httpUrl, whitelistText, mergeWindowSec, mergeMaxWaitSec, load]);
 
       const saveToken = useCallback(async () => {
         setBusy("token");
@@ -1335,6 +1377,11 @@ window.__ModuleLoader__.load({
           h("input", { className: "cqw-input", value: httpUrl, onChange: (e) => setHttpUrl(e.target.value), placeholder: "http://127.0.0.1:3000" })));
         rows.push(h(Field, { label: "白名单", hint: "逗号分隔：private:主人QQ 之外的私聊、group:群号；主人私聊不用填，必回" },
           h("input", { className: "cqw-input", value: whitelistText, onChange: (e) => setWhitelistText(e.target.value), placeholder: "group:123456, private:654321" })));
+        // 多条消息合并窗口（2026-12-04）：主人连发几条时先攒齐再统一回一条，不再一条一答。
+        rows.push(h(Field, { label: "多条消息合并等待（秒）", hint: "连发多条时先攒齐再回：距最后一条静默满这个秒数，才把几条原话并成一条统一回。默认 6，范围 1~30；改完点「保存配置」，保存即生效" },
+          h("input", { className: "cqw-input", type: "number", min: "1", max: "30", step: "1", value: mergeWindowSec, onChange: (e) => setMergeWindowSec(e.target.value) })));
+        rows.push(h(Field, { label: "最长等待（秒）", hint: "从第一条消息起算的强制上限：一直在发、静默凑不满时，到点也会先回一条，防止永远不回。默认 20，范围 3~120，且不小于合并等待" },
+          h("input", { className: "cqw-input", type: "number", min: "3", max: "120", step: "1", value: mergeMaxWaitSec, onChange: (e) => setMergeMaxWaitSec(e.target.value) })));
         rows.push(h("div", { style: { display: "flex", gap: "8px", marginTop: "10px" } },
           h(Btn, { onClick: () => { void saveConfig(undefined); }, disabled: busy === "save" }, busy === "save" ? "保存中…" : "保存配置"),
           h(Btn, { onClick: () => { void probe(); }, disabled: busy === "probe" }, busy === "probe" ? "探活中…" : "探活")));

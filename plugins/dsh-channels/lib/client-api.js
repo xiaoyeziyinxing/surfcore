@@ -1333,6 +1333,8 @@ export function createChannelsApiHandler(guards) {
       if (typeof patchObj.workspacePath === 'string') scopePatch.workspacePath = patchObj.workspacePath.trim();
       if (typeof patchObj.workspaceId === 'string') scopePatch.workspaceId = patchObj.workspaceId.trim();
       if (typeof patchObj.sessionId === 'string') scopePatch.sessionId = patchObj.sessionId.trim();
+      // 会话复用策略（2026-12-04）：'always-new' = 每次派发都新建；'reuse' = 优先复用最近会话。
+      if (typeof patchObj.sessionReuse === 'string') scopePatch.sessionReuse = patchObj.sessionReuse.trim();
       const touchChat = knownPart === 'chat' ? true : (knownPart === 'both' ? true : false);
       const touchWork = knownPart === 'work' ? true : (knownPart === 'both' ? true : (knownPart === '' ? true : false));
       if (knownPart !== 'both') {
@@ -1349,6 +1351,7 @@ export function createChannelsApiHandler(guards) {
       if (typeof patchObj.workspacePath === 'string') next.workspacePath = patchObj.workspacePath.trim();
       if (typeof patchObj.workspaceId === 'string') next.workspaceId = patchObj.workspaceId.trim();
       if (typeof patchObj.sessionId === 'string') next.sessionId = patchObj.sessionId.trim();
+      if (typeof patchObj.sessionReuse === 'string') next.sessionReuse = patchObj.sessionReuse.trim();
       if (typeof patchObj.dispatchEnabled === 'boolean') next.dispatchEnabled = patchObj.dispatchEnabled;
       bindings[channel] = next;
     }
@@ -1449,10 +1452,11 @@ export function createChannelsApiHandler(guards) {
       if (typeof patchObj.workspacePath === 'string') writable = true;
       if (typeof patchObj.workspaceId === 'string') writable = true;
       if (typeof patchObj.sessionId === 'string') writable = true;
+      if (typeof patchObj.sessionReuse === 'string') writable = true;
       if (typeof patchObj.dispatchEnabled === 'boolean') writable = true;
       if (typeof patchObj.enabled === 'boolean') writable = true;
       if (writable === false) {
-        json(res, 400, { ok: false, code: 'DISPATCH_PATCH', error: 'patch 里没有可写的字段', hint: '可写字段：workspacePath / workspaceId / sessionId（字符串）、dispatchEnabled（布尔，通道）/ enabled（布尔，全局）' });
+        json(res, 400, { ok: false, code: 'DISPATCH_PATCH', error: 'patch 里没有可写的字段', hint: '可写字段：workspacePath / workspaceId / sessionId / sessionReuse（字符串）、dispatchEnabled（布尔，通道）/ enabled（布尔，全局）' });
         return;
       }
       if (scope === 'global') {
@@ -1562,6 +1566,10 @@ export function createChannelsApiHandler(guards) {
           lastError: status.lastError,
           turns: status.turns,
           merged: status.merged,
+          // 多条消息合并窗口（2026-12-04）：当前生效值 + 待合并条数（设置页回显与排障）。
+          mergeWindowMs: cfg.mergeWindowMs,
+          mergeMaxWaitMs: cfg.mergeMaxWaitMs,
+          pendingCount: status.pendingCount === undefined ? 0 : status.pendingCount,
           sessions: status.sessions,
           proactive: readProactiveConfig(),
           // 语音优先回复（2026-12-04）：三个开关的当前值（设置页回显用）。
@@ -1633,8 +1641,25 @@ export function createChannelsApiHandler(guards) {
         }
         patch.voiceReplyMaxChars = n;
       }
+      // 多条消息合并窗口（2026-12-04）：毫秒数；范围与「上限不小于窗口」的归一交给 readBridgeConfig。
+      if (bodyObj.mergeWindowMs !== undefined) {
+        const n = Number(bodyObj.mergeWindowMs);
+        if (Number.isFinite(n) === false) {
+          json(res, 400, { ok: false, code: 'QQ_BRIDGE_MERGE', error: 'mergeWindowMs 必须是数字', hint: '传 1000~30000 的毫秒数（设置页填秒，保存时自动换算）' });
+          return;
+        }
+        patch.mergeWindowMs = n;
+      }
+      if (bodyObj.mergeMaxWaitMs !== undefined) {
+        const n = Number(bodyObj.mergeMaxWaitMs);
+        if (Number.isFinite(n) === false) {
+          json(res, 400, { ok: false, code: 'QQ_BRIDGE_MERGE', error: 'mergeMaxWaitMs 必须是数字', hint: '传 3000~120000 的毫秒数（设置页填秒，保存时自动换算）' });
+          return;
+        }
+        patch.mergeMaxWaitMs = n;
+      }
       if (Object.keys(patch).length === 0) {
-        json(res, 400, { ok: false, code: 'QQ_BRIDGE_NOTHING', error: '没有可保存的字段', hint: '可写：enabled（布尔）、wsUrl / httpUrl / owner（字符串）、whitelist（数组或逗号分隔字符串）、proactive（对象）、voiceReplyEnabled / voiceReplyKeepText（布尔）、voiceReplyMaxChars（数字）；accessToken 走 set-token' });
+        json(res, 400, { ok: false, code: 'QQ_BRIDGE_NOTHING', error: '没有可保存的字段', hint: '可写：enabled（布尔）、wsUrl / httpUrl / owner（字符串）、whitelist（数组或逗号分隔字符串）、proactive（对象）、voiceReplyEnabled / voiceReplyKeepText（布尔）、voiceReplyMaxChars / mergeWindowMs / mergeMaxWaitMs（数字）；accessToken 走 set-token' });
         return;
       }
       try {
@@ -1645,10 +1670,17 @@ export function createChannelsApiHandler(guards) {
         for (const vk of voiceKeys) {
           if (Object.prototype.hasOwnProperty.call(patch, vk) === true) touchesVoice = true;
         }
+        // 合并窗口（2026-12-04）：桥的 tick 有积压时现读配置，保存即生效，不用重启。
+        const mergeKeys = ['mergeWindowMs', 'mergeMaxWaitMs'];
+        let touchesMerge = false;
+        for (const mk of mergeKeys) {
+          if (Object.prototype.hasOwnProperty.call(patch, mk) === true) touchesMerge = true;
+        }
         let noteText = after.enabled === true
           ? '已保存并开启：重启 DSH 后 bridge-lite 生效（运行中改动下次启动生效）'
           : '已保存：独立桥保持关闭';
         if (touchesVoice === true) noteText = `${noteText}；语音优先改动即时生效（桥每条回复现读配置，无需重启）`;
+        if (touchesMerge === true) noteText = `${noteText}；合并等待改动即时生效（桥有待合并消息时每轮现读配置，无需重启）`;
         json(res, 200, {
           ok: true,
           config: {
@@ -1664,6 +1696,10 @@ export function createChannelsApiHandler(guards) {
               enabled: after.voiceReplyEnabled === true,
               maxChars: after.voiceReplyMaxChars,
               keepText: after.voiceReplyKeepText === true,
+            },
+            merge: {
+              windowMs: after.mergeWindowMs,
+              maxWaitMs: after.mergeMaxWaitMs,
             },
           },
           note: noteText,

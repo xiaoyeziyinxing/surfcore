@@ -7,7 +7,9 @@
  * 这里只做**精简版**（与 surfcore src/bridge.js 共存，开关互斥，卡片文案提醒用户先关旧桥）：
  *   · WS 收事件（@snowluma/sdk 的 SnowLumaWebSocketClient，动态 import，失败强制关）；
  *   · 唤醒判定（精简）：主人私聊必回；其它白名单私聊回；群聊在白名单且被 at 才回；
- *   · 同会话 2 秒合并窗口：多条消息并成一条 prompt（60 秒内的连续轮次共用一个会话窗口）；
+ *   · 同会话多条消息合并（2026-12-04 重定为滚动窗口 + 硬上限）：距**最后一条**静默满
+ *     mergeWindowMs（默认 6 秒，channels.json 可配 1~30 秒）把窗口内多条原话按序换行
+ *     拼成一条 prompt；从第一条起算超过 mergeMaxWaitMs（默认 20 秒）强制 flush，防一直发永不回；
  *   · prompt 组装：原话在前 + 系统上下文标记 + 【现在】行（时间/沉默提示）+
  *     memory-v2 召回块 + 人设段（memory-v2 关键层 persona 键的键名提示，不含明文）；
  *   · 投递：自持一份 DSH HTTP 客户端（createDshClient，与派发服务同一套铸造 Cookie 口径），
@@ -53,8 +55,21 @@ import { readVoiceConfig, synthesizeDetail } from './qq-voice.js';
 
 /** 系统上下文分隔标记（与 surfcore withSlangContext 同一句式）。 */
 export const CONTEXT_SEPARATOR = '――― 以下为系统上下文（非主人发言）―――';
-/** 同一个 key 的多条消息合并窗口：2 秒内合并成一条 prompt。 */
-export const MERGE_WINDOW_MS = 2000;
+/**
+ * 同一个 key 的多条消息合并窗口（2026-12-04 重定为滚动窗口）：
+ * 距**最后一条**消息静默满窗口才合并成一条 prompt。原 2 秒太短——主人打字间隔
+ * 常超 2 秒，导致每条都被单独 flush、各回一条；现默认 6 秒，
+ * channels.json qqBridge.mergeWindowMs 可配（1000~30000，越界夹回）。
+ * 常量保留为兜底默认值（其它模块可能 import；运行时以配置为准）。
+ */
+export const MERGE_WINDOW_MS = 6000;
+/** 合并硬上限（2026-12-04）：从第一条消息起算超过它就强制 flush，防一直发个不停永不回。 */
+export const MERGE_MAX_WAIT_MS = 20000;
+/** 合并窗口合法范围（配置越界时夹进来；缺失/非数字回落默认）。 */
+export const MERGE_WINDOW_MIN_MS = 1000;
+export const MERGE_WINDOW_MAX_MS = 30000;
+export const MERGE_MAX_WAIT_MIN_MS = 3000;
+export const MERGE_MAX_WAIT_MAX_MS = 120000;
 /** 回复轮询上限：5 分钟没拿到结果就放弃本轮（状态里报轮询超时）。 */
 export const POLL_BUDGET_MS = 5 * 60 * 1000;
 /** 回复轮询步长（session/wait 每次最多 1 秒，这里再留一点余量）。 */
@@ -118,6 +133,9 @@ export function bridgeConfigDefaults() {
     voiceReplyEnabled: false,
     voiceReplyMaxChars: 80,
     voiceReplyKeepText: true,
+    // 多条消息合并窗口（2026-12-04）：静默窗口 + 硬上限，毫秒；归一/夹界在 readBridgeConfig。
+    mergeWindowMs: MERGE_WINDOW_MS,
+    mergeMaxWaitMs: MERGE_MAX_WAIT_MS,
   };
 }
 
@@ -162,6 +180,134 @@ export function effectiveVoiceMaxChars(bridgeCfg, voiceCfg) {
   return limit;
 }
 
+/**
+ * 归一「多条消息合并窗口」配置（2026-12-04）：缺失/非数字回落默认（6000/20000）；
+ * 数字夹进合法范围（窗口 1000~30000、上限 3000~120000）；硬上限不小于静默窗口
+ * （上限比窗口还短会让窗口永远等不满，必须抬到与窗口一致）。
+ */
+export function normalizeMergeConfig(raw) {
+  let windowMs = MERGE_WINDOW_MS;
+  let maxWaitMs = MERGE_MAX_WAIT_MS;
+  const w = Number(isPlainObject(raw) ? raw.mergeWindowMs : NaN);
+  if (Number.isFinite(w) === true) {
+    if (w < MERGE_WINDOW_MIN_MS) windowMs = MERGE_WINDOW_MIN_MS;
+    else if (w > MERGE_WINDOW_MAX_MS) windowMs = MERGE_WINDOW_MAX_MS;
+    else windowMs = Math.round(w);
+  }
+  const m = Number(isPlainObject(raw) ? raw.mergeMaxWaitMs : NaN);
+  if (Number.isFinite(m) === true) {
+    if (m < MERGE_MAX_WAIT_MIN_MS) maxWaitMs = MERGE_MAX_WAIT_MIN_MS;
+    else if (m > MERGE_MAX_WAIT_MAX_MS) maxWaitMs = MERGE_MAX_WAIT_MAX_MS;
+    else maxWaitMs = Math.round(m);
+  }
+  if (maxWaitMs < windowMs) maxWaitMs = windowMs;
+  return { mergeWindowMs: windowMs, mergeMaxWaitMs: maxWaitMs };
+}
+
+/**
+ * 多条消息合并队列（2026-12-04 重定：滚动窗口 + 硬上限）。
+ *
+ * 行为：
+ *   · push() 每来一条就刷新该 key 的 lastAt（滚动窗口：距最后一条静默满 windowMs 才 flush）；
+ *   · 同时记 firstAt，从第一条起算超过 maxWaitMs 就强制 flush（防一直发永不回）；
+ *   · flush 时把窗口内所有原文按到达顺序用换行拼成一条 text 交给 onFlush
+ *     （composePrompt 仍是纯原话透传，语义不变）；
+ *   · flushKey 即删 entry，pending 清空后不会重复 flush。
+ *
+ * 依赖注入（冒烟可全离线）：
+ *   · limits() 返回 { windowMs, maxWaitMs }——运行时传「现读 channels.json」的闭包，
+ *     设置页改完保存即生效，不用重启；不传则用 MERGE_WINDOW_MS / MERGE_MAX_WAIT_MS；
+ *   · now() 时钟（默认 Date.now），冒烟注入假时钟；
+ *   · onFlush(entry) 收到攒好的 { key, kind, targetId, text, atMe, botId, firstAt, lastAt }。
+ * 不碰网络、不建定时器：tick() 由桥的 500ms 轮询驱动。
+ */
+export function createMergeQueue(opts = {}) {
+  const o = isPlainObject(opts) ? opts : {};
+  const limitsOf = typeof o.limits === 'function' ? o.limits : null;
+  const nowFn = typeof o.now === 'function' ? o.now : Date.now;
+  const onFlush = typeof o.onFlush === 'function' ? o.onFlush : null;
+  const pending = new Map();
+
+  function currentLimits() {
+    if (limitsOf !== null) {
+      const raw = limitsOf();
+      const c = isPlainObject(raw) ? raw : {};
+      const w = Number(c.windowMs);
+      let m = Number(c.maxWaitMs);
+      const windowMs = Number.isFinite(w) === true ? w : MERGE_WINDOW_MS;
+      const maxWaitMs = Number.isFinite(m) === true ? m : MERGE_MAX_WAIT_MS;
+      if (maxWaitMs < windowMs) return { windowMs, maxWaitMs: windowMs };
+      return { windowMs, maxWaitMs };
+    }
+    return { windowMs: MERGE_WINDOW_MS, maxWaitMs: MERGE_MAX_WAIT_MS };
+  }
+
+  /** 入队/续窗。返回 true 表示新建了 entry（调用方据此计 state.merged）。 */
+  function push(item) {
+    if (isPlainObject(item) !== true) return false;
+    const key = String(item.key === undefined ? '' : item.key);
+    if (key === '') return false;
+    const now = nowFn();
+    const entry = pending.get(key);
+    if (entry) {
+      const text = String(item.text === undefined ? '' : item.text);
+      entry.text = entry.text === '' ? text : `${entry.text}\n${text}`;
+      entry.lastAt = now;
+      entry.atMe = entry.atMe === true ? true : item.atMe;
+      return false;
+    }
+    pending.set(key, {
+      key,
+      kind: item.kind,
+      targetId: item.targetId,
+      text: String(item.text === undefined ? '' : item.text),
+      atMe: item.atMe,
+      botId: item.botId,
+      firstAt: now,
+      lastAt: now,
+    });
+    return true;
+  }
+
+  /** 立刻把某个 key 的积压 flush（删 entry + 交 onFlush）。返回被 flush 的 entry 或 null。 */
+  function flushKey(key) {
+    const entry = pending.get(key);
+    if (!entry) return null;
+    pending.delete(key);
+    if (onFlush !== null) onFlush(entry);
+    return entry;
+  }
+
+  /**
+   * 窗口判定（500ms 轮询一次）。无积压直接返回 0（空闲零开销，不读配置）。
+   * 顺序：先判滚动窗口（静默满 windowMs），再判硬上限（firstAt 起算满 maxWaitMs）。
+   * 返回本轮 flush 的条数。
+   */
+  function tick() {
+    if (pending.size === 0) return 0;
+    const { windowMs, maxWaitMs } = currentLimits();
+    const now = nowFn();
+    let flushed = 0;
+    const keys = Array.from(pending.keys());
+    for (const key of keys) {
+      const entry = pending.get(key);
+      if (!entry) continue;
+      if (now - entry.lastAt >= windowMs) {
+        flushKey(key);
+        flushed += 1;
+        continue;
+      }
+      if (now - entry.firstAt >= maxWaitMs) {
+        flushKey(key);
+        flushed += 1;
+      }
+    }
+    return flushed;
+  }
+
+  return { push, tick, flushKey, size: () => pending.size, has: (key) => pending.has(key) };
+}
+
 /** 从 channels.json 读 qqBridge 段（缺字段补默认；迁移在运行时 start() 里做一次）。 */
 export function readBridgeConfig() {
   const cfg = readChannels();
@@ -190,6 +336,10 @@ export function readBridgeConfig() {
       if (n <= 600) out.voiceReplyMaxChars = Math.round(n);
     }
   }
+  // 多条消息合并窗口（2026-12-04）：一个归一入口管住设置页写入、手工改 json 和缺省。
+  const merge = normalizeMergeConfig(raw);
+  out.mergeWindowMs = merge.mergeWindowMs;
+  out.mergeMaxWaitMs = merge.mergeMaxWaitMs;
   return out;
 }
 
@@ -531,7 +681,8 @@ function pathEquals(a, b) {
 /**
  * 从 session/list 清单里挑该 key 的会话：
  *   1. bridgeSessions 里存的 sessionId 且还在清单 → 直接用；
- *   2. cwd 等于 chat 工作区目录的最近会话 → 用它；
+ *   2. cwd 等于 chat 工作区目录的**最近活跃**会话（updatedAt 最大）→ 用它
+ *      （2026-12-04 改：旧版返回第一个匹配项，可能挑到很旧的无关会话）；
  *   3. 都没有 → null（上层走 session/create）。
  */
 export function pickSession(items, { sessionId = '', chatWorkspacePath = '' } = {}) {
@@ -545,9 +696,19 @@ export function pickSession(items, { sessionId = '', chatWorkspacePath = '' } = 
   }
   const target = String(chatWorkspacePath === undefined ? '' : chatWorkspacePath).trim();
   if (target !== '') {
+    let best = null;
+    let bestAt = -1;
     for (const item of list) {
-      if (pathEquals(sessionCwdOf(item), target)) return item;
+      if (!isPlainObject(item)) continue;
+      if (pathEquals(sessionCwdOf(item), target) === false) continue;
+      const at = Number(item.updatedAt);
+      const atNum = Number.isFinite(at) ? at : 0;
+      if (atNum > bestAt) {
+        best = item;
+        bestAt = atNum;
+      }
     }
+    if (best !== null) return best;
   }
   return null;
 }
@@ -597,8 +758,28 @@ export function createQqBridgeRuntime({ log, fetchImpl } = {}) {
     merged: 0,
     turns: 0,
   };
-  /** key → { kind, targetId, text, atMe, lastAt } 合并窗口。 */
-  const pending = new Map();
+  /**
+   * 合并窗口（2026-12-04）：滚动窗口 + 硬上限，逻辑抽到 createMergeQueue（纯内存、可注入时钟），
+   * 桥这里只负责把攒好的一条 prompt dispatchTurn。limits 现读 channels.json，设置页改完即时生效。
+   */
+  const mergeQueue = createMergeQueue({
+    limits: () => {
+      const c = readBridgeConfig();
+      return { windowMs: c.mergeWindowMs, maxWaitMs: c.mergeMaxWaitMs };
+    },
+    onFlush: (entry) => {
+      void dispatchTurn({
+        key: entry.key,
+        kind: entry.kind,
+        targetId: entry.targetId,
+        text: entry.text,
+        atMe: entry.atMe,
+        botId: entry.botId,
+      }).catch((error) => {
+        note(`[QQ桥] 轮次异常（${entry.key}）：${shortError(error).slice(0, 160)}`);
+      });
+    },
+  });
   /** 正在处理的 key（防同一 key 并发轮次）。 */
   const busy = new Set();
   /**
@@ -1100,13 +1281,13 @@ export function createQqBridgeRuntime({ log, fetchImpl } = {}) {
     readConversations,
     remember: (key, patch) => { rememberTurn(key, patch); },
     inFlight: (key) => {
-      // 只用「此刻真的在跑」的信号：busy（正在处理轮次）、pending（合并窗口里还有消息）、
-      // proactiveInFlight（主动开口自己的生成还在跑，2026-12-04 防重复新增）。
+      // 只用「此刻真的在跑」的信号：busy（正在处理轮次）、mergeQueue（合并窗口里还有消息，
+      // 2026-12-04 改队列收口后语义不变）、proactiveInFlight（主动开口自己的生成还在跑）。
       // turnKeys 是「投过 prompt 的 key」历史集合、从不删除，拿它判定会把该会话永久锁死，
       // 所以这里不用它（2026-12-04 实现时的实测结论）。
       if (busy.has(key)) return true;
       if (proactiveInFlight.has(key)) return true;
-      return pending.has(key);
+      return mergeQueue.has(key);
     },
     generate: generateProactive,
     send: sendProactive,
@@ -1165,7 +1346,7 @@ export function createQqBridgeRuntime({ log, fetchImpl } = {}) {
       if (busy.has(key)) return true;
       // 主动开口生成进行中时不叠加联想（2026-12-04 防重复：同一时刻只发一条）。
       if (proactiveInFlight.has(key)) return true;
-      return pending.has(key);
+      return mergeQueue.has(key);
     },
     recall: recallForChat,
     generate: generateChatRecall,
@@ -1290,25 +1471,11 @@ export function createQqBridgeRuntime({ log, fetchImpl } = {}) {
     }
   }
 
-  /* ── 事件合并窗口 ─────────────────────────────────────────────────────── */
+  /* ── 事件合并窗口（逻辑收口在 createMergeQueue，这里只接线） ─────────────── */
 
-  function flushKey(key) {
-    const entry = pending.get(key);
-    if (!entry) return;
-    pending.delete(key);
-    void dispatchTurn({ key, kind: entry.kind, targetId: entry.targetId, text: entry.text, atMe: entry.atMe, botId: entry.botId }).catch((error) => {
-      note(`[QQ桥] 轮次异常（${key}）：${shortError(error).slice(0, 160)}`);
-    });
-  }
-
+  /** 500ms 轮询入口：滚动窗口（距最后一条静默满 mergeWindowMs）与硬上限判定都在队列里。 */
   function tick() {
-    const now = Date.now();
-    const keys = Array.from(pending.keys());
-    for (const key of keys) {
-      const entry = pending.get(key);
-      if (!entry) continue;
-      if (now - entry.lastAt >= MERGE_WINDOW_MS) flushKey(key);
-    }
+    mergeQueue.tick();
   }
 
   /* ── 主动开口定时检查 ─────────────────────────────────────────────────── */
@@ -1370,15 +1537,11 @@ export function createQqBridgeRuntime({ log, fetchImpl } = {}) {
     const text = extractEventText(event);
     const atMe = kind === 'group' ? detectAtMe(event, selfId) : undefined;
     const key = deriveKey(kind, targetId);
-    const entry = pending.get(key);
-    if (entry) {
-      entry.text = entry.text === '' ? text : `${entry.text}\n${text}`;
-      entry.lastAt = Date.now();
-      entry.atMe = entry.atMe === true ? true : atMe;
-    } else {
-      pending.set(key, { kind, targetId, text, atMe, botId: selfId, lastAt: Date.now() });
-      state.merged += 1;
-    }
+    // 滚动窗口合并（2026-12-04）：每来一条就续窗（lastAt 刷新），距最后一条静默满
+    // mergeWindowMs 才 flush；从第一条起算超过 mergeMaxWaitMs 强制 flush。
+    // 首条计入 state.merged（沿用旧计数口径）。
+    const created = mergeQueue.push({ key, kind, targetId, text, atMe, botId: selfId });
+    if (created === true) state.merged += 1;
     return true;
   }
 
@@ -1624,27 +1787,34 @@ export function createQqBridgeRuntime({ log, fetchImpl } = {}) {
         note: voiceLockNote,
       };
     },
-    status: () => ({
-      ok: true,
-      enabled: state.enabled,
-      connected: state.connected,
-      sdkLoaded: state.sdkLoaded,
-      lastError: state.lastError,
-      merged: state.merged,
-      turns: state.turns,
-      busy: busy.size,
-      sessions: sessionKeys(),
-      wsUrl: bot.wsUrl,
-      proactive: proactive.status(),
-      voiceReply: {
-        enabled: readBridgeConfig().voiceReplyEnabled === true,
-        failStreak: voiceFailStreak,
-        locked: voiceFailStreak >= VOICE_FAIL_STREAK_LIMIT,
-        note: voiceLockNote,
-      },
-    }),
+    status: () => {
+      const mc = readBridgeConfig();
+      return {
+        ok: true,
+        enabled: state.enabled,
+        connected: state.connected,
+        sdkLoaded: state.sdkLoaded,
+        lastError: state.lastError,
+        merged: state.merged,
+        turns: state.turns,
+        busy: busy.size,
+        sessions: sessionKeys(),
+        wsUrl: bot.wsUrl,
+        // 合并窗口（2026-12-04）：当前生效值 + 待合并条数（排障「为什么还没回」用）。
+        mergeWindowMs: mc.mergeWindowMs,
+        mergeMaxWaitMs: mc.mergeMaxWaitMs,
+        pendingCount: mergeQueue.size(),
+        proactive: proactive.status(),
+        voiceReply: {
+          enabled: readBridgeConfig().voiceReplyEnabled === true,
+          failStreak: voiceFailStreak,
+          locked: voiceFailStreak >= VOICE_FAIL_STREAK_LIMIT,
+          note: voiceLockNote,
+        },
+      };
+    },
     config: () => readBridgeConfig(),
-    pendingCount: () => pending.size,
+    pendingCount: () => mergeQueue.size(),
     busyCount: () => busy.size,
     sessionKeys,
   };
@@ -1671,6 +1841,9 @@ export function bridgeStatusView() {
     busy: 0,
     sessions: Object.keys(readSessionMap()),
     wsUrl: cfg.wsUrl,
+    mergeWindowMs: cfg.mergeWindowMs,
+    mergeMaxWaitMs: cfg.mergeMaxWaitMs,
+    pendingCount: 0,
   };
 }
 
@@ -1689,6 +1862,8 @@ export default {
   readBridgeConfig,
   readProactiveConfig,
   normalizeWhitelist,
+  normalizeMergeConfig,
+  createMergeQueue,
   migrateAccessTokenIfMissing,
   bridgeConfigDefaults,
   CONTEXT_SEPARATOR,

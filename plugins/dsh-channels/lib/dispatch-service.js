@@ -506,6 +506,8 @@ function partShape(src) {
     workspacePath: typeof one.workspacePath === 'string' ? one.workspacePath : '',
     workspaceId: typeof one.workspaceId === 'string' ? one.workspaceId : '',
     sessionId: typeof one.sessionId === 'string' ? one.sessionId : '',
+    // 会话复用策略（2026-12-04）：'always-new' = 每次派发都新建；其余（含缺省）= 优先复用最近会话。
+    sessionReuse: one.sessionReuse === 'always-new' ? 'always-new' : 'reuse',
   };
 }
 
@@ -520,6 +522,8 @@ export function normalizeBindings(raw) {
       workspacePath: typeof one.workspacePath === 'string' ? one.workspacePath : '',
       workspaceId: typeof one.workspaceId === 'string' ? one.workspaceId : '',
       sessionId: typeof one.sessionId === 'string' ? one.sessionId : '',
+      // 会话复用策略（2026-12-04）：'always-new' = 每次派发都新建；其余（含缺省）= 优先复用。
+      sessionReuse: one.sessionReuse === 'always-new' ? 'always-new' : 'reuse',
       dispatchEnabled: one.dispatchEnabled === true,
       agentPreset: typeof one.agentPreset === 'string' ? one.agentPreset : '',
     };

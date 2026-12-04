@@ -47,6 +47,69 @@ const LONG_TASK_KEYWORDS = [
 /** 正文长度达到这个值（去掉空白后）就当长任务。 */
 const LONG_TASK_MIN_CHARS = 40;
 
+/** 会话复用策略（2026-12-04）：绑定里 sessionReuse === 'always-new' 才每次派发都新建；
+ *  其余值（含缺省 / 旧配置）一律「优先复用最近会话」。 */
+const REUSE_ALWAYS_NEW = 'always-new';
+
+/** 防雪崩窗口（2026-12-04）：同一工作区目录在这个时间内刚建过的会话直接复用，
+ *  不再开第二个——一次任务串行派发连环触发时最多只建一个新会话。 */
+const CREATE_DEDUP_MS = 60 * 1000;
+
+/** 只收普通对象；数组 / null / 其它类型一律 false。 */
+function isPlainBinding(value) {
+  if (value === null) return false;
+  if (typeof value !== 'object') return false;
+  if (Array.isArray(value)) return false;
+  return true;
+}
+
+/** 路径宽松比较键：trim + 小写 + 反斜杠转正斜杠 + 去尾斜杠（Windows 两种斜杠混用）。 */
+function pathKeyOf(value) {
+  return str(value).trim().toLowerCase().replace(/\\/g, '/').replace(/\/+$/, '');
+}
+
+/** session/list 单项的 cwd（item.cwd 优先，回落 projections.values.workingDirectory）。 */
+function cwdOfItem(item) {
+  if (!isPlainBinding(item)) return '';
+  const direct = str(item.cwd).trim();
+  if (direct !== '') return direct;
+  if (!isPlainBinding(item.projections)) return '';
+  if (!isPlainBinding(item.projections.values)) return '';
+  return str(item.projections.values.workingDirectory).trim();
+}
+
+/** session/list 单项的最近活跃时间（updatedAt；读不到按 0）。 */
+function updatedAtOfItem(item) {
+  if (!isPlainBinding(item)) return 0;
+  const num = Number(item.updatedAt);
+  if (Number.isFinite(num)) return num;
+  return 0;
+}
+
+/**
+ * 在 session/list 清单里挑「cwd 等于目标目录」的最近活跃且不在跑的会话。
+ * 2026-12-04 主人明确要求：派发优先复用绑定工作区下的旧会话，别一直新建；
+ * busy（running===true）的不复用——往在跑的会话里塞 prompt 会排队堆栈。
+ */
+function pickReusableItem(items, workspacePath) {
+  const list = Array.isArray(items) ? items : [];
+  const targetKey = pathKeyOf(workspacePath);
+  if (targetKey === '') return null;
+  let best = null;
+  let bestAt = -1;
+  for (const item of list) {
+    if (!isPlainBinding(item)) continue;
+    if (item.running === true) continue;
+    if (pathKeyOf(cwdOfItem(item)) !== targetKey) continue;
+    const at = updatedAtOfItem(item);
+    if (at > bestAt) {
+      best = item;
+      bestAt = at;
+    }
+  }
+  return best;
+}
+
 function channelLabel(channel) {
   const label = CHANNEL_LABELS[channel];
   if (typeof label === 'string') return label;
@@ -121,6 +184,19 @@ function summarizeRecords(records) {
     }
   }
   return texts.join('\n').trim();
+}
+
+/** session/list 清单里按 sessionId 找单项；找不到给 null。 */
+function findItemById(items, sessionId) {
+  const list = Array.isArray(items) ? items : [];
+  const wanted = str(sessionId).trim();
+  if (wanted === '') return null;
+  for (const item of list) {
+    if (!isPlainBinding(item)) continue;
+    const sid = str(item.sessionId).trim();
+    if (sid === wanted) return item;
+  }
+  return null;
 }
 
 /**
@@ -216,6 +292,8 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
       workspacePath: str(work.workspacePath),
       workspaceId: str(work.workspaceId),
       sessionId: str(work.sessionId),
+      // 会话复用策略（2026-12-04）：'always-new' = 每次新建；其余（含缺省）= 优先复用最近会话。
+      sessionReuse: str(work.sessionReuse),
       enabled: raw.enabled === true,
       agentPreset: str(work.agentPreset),
       isGlobal: true,
@@ -249,12 +327,13 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
         workspacePath: g.workspacePath,
         workspaceId: g.workspaceId,
         sessionId: g.sessionId,
+        sessionReuse: g.sessionReuse,
         dispatchEnabled: true,
         agentPreset: g.agentPreset,
         isGlobal: true,
       };
     }
-    const empty = { workspacePath: '', workspaceId: '', sessionId: '', dispatchEnabled: false, agentPreset: '', isGlobal: false };
+    const empty = { workspacePath: '', workspaceId: '', sessionId: '', sessionReuse: '', dispatchEnabled: false, agentPreset: '', isGlobal: false };
     let cfg = null;
     try { cfg = readCfg(); } catch { return empty; }
     if (!cfg || typeof cfg !== 'object') return empty;
@@ -268,6 +347,7 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
       workspacePath: str(raw.workspacePath),
       workspaceId: str(raw.workspaceId),
       sessionId: str(raw.sessionId),
+      sessionReuse: str(raw.sessionReuse),
       dispatchEnabled: raw.dispatchEnabled === true,
       agentPreset: str(raw.agentPreset),
       isGlobal: false,
@@ -294,6 +374,19 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
     return true;
   }
 
+  // ── 会话复用（2026-12-04）──────────────────────────────────────────────────
+  // 防雪崩锁：normPath → 在途创建的 Promise；窗口：normPath → { sid, at }。
+  const pendingCreates = new Map();
+  const recentCreates = new Map();
+
+  /** session/list 清单（复用判定用）。失败抛给调用方按空清单兜底。 */
+  async function listSessionItems() {
+    const response = await api.callUnary('session/list', {});
+    const value = unwrap(response, 'session/list');
+    const items = Array.isArray(value?.items) ? value.items : [];
+    return items;
+  }
+
   async function createWorkspace(channel, workspacePath) {
     const created = unwrap(await api.workspace.create({ path: workspacePath }), 'workspace/create');
     const workspaceId = str(created?.workspace?.workspaceId);
@@ -309,36 +402,18 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
   }
 
   /**
-   * 复用已存 sessionId；失效（session/not-found）就重建：
-   * 工作区（有 id 直接用，没有就建 + 改名）→ 建会话 → 跟事件 → 回写配置。
-   *
-   * 2026-12-03 对齐设置页的「可选工作区 / 会话」：
-   *   · 绑定里已有 sessionId 且会话还在 → 直接复用（主人指定的那个会话）。
-   *   · 绑定里已有 sessionId 但会话没了（session/not-found）→ 按下面重建并回写。
-   *   · 绑定里没有 sessionId：
-   *       - 主人挑过工作区（workspaceId 就是路径）→ 用 session/create 的 cwd
-   *         在那个目录里新建会话。DSH 的 session/create 接受「workspaceId 或 cwd
-   *         二选一」，所以不需要先注册一个 DSH 工作区。
-   *       - 什么都没挑 → 沿用旧路：建 DSH 工作区（channels-state/dispatch/<通道>）再建会话。
+   * 取一个可用的派发会话（2026-12-04 复用优先重构）：
+   *   0. session/list 拉一次清单（读不到就按空清单兜底，退回旧行为）。
+   *   1. 绑定里已有 sessionId：清单里能找到且 cwd 与绑定目录不符 → 按失效处理；
+   *      否则照旧用 session/state 校验存在性，还在 → 直接复用。
+   *   2. 复用优先（sessionReuse !== 'always-new'）：在清单里按 cwd（宽松比较）
+   *      挑最近活跃且不在跑的会话 → 直接复用，不新建。
+   *   3. 防雪崩：同目录在途创建共用一个 Promise；60 秒内刚建过的直接复用。
+   *   4. 都没有才新建：主人挑过工作区（workspaceId 是路径）→ session/create 传
+   *      cwd=绑定目录；什么都没挑 → 建 DSH 工作区再建会话。
    */
   async function ensureSession(channel) {
     const binding = readBinding(channel);
-    if (binding.sessionId !== '') {
-      let alive = false;
-      try {
-        alive = await sessionAlive(binding.sessionId);
-      } catch (error) {
-        const message = shortError(error);
-        if (!/not.?found|session\/not-found|unknown session|no such session/i.test(message)) throw error;
-        alive = false;
-      }
-      if (alive) {
-        api.events.follow(binding.sessionId);
-        return binding.sessionId;
-      }
-      note(`${channelLabel(channel)} 的会话 ${binding.sessionId} 在 DSH 侧已不存在，重建`);
-    }
-
     const defaultPath = path.join(stateDir, 'dispatch', channel);
     const chosenPath = binding.workspacePath.trim() !== '';
     let workspacePath = chosenPath ? path.resolve(binding.workspacePath) : defaultPath;
@@ -346,60 +421,137 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
     if (!chosenPath && looksLikePath(binding.workspaceId)) {
       workspacePath = path.resolve(binding.workspaceId);
     }
-    // 目录必须先在：workspace/create 对不存在的目录直接报 workspace/invalid-path（ENOENT）。
-    fs.mkdirSync(workspacePath, { recursive: true });
+
+    // 0) 清单先行：绑定会话 cwd 校验与复用挑选都靠它；失败按空清单兜底。
+    let items = [];
+    try {
+      items = await listSessionItems();
+    } catch {
+      items = [];
+    }
+
+    // 1) 绑定里已有 sessionId：存在且目录相符才复用。
+    if (binding.sessionId !== '') {
+      const listed = findItemById(items, binding.sessionId);
+      let cwdMismatch = false;
+      if (listed !== null) {
+        const listedCwd = cwdOfItem(listed);
+        if (listedCwd !== '') {
+          if (pathKeyOf(listedCwd) !== pathKeyOf(workspacePath)) {
+            cwdMismatch = true;
+            note(`${channelLabel(channel)} 的绑定会话 ${binding.sessionId} 已不在 ${workspacePath}（现 cwd ${listedCwd}），按失效处理`);
+          }
+        }
+      }
+      if (cwdMismatch === false) {
+        let alive = false;
+        try {
+          alive = await sessionAlive(binding.sessionId);
+        } catch (error) {
+          const message = shortError(error);
+          if (!/not.?found|session\/not-found|unknown session|no such session/i.test(message)) throw error;
+          alive = false;
+        }
+        if (alive) {
+          api.events.follow(binding.sessionId);
+          return binding.sessionId;
+        }
+        note(`${channelLabel(channel)} 的会话 ${binding.sessionId} 在 DSH 侧已不存在，重建`);
+      }
+    }
 
     const preset = binding.agentPreset.trim();
-
     // 主人挑过工作区 → 直接按目录建会话，不动 DSH 的工作区注册表。
     const pickedByOwner = looksLikePath(binding.workspaceId)
       || (binding.workspaceId === '' && chosenPath && path.resolve(binding.workspacePath) !== path.resolve(defaultPath));
-    if (pickedByOwner) {
-      const params = { cwd: workspacePath };
-      if (preset !== '') params.agentPreset = preset;
-      const value = unwrap(await api.sessions.create(params), 'session/create');
-      const sid = str(value?.sessionId);
-      if (sid === '') throw new Error('session/create 没有返回 sessionId');
-      api.events.follow(sid);
-      // workspaceId 保持主人挑的那个（路径）不动，只回写会话与目录。
-      persistBinding(channel, { sessionId: sid, workspacePath });
-      note(`${channelLabel(channel)} 派发会话已创建：${sid}（工作区目录 ${workspacePath}）`);
-      return sid;
-    }
+    const reuseAllowed = binding.sessionReuse !== REUSE_ALWAYS_NEW;
+    const dedupKey = pathKeyOf(workspacePath);
 
-    let workspaceId = binding.workspaceId;
-    let sessionId = '';
-    const attempt = async (useExisting) => {
-      let wsId = '';
-      if (useExisting && workspaceId !== '') {
-        wsId = workspaceId;
-      } else {
-        wsId = await createWorkspace(channel, workspacePath);
+    // 2) 复用优先：cwd 相符、最近活跃、不在跑的会话直接用，不新建。
+    if (reuseAllowed === true) {
+      const hit = pickReusableItem(items, workspacePath);
+      if (hit !== null) {
+        const sid = str(hit.sessionId).trim();
+        if (sid !== '') {
+          api.events.follow(sid);
+          persistBinding(channel, { sessionId: sid, workspacePath });
+          note(`${channelLabel(channel)} 复用派发会话 ${sid}（工作区目录 ${workspacePath}，未新建）`);
+          return sid;
+        }
       }
-      const params = { workspaceId: wsId };
-      if (preset !== '') params.agentPreset = preset;
-      const value = unwrap(await api.sessions.create(params), 'session/create');
-      const sid = str(value?.sessionId);
-      if (sid === '') throw new Error('session/create 没有返回 sessionId');
-      return { wsId, sid };
-    };
-
-    let result = null;
-    try {
-      result = await attempt(workspaceId !== '');
-    } catch (error) {
-      // 存下来的 workspaceId 可能指向已被删掉的工作区：退一步用新建工作区再试一次。
-      if (workspaceId === '') throw error;
-      note(`工作区 ${workspaceId} 不可用（${shortError(error)}），改用新建工作区重试`);
-      result = await attempt(false);
+      // 3a) 防雪崩（在途锁）：同目录已有一次创建在跑，等它落地共用结果。
+      const pending = pendingCreates.get(dedupKey);
+      if (pending !== undefined) {
+        const joined = await pending;
+        api.events.follow(joined.sid);
+        persistBinding(channel, { sessionId: joined.sid, workspacePath });
+        note(`${channelLabel(channel)} 并发派发共用刚建的会话 ${joined.sid}（工作区目录 ${workspacePath}）`);
+        return joined.sid;
+      }
+      // 3b) 防雪崩（时间窗）：60 秒内刚建过的直接复用，串行派发不再连环开新会话。
+      const recent = recentCreates.get(dedupKey);
+      if (recent !== undefined) {
+        if (Date.now() - recent.at < CREATE_DEDUP_MS) {
+          api.events.follow(recent.sid);
+          persistBinding(channel, { sessionId: recent.sid, workspacePath });
+          note(`${channelLabel(channel)} 复用刚建的会话 ${recent.sid}（${Math.round(CREATE_DEDUP_MS / 1000)}s 防雪崩窗口内）`);
+          return recent.sid;
+        }
+        recentCreates.delete(dedupKey);
+      }
     }
 
-    workspaceId = result.wsId;
-    sessionId = result.sid;
-    api.events.follow(sessionId);
-    persistBinding(channel, { workspaceId, sessionId, workspacePath });
-    note(`${channelLabel(channel)} 派发会话已创建：${sessionId}（工作区 ${workspaceId}）`);
-    return sessionId;
+    // 目录必须先在：workspace/create 对不存在的目录直接报 workspace/invalid-path（ENOENT）。
+    fs.mkdirSync(workspacePath, { recursive: true });
+
+    // 4) 真正新建（同一目录的并发创建在锁内只发生一次）。
+    const job = (async () => {
+      if (pickedByOwner) {
+        const params = { cwd: workspacePath };
+        if (preset !== '') params.agentPreset = preset;
+        const value = unwrap(await api.sessions.create(params), 'session/create');
+        const sid = str(value?.sessionId);
+        if (sid === '') throw new Error('session/create 没有返回 sessionId');
+        return { wsId: '', sid };
+      }
+      let workspaceId = binding.workspaceId;
+      const attempt = async (useExisting) => {
+        let wsId = '';
+        if (useExisting && workspaceId !== '') {
+          wsId = workspaceId;
+        } else {
+          wsId = await createWorkspace(channel, workspacePath);
+        }
+        const params = { workspaceId: wsId };
+        if (preset !== '') params.agentPreset = preset;
+        const value = unwrap(await api.sessions.create(params), 'session/create');
+        const sid = str(value?.sessionId);
+        if (sid === '') throw new Error('session/create 没有返回 sessionId');
+        return { wsId, sid };
+      };
+      try {
+        return await attempt(workspaceId !== '');
+      } catch (error) {
+        // 存下来的 workspaceId 可能指向已被删掉的工作区：退一步用新建工作区再试一次。
+        if (workspaceId === '') throw error;
+        note(`工作区 ${workspaceId} 不可用（${shortError(error)}），改用新建工作区重试`);
+        return attempt(false);
+      }
+    })();
+    if (reuseAllowed === true) pendingCreates.set(dedupKey, job);
+    let made = null;
+    try {
+      made = await job;
+    } finally {
+      if (reuseAllowed === true) pendingCreates.delete(dedupKey);
+    }
+    recentCreates.set(dedupKey, { sid: made.sid, at: Date.now() });
+    api.events.follow(made.sid);
+    const patch = { sessionId: made.sid, workspacePath };
+    if (made.wsId !== '') patch.workspaceId = made.wsId;
+    persistBinding(channel, patch);
+    note(`${channelLabel(channel)} 派发会话已创建：${made.sid}（工作区目录 ${workspacePath}）`);
+    return made.sid;
   }
 
   // ── 完成判定 ──────────────────────────────────────────────────────────────
