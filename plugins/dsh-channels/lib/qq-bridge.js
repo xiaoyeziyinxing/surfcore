@@ -676,24 +676,41 @@ export function createQqBridgeRuntime({ log } = {}) {
     return [];
   }
 
-  /** 从 wait 输出的 records 里取 assistant 文本（与 task-dispatch summarizeRecords 同口径）。 */
+  /**
+   * 从 wait 输出的 records 里取「本轮」assistant 文本。
+   *
+   * session/wait 的窗口是最近 N 条消息（maxMessages: 8），里面既有本轮回复，
+   * 也有前几轮的 assistant 消息。早期实现把所有 assistant 文本全拼起来，
+   * 结果每轮都重发历史内容（QQ 收到一大段旧对话）。
+   * 现在只取窗口里**最后一条** assistant/message（DSH 每轮回复对应一条），
+   * 同一轮的多个 text 块仍会拼在一起。
+   */
   function summarizeRecords(records) {
-    const texts = [];
-    for (const record of records) {
+    // 从后往前收集「连续的 assistant 消息」，遇到别的 event（如 user/message）就停。
+    // 这样前几轮的回复被自然截断，而同一轮被拆成多条 assistant 时仍会完整拼回。
+    // 另加条数上限，防窗口内全是 assistant 时退化成「全拼」。
+    const TAIL_LIMIT = 6;
+    const chunks = [];
+    for (let i = records.length - 1; i >= 0; i -= 1) {
+      const record = records[i];
       if (!isPlainObject(record)) continue;
       const event = isPlainObject(record.event) ? record.event : null;
       if (!event) continue;
-      if (event.type !== 'assistant/message') continue;
+      if (event.type !== 'assistant/message') break;
       const data = isPlainObject(event.data) ? event.data : {};
       const message = isPlainObject(data.message) ? data.message : null;
       const content = message === null ? [] : (Array.isArray(message.content) ? message.content : []);
+      const texts = [];
       for (const block of content) {
         if (!isPlainObject(block)) continue;
         if (block.type !== 'text') continue;
         if (typeof block.text === 'string') texts.push(block.text);
       }
+      if (texts.length > 0) chunks.push(texts.join('\n'));
+      if (chunks.length >= TAIL_LIMIT) break;
     }
-    return texts.join('\n').trim();
+    chunks.reverse();
+    return chunks.join('\n').trim();
   }
 
   async function pollReply(sessionId, sentAt) {
