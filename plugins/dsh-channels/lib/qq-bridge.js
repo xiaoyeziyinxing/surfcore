@@ -686,17 +686,17 @@ export function createQqBridgeRuntime({ log } = {}) {
    * 同一轮的多个 text 块仍会拼在一起。
    */
   function summarizeRecords(records) {
-    // 从后往前收集「连续的 assistant 消息」，遇到别的 event（如 user/message）就停。
-    // 这样前几轮的回复被自然截断，而同一轮被拆成多条 assistant 时仍会完整拼回。
-    // 另加条数上限，防窗口内全是 assistant 时退化成「全拼」。
-    const TAIL_LIMIT = 6;
-    const chunks = [];
-    for (let i = records.length - 1; i >= 0; i -= 1) {
-      const record = records[i];
+    // 取 seq 最大的那条 assistant/message —— records 是**倒序**返回的
+    // （实测 seq 105 / 91 / 77，越大越新），所以不能用「数组最后一项」。
+    // 该条内部若有多个 text block，全部合并。
+    let bestSeq = -1;
+    let bestTexts = null;
+    let fallbackTexts = null;
+    for (const record of records) {
       if (!isPlainObject(record)) continue;
       const event = isPlainObject(record.event) ? record.event : null;
       if (!event) continue;
-      if (event.type !== 'assistant/message') break;
+      if (event.type !== 'assistant/message') continue;
       const data = isPlainObject(event.data) ? event.data : {};
       const message = isPlainObject(data.message) ? data.message : null;
       const content = message === null ? [] : (Array.isArray(message.content) ? message.content : []);
@@ -706,11 +706,17 @@ export function createQqBridgeRuntime({ log } = {}) {
         if (block.type !== 'text') continue;
         if (typeof block.text === 'string') texts.push(block.text);
       }
-      if (texts.length > 0) chunks.push(texts.join('\n'));
-      if (chunks.length >= TAIL_LIMIT) break;
+      if (texts.length === 0) continue;
+      fallbackTexts = texts;
+      const seq = typeof event.seq === 'number' ? event.seq : -1;
+      if (seq > bestSeq) {
+        bestSeq = seq;
+        bestTexts = texts;
+      }
     }
-    chunks.reverse();
-    return chunks.join('\n').trim();
+    const chosen = bestTexts === null ? fallbackTexts : bestTexts;
+    if (chosen === null) return '';
+    return chosen.join('\n').trim();
   }
 
   async function pollReply(sessionId, sentAt) {
