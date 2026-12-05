@@ -53,6 +53,11 @@ function read(file) {
   return fs.readFileSync(file, 'utf8');
 }
 
+function numOrZero(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+}
+
 function stripComments(code) {
   let out = code.replace(/\/\*[\s\S]*?\*\//g, '');
   out = out.split('\n').map((line) => {
@@ -115,7 +120,7 @@ fs.writeFileSync(SURF_CONFIG_TMP, `${JSON.stringify({
 /* ── 动态 import（env 已定型）────────────────────────────────────────────── */
 
 const modUrl = (rel) => pathToFileURL(path.join(PLUGIN_ROOT, rel)).href;
-const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, normalizeQuickReply, simplifyForQQ, detectDecisionReply, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS, DSH_HTTP_TIMEOUT_MS, QUICK_REPLY_MS, QUICK_REPLY_MIN_MS, QUICK_REPLY_MAX_MS, PENDING_REPLY_MAX, PENDING_REPLY_MAX_AGE_MS, PENDING_REPLY_GIVEUP_NOTICE, SIMPLIFY_FALLBACK, INBOX_QUEUE_MAX, INBOX_QUEUE_TTL_MS, INBOX_QUEUE_NOTICE } = await import(modUrl('lib/qq-bridge.js'));
+const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, normalizeQuickReply, simplifyForQQ, detectDecisionReply, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS, DSH_HTTP_TIMEOUT_MS, QUICK_REPLY_MS, QUICK_REPLY_MIN_MS, QUICK_REPLY_MAX_MS, PENDING_REPLY_MAX, PENDING_REPLY_MAX_AGE_MS, PENDING_REPLY_MAX_SENDS, PENDING_REPLY_GIVEUP_NOTICE, SIMPLIFY_FALLBACK, INBOX_QUEUE_MAX, INBOX_QUEUE_TTL_MS, INBOX_QUEUE_NOTICE } = await import(modUrl('lib/qq-bridge.js'));
 const { createChannelsApiHandler } = await import(modUrl('lib/client-api.js'));
 const { maskSecret } = await import(modUrl('lib/store.js'));
 
@@ -595,7 +600,26 @@ check('待补发：队列里只有一条', readChannelsJson().bridgePendingRepli
 pendingWaitValue = { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 30, data: { message: { content: [{ type: 'text', text: '长任务做完啦，备份全部成功。' }] } } } }] } };
 await rtPending.runPendingReplyTick();
 check('待补发：tick 检测到新回复并简化发出', pendingSent.includes('长任务做完啦，备份全部成功。') === true, pendingSent.join('｜'));
-check('待补发：发出后从队列移除', readChannelsJson().bridgePendingReplies.length === 0, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
+check('待补发：发出后 pending 保留跟踪（不提前移除）', readChannelsJson().bridgePendingReplies.length === 1, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
+check('待补发：记下已补发 seq 30', numOrZero(readChannelsJson().bridgePendingReplies[0].repliedSeq) === 30, `repliedSeq=${readChannelsJson().bridgePendingReplies[0].repliedSeq}`);
+
+// 2026-12-05 修：中间态先到不移除 pending，最终结果后到再补发一次，同一 seq 不重复，达上限移除。
+pendingWaitValue = { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 30, data: { message: { content: [{ type: 'text', text: '长任务做完啦，备份全部成功。' }] } } } }] } };
+const sentBeforeDup = pendingSent.length;
+await rtPending.runPendingReplyTick();
+check('防重复：同一 seq 30 不重复补发', pendingSent.length === sentBeforeDup, `前后差=${pendingSent.length - sentBeforeDup}`);
+pendingWaitValue = { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 45, data: { message: { content: [{ type: 'text', text: '最终结果：两阶段都搬完，核实全绿。' }] } } } }] } };
+await rtPending.runPendingReplyTick();
+check('早补发修复：最终结果 seq 45 到后再补一次', pendingSent.includes('最终结果：两阶段都搬完，核实全绿。') === true, pendingSent.join('｜'));
+check('早补发修复：二补后 repliedSeq 更新为 45', numOrZero(readChannelsJson().bridgePendingReplies[0].repliedSeq) === 45, `repliedSeq=${readChannelsJson().bridgePendingReplies[0].repliedSeq}`);
+check('早补发修复：上限常量为 3', PENDING_REPLY_MAX_SENDS === 3, `上限=${PENDING_REPLY_MAX_SENDS}`);
+// 第 3 次补发（seq 46）达上限 → pending 移除，防刷屏。
+pendingWaitValue = { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 46, data: { message: { content: [{ type: 'text', text: '补充一句46。' }] } } } }] } };
+await rtPending.runPendingReplyTick();
+check('防刷屏：第 3 次补发达上限后 pending 移除', readChannelsJson().bridgePendingReplies.length === 0, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
+// 恢复后续用例依赖的状态：空队列 + wait 回到 seq 30（让 seq<=baseline 用例成立）。
+pendingWaitValue = { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 30, data: { message: { content: [{ type: 'text', text: '长任务做完啦，备份全部成功。' }] } } } }] } };
+writeChannelsJson({ bridgePendingReplies: [] });
 
 // seq <= baseline 不补发。
 writeChannelsJson({ bridgePendingReplies: [{ key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-a', baselineSeq: 30, queuedAt: Date.now() }] });
@@ -764,7 +788,8 @@ tickWaitValue = { running: false, reason: 'idle', output: { records: [decisionRe
 await rtDecisionTick.runPendingReplyTick();
 check('拍板 tick：命中后要点走文字', tickTexts.length === 3, `文字条数=${tickTexts.length}，内容=${tickTexts.join('｜')}`);
 check('拍板 tick：收尾走语音一次', tickVoices.length === 1, `语音条数=${tickVoices.length}，内容=${tickVoices.join('｜')}`);
-check('拍板 tick：发出后 pending 移除', readChannelsJson().bridgePendingReplies.length === 0, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
+check('拍板 tick：发出后 pending 保留跟踪', readChannelsJson().bridgePendingReplies.length === 1, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
+writeChannelsJson({ bridgePendingReplies: [] });
 
 // 未命中拍板：沿用原压缩逻辑（回归）。
 tickTexts.length = 0;

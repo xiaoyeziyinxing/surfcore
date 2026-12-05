@@ -120,6 +120,8 @@ export const PENDING_REPLY_TICK_MS = 20000;
 export const PENDING_REPLY_MAX = 50;
 /** 待补发超期（60 分钟）后发一句收尾并移除。 */
 export const PENDING_REPLY_MAX_AGE_MS = 60 * 60 * 1000;
+/** 单条 pending 最多补发几次（2026-12-05）：首批中间态 + 最终结果通常 2 次够，留 1 次余量防刷屏。 */
+export const PENDING_REPLY_MAX_SENDS = 3;
 export const PENDING_REPLY_GIVEUP_NOTICE = '这个任务太久了，我先忙完再找你';
 /** 简化后没内容的兜底句（紫轩口吻，不堆语气词）。 */
 export const SIMPLIFY_FALLBACK = '搞定啦，细节在 DSH 里';
@@ -2068,10 +2070,10 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
   /**
    * 后台补发 tick（默认 20 秒一轮；start() 起 setInterval，冒烟可直调）。
    * 遍历 pending：
-   *   · 超 60 分钟没结果 → 发一句收尾并移除（防无限堆积）；
+   *   · 超 60 分钟没结果 → 没回过就发收尾句，回过就静默移除（防无限堆积）；
    *   · 该 key 正忙（新一轮正在处理）→ 跳过留到下轮；
    *   · session/wait 查询失败（网络抖动）→ 保留，节流记日志，下轮重试；
-   *   · running=false 且有 seq > baseline 的 assistant → 简化后主动发 QQ，成功即移除；
+   *   · running=false 且有 seq > 已补发 seq 的 assistant → 简化后主动发 QQ，pending 保留继续跟踪（2026-12-05 修补发过早）；
    *   · 发送失败 → 保留，下轮重试（节流日志防刷屏）。
    */
   let pendingReplyRunning = false;
@@ -2097,15 +2099,23 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
         const key = String(item.key === undefined ? `${kind}:${targetId}` : item.key);
         const queuedAt = numOr0(item.queuedAt);
         const baseline = numOr0(item.baselineSeq);
-        // ① 超期：发一句收尾并移除。
+        const repliedSeq = numOr0(item.repliedSeq);
+        const sendCount = numOr0(item.sendCount);
+        // 2026-12-05：补发过的 pending 不能被中间态 seq 骗走，后续只认比已补发 seq 更新的回复。
+        const floor = Math.max(baseline, repliedSeq);
+        // ① 超期：没回过发一句收尾；已回过就静默移除（别再发第二句打扰）。
         if (queuedAt > 0) {
           if (now - queuedAt > PENDING_REPLY_MAX_AGE_MS) {
-            try {
-              await sendReply(kind, targetId, PENDING_REPLY_GIVEUP_NOTICE);
-            } catch (error) {
-              note(`[QQ桥] 待补发超期收尾发送失败（${key}，忽略）：${shortError(error).slice(0, 120)}`);
+            if (repliedSeq <= 0) {
+              try {
+                await sendReply(kind, targetId, PENDING_REPLY_GIVEUP_NOTICE);
+              } catch (error) {
+                note(`[QQ桥] 待补发超期收尾发送失败（${key}，忽略）：${shortError(error).slice(0, 120)}`);
+              }
+              note(`[QQ桥] ${key} 待补发超过 ${Math.round(PENDING_REPLY_MAX_AGE_MS / 60000)} 分钟没结果，发收尾提示并移除`);
+            } else {
+              note(`[QQ桥] ${key} 待补发超期（已补发 seq ${repliedSeq}），静默移除`);
             }
-            note(`[QQ桥] ${key} 待补发超过 ${Math.round(PENDING_REPLY_MAX_AGE_MS / 60000)} 分钟没结果，发收尾提示并移除`);
             changed = true;
             continue;
           }
@@ -2133,8 +2143,8 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
           kept.push(item);
           continue;
         }
-        // ④ 只认比基线新的 assistant 回复。
-        const hit = latestAssistantFromRecords(recordsOf(value), baseline);
+        // ④ 只认比已补发 seq 新的 assistant 回复（中间态不再冒充最终结果，同一 seq 不重复发）。
+        const hit = latestAssistantFromRecords(recordsOf(value), floor);
         if (hit.found !== true) {
           kept.push(item);
           continue;
@@ -2161,8 +2171,18 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
           continue;
         }
         rememberTurn(key, { lastReplyAt: Date.now() });
-        note(`[QQ桥] ${key} 长任务完成，${sentNote}（seq ${hit.seq} > baseline ${baseline}），pending 移除`);
+        // 2026-12-05：补发成功不立即移除 pending，只记已补发 seq，继续盯后续回复。
+        // 中间态（如“小工已开工”）之后 14 分钟才来的最终结果，也能再补一次。
         changed = true;
+        item.repliedSeq = hit.seq;
+        item.repliedAt = Date.now();
+        item.sendCount = sendCount + 1;
+        if (item.sendCount >= PENDING_REPLY_MAX_SENDS) {
+          note(`[QQ桥] ${key} 长任务补发，${sentNote}（seq ${hit.seq} > floor ${floor}），已达 ${PENDING_REPLY_MAX_SENDS} 次上限，pending 移除`);
+        } else {
+          kept.push(item);
+          note(`[QQ桥] ${key} 长任务补发，${sentNote}（seq ${hit.seq} > floor ${floor}），pending 保留跟踪`);
+        }
       }
       if (changed === true) {
         const saved = writePendingReplies(kept);
@@ -3044,6 +3064,7 @@ export default {
   QUICK_REPLY_MAX_MS,
   PENDING_REPLY_MAX,
   PENDING_REPLY_MAX_AGE_MS,
+  PENDING_REPLY_MAX_SENDS,
   PENDING_REPLY_GIVEUP_NOTICE,
   SIMPLIFY_FALLBACK,
   INBOX_QUEUE_MAX,
