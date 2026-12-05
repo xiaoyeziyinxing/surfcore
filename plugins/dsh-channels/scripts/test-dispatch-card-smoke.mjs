@@ -206,8 +206,9 @@ check('引擎读全局绑定（globalBinding）', engineDispatch.includes('globa
 check('派发读 work 段（旧格式顶层兜底）', engineDispatch.includes('raw.work') ? engineDispatch.includes('let work = raw.work') : false, 'readGlobalBinding');
 check('全局生效时所有通道共用（globalActive）', engineDispatch.includes('globalActive'), 'globalActive()');
 check('globalActive 注明不读 chat 段', engineDispatch.includes('chat 段（对话工作区）不参与这个判定'), 'chat/work 分离');
-check('聊天保证：try-dispatch 先查开关再查长任务（dispatch-service）', dispatchService.includes('if (binding.dispatchEnabled !== true) return { dispatched: false, reason: ')
-  ? dispatchService.includes("if (!isLongTask(body))") : false, '开关 + isLongTask 双闸门');
+check('聊天保证：try-dispatch 先查开关再查判定（dispatch-service）', dispatchService.includes('if (binding.dispatchEnabled !== true) return { dispatched: false, reason: ')
+  ? dispatchService.includes('const verdict = judgeDispatch(body);') : false, '开关 + judgeDispatch 双闸门');
+check('聊天保证：不派发时记一行理由（可观测）', dispatchService.includes('不派发：${why} → 走正常聊天') === true, '判定日志');
 check('绑定开关缓存（bridge 60 秒刷新）', bridgeSrc.includes('refreshBindingsCache') ? bridgeSrc.includes('bindingsCache.flags') : false, '高频判定走缓存');
 check('桥接 maybeDispatch 走 try-dispatch 回调', bridgeSrc.includes("callChannelsApi('/dispatch', { action: 'try-dispatch'") ? bridgeSrc.includes('r.dispatched !== true') : false, 'Phase C 改点');
 check('桥接 readChatBinding 缓存优先（chat 段数据源随迁）', bridgeSrc.includes('function readChatBinding()') ? bridgeSrc.includes('const cached = bindingsCache.chat;') : false, '缓存优先 + config 兜底');

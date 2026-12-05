@@ -105,6 +105,24 @@ if (t2 !== true) throw new Error('isLongTask 任务句应命中');
 if (t3 !== false) throw new Error('isLongTask 空文本不应命中');
 console.log('PASS isLongTask');
 
+// 1.1) 派发判定收紧（2026-12-05）：长 ≠ 任务，抱怨 / 疑问 / 陈述一律不派
+const { judgeDispatch } = await import('../lib/task-dispatch.js');
+const complaintLong = '紫轩QQ这边回丢会话，你刚刚在干活的时候，我发了条消息，我看到dsh上有回复，但是QQ这边只收到了你做任务的回应，没有我刚刚发出去的消息的回应';
+const c1 = judgeDispatch(complaintLong);
+if (c1.dispatch !== false) throw new Error(`抱怨类长消息不应派发，实际 ${JSON.stringify(c1)}`);
+if (c1.reason === '') throw new Error('不派发也要有理由');
+const c2 = judgeDispatch('帮我修下备份工具的 bug，跑完把结果贴给我');
+if (c2.dispatch !== true) throw new Error(`明确工作指令应派发，实际 ${JSON.stringify(c2)}`);
+const c3 = judgeDispatch('这个备份怎么弄？');
+if (c3.dispatch !== false) throw new Error(`疑问句不应派发，实际 ${JSON.stringify(c3)}`);
+const c4 = judgeDispatch('我今天上午一直在弄那个迁移的事，弄了好久，累死了');
+if (c4.dispatch !== false) throw new Error(`纯陈述长文本不应派发，实际 ${JSON.stringify(c4)}`);
+const c5 = judgeDispatch('帮我修下备份');
+if (c5.dispatch !== true) throw new Error(`短指令应派发（长度不是条件），实际 ${JSON.stringify(c5)}`);
+const c6 = judgeDispatch('收到不到你的回复，QQ 回丢会话，你干活时我发的消息没被回应');
+if (c6.dispatch !== false) throw new Error(`反馈类不应派发，实际 ${JSON.stringify(c6)}`);
+console.log('PASS 派发判定：抱怨/疑问/陈述不派，明确指令才派（长短无关）');
+
 // 2) dispatch 立即返回 + 自动建会话 + 回写配置
 const r = await dispatcher.dispatch({ channel: 'qq', task: t2 });
 if (!r.ok || !r.taskId) throw new Error('dispatch 应返回 ok+taskId');

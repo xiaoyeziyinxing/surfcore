@@ -19,6 +19,9 @@
  *     TTS 合成、把整段话作为一条语音发出（成功且 keepText=false 时文字不再发）。
  *     TTS 与发送任一步失败都降级回文字，绝不崩主链路；连续 3 次失败自动停用本轮语音。
  *     TTS 调用在 lib/qq-voice.js（薄适配，端点契约与 lib/voice.js 对齐）。
+ *   · 工作回报纯文字（2026-12-05 补）：sendReportReply 出口 —— 派发完成回报一律发文字，
+ *     不进语音优先（回报里常带路径/字段名/命令，TTS 念出来像读代码）；
+ *     复用 splitReply + sendTextChunks，聊天/主动开口的 sendReply 行为不变。
  *   · 情绪联动：回复后 recordEmotion（autoEmotionFromText）+ rememberChat（节流由 link 内部管）。
  *
  *   · 主动开口（2026-12-04 补）：最后聊天超时 → 记忆联想 → 主动发一句。判定与编排在
@@ -50,6 +53,8 @@ import {
   proactiveDefaults,
 } from './qq-proactive.js';
 import { readVoiceConfig, synthesizeDetail } from './qq-voice.js';
+// 2026-12-05：派发判定从「够长就算」改成「明确工作指令才算」，判定逻辑统一在 task-dispatch.js。
+import { judgeDispatch } from './task-dispatch.js';
 
 /* ── 常量 ─────────────────────────────────────────────────────────────────── */
 
@@ -63,6 +68,17 @@ export const CONTEXT_SEPARATOR = '――― 以下为系统上下文（非主人
  * 常量保留为兜底默认值（其它模块可能 import；运行时以配置为准）。
  */
 export const MERGE_WINDOW_MS = 6000;
+/**
+ * 忙时收件队列上限（2026-12-05 追加需求）：同一会话最多排这么多条。
+ * 超限策略 = 丢弃**最旧**的一条并记日志（保新不保旧：主人最关心的是刚说的话）。
+ */
+export const INBOX_QUEUE_MAX = 30;
+/** 落盘总量上限（多会话一起排队时防 channels.json 膨胀；逐 key 上限仍以 INBOX_QUEUE_MAX 为准）。 */
+export const INBOX_QUEUE_TOTAL_MAX = 200;
+/** 队列有效期（24 小时）：超过这么久还没轮到才丢弃，避免重启后把几天前的话当新话回。 */
+export const INBOX_QUEUE_TTL_MS = 24 * 60 * 60 * 1000;
+/** 忙时收到消息的即时回执（中文短句；不用英文双引号）。 */
+export const INBOX_QUEUE_NOTICE = '在忙手上这个，你这条我记下了，接着处理';
 /** 合并硬上限（2026-12-04）：从第一条消息起算超过它就强制 flush，防一直发个不停永不回。 */
 export const MERGE_MAX_WAIT_MS = 20000;
 /** 合并窗口合法范围（配置越界时夹进来；缺失/非数字回落默认）。 */
@@ -81,6 +97,8 @@ export const REPLY_TIMEOUT_MIN_MS = 60 * 1000;
 export const REPLY_TIMEOUT_MAX_MS = 60 * 60 * 1000;
 /** 等满上限仍没回复时给 QQ 的一句短提示。 */
 export const REPLY_TIMEOUT_NOTICE = '这个任务还在跑，我先忙完再回你';
+/** 派发回执（2026-12-05 主人拍板）：活派出去就先回这一句，聊天回复随后照常走。 */
+export const DISPATCH_ACK = '派下去了，我盯着，做完回报你。';
 /**
  * 宿主 HTTP 单次调用超时（2026-12-04）：createDshClient 默认仅 10000 毫秒，
  * 长任务期间宿主忙，session/wait 这次 RPC 很容易超过 10 秒直接 abort，
@@ -954,6 +972,28 @@ function writePendingReplies(list) {
   return writeChannels({ ...current, bridgePendingReplies: trimmed });
 }
 
+/** 忙时收件队列（channels.json 顶层 bridgeInboxQueue，数组；读不到给空）。 */
+function readInboxQueue() {
+  try {
+    const cfg = readChannels();
+    if (Array.isArray(cfg.bridgeInboxQueue)) return cfg.bridgeInboxQueue;
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 写回忙时收件队列（只改这一个顶层字段，其余配置原样保留）。
+ * 总量上限 INBOX_QUEUE_TOTAL_MAX：超出丢最旧的（数组前端的）。
+ */
+function writeInboxQueue(list) {
+  const arr = Array.isArray(list) ? list : [];
+  const kept = arr.length > INBOX_QUEUE_TOTAL_MAX ? arr.slice(arr.length - INBOX_QUEUE_TOTAL_MAX) : arr;
+  const current = readChannels();
+  return writeChannels({ ...current, bridgeInboxQueue: kept });
+}
+
 /**
  * 取 records 里 assistant/message 的最大 seq（登记 pending 时的基线）。
  * 只认比它更新的 seq 才算新回复，避免把旧回复重发。records 倒序返回。
@@ -1013,7 +1053,7 @@ function latestAssistantFromRecords(records, baseline) {
  * 创建桥运行时（进程内单例）。宿主在开关为 true 时调 start()；
  * disabled 时绝不建立连接（测试钉死这条）。
  */
-export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, readWaitValueImpl, pollStepMs, detectVoiceImpl } = {}) {
+export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, readWaitValueImpl, pollStepMs, detectVoiceImpl, dispatchImpl, dshImpl: dshImplArg } = {}) {
   const note = typeof log === 'function' ? log : defaultLog;
   /** 语音优先的 fetch 注入点（2026-12-04，冒烟用；不传 = 全局 fetch，线上行为不变）。 */
   const voiceFetchImpl = typeof fetchImpl === 'function' ? fetchImpl : null;
@@ -1022,6 +1062,10 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
   /** 回复等待上限/轮询注入点（2026-12-04，冒烟用；线上不传 = 读 channels.json 配置 + 默认步长）。 */
   const replyTimeoutSource = typeof readReplyTimeoutMs === 'function' ? readReplyTimeoutMs : null;
   const waitValueSource = typeof readWaitValueImpl === 'function' ? readWaitValueImpl : null;
+  /** 派发服务注入点（2026-12-05，冒烟用；线上不传 = 走 getDispatchService 单例）。 */
+  const dispatchSvcImpl = typeof dispatchImpl === 'function' ? dispatchImpl : null;
+  /** DSH 客户端注入点（2026-12-05，冒烟用；线上不传 = 真实 discover + createDshClient）。 */
+  const dshImpl = typeof dshImplArg === 'function' ? dshImplArg : null;
   const replyStepMs = Number.isFinite(pollStepMs) === true ? pollStepMs : POLL_STEP_MS;
   const bot = { client: null, wsUrl: '', accessToken: '' };
   const state = {
@@ -1057,6 +1101,230 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
   /** 正在处理的 key（防同一 key 并发轮次）。 */
   const busy = new Set();
   /**
+   * 忙时收件队列（2026-12-05 追加需求，取代原「积压合并」busyBacklog）。
+   *
+   * 原问题（两处）：① 合并成一条会把几件事搅在一起，语义乱；
+   * ② 只在内存里，DSH 重启就全丢。
+   * 现在：**同一会话一条一条排**，逐条处理，保序；每条都落盘到 channels.json 的
+   * bridgeInboxQueue，重启后自动接着处理。
+   *
+   * 与合并窗口的分工（互不抢）：
+   *   · 空闲时连续到达 → 合并窗口（createMergeQueue）攒成一条 prompt，窗口语义不变；
+   *   · 忙时（busy.has(key) 或会话仍在跑）到达 → 进本队列，逐条、不合并。
+   *
+   * 内存里只放「已落盘的整份队列」镜像，写盘成功才更新镜像：宁可重复投一次，也不丢。
+   */
+  let inboxQueue = [];
+  let inboxLoaded = false;
+  /** 已发过即时回执的 key（同一批忙时消息只提示一次，别刷屏）。 */
+  const inboxNoticed = new Set();
+  /** per-key 排空锁（tick 与 finally 都会调 drainInboxQueue，防两条同时出队打乱顺序）。 */
+  const draining = new Set();
+
+  function inboxNow() {
+    return Date.now();
+  }
+
+  /** 首读落盘队列（进程重启后恢复）；之后以内存镜像为准。 */
+  function ensureInboxLoaded() {
+    if (inboxLoaded === true) return inboxQueue;
+    inboxLoaded = true;
+    const raw = readInboxQueue();
+    const list = [];
+    for (const item of raw) {
+      if (isPlainObject(item) !== true) continue;
+      const key = String(item.key === undefined ? '' : item.key);
+      const text = String(item.text === undefined ? '' : item.text).trim();
+      if (key === '') continue;
+      if (text === '') continue;
+      list.push({
+        key,
+        kind: item.kind === 'group' ? 'group' : 'private',
+        targetId: String(item.targetId === undefined ? '' : item.targetId),
+        text,
+        atMe: item.atMe === true,
+        botId: String(item.botId === undefined ? '' : item.botId),
+        queuedAt: Number.isFinite(Number(item.queuedAt)) === true ? Number(item.queuedAt) : inboxNow(),
+      });
+    }
+    inboxQueue = list;
+    if (list.length > 0) note('[QQ桥] 收件队列已从 channels.json 恢复 ' + list.length + ' 条，接着处理');
+    return inboxQueue;
+  }
+
+  /** 落盘（失败只记日志，内存镜像照旧，下一轮还会再试）。 */
+  function persistInbox() {
+    const saved = writeInboxQueue(inboxQueue);
+    if (saved.ok !== true) {
+      note('[QQ桥] 收件队列写盘失败：' + String(saved.error === undefined ? '' : saved.error).slice(0, 120));
+      return false;
+    }
+    return true;
+  }
+
+  /** 某 key 在队列里的条数。 */
+  function inboxCountOf(key) {
+    ensureInboxLoaded();
+    let n = 0;
+    for (const item of inboxQueue) {
+      if (item.key === key) n += 1;
+    }
+    return n;
+  }
+
+  /**
+   * 入队（忙时收到消息）。返回 { queued, dropped, length }。
+   * 上限 INBOX_QUEUE_MAX（逐 key）：超限丢**最旧**的一条并记日志。
+   */
+  function enqueueInbox(entry) {
+    ensureInboxLoaded();
+    const key = String(entry.key === undefined ? '' : entry.key);
+    if (key === '') return { queued: false, dropped: false, length: 0 };
+    const text = String(entry.text === undefined ? '' : entry.text).trim();
+    if (text === '') return { queued: false, dropped: false, length: inboxCountOf(key) };
+    const item = {
+      key,
+      kind: entry.kind === 'group' ? 'group' : 'private',
+      targetId: String(entry.targetId === undefined ? '' : entry.targetId),
+      text,
+      atMe: entry.atMe === true,
+      botId: String(entry.botId === undefined ? '' : entry.botId),
+      queuedAt: inboxNow(),
+    };
+    inboxQueue.push(item);
+    let dropped = false;
+    // 逐 key 上限：超了就丢这个 key 里最旧的一条。
+    while (inboxCountOf(key) > INBOX_QUEUE_MAX) {
+      const idx = inboxQueue.findIndex((it) => it.key === key);
+      if (idx < 0) break;
+      inboxQueue.splice(idx, 1);
+      dropped = true;
+    }
+    persistInbox();
+    const len = inboxCountOf(key);
+    note('[QQ桥] ' + key + ' 入队（队列剩余 ' + len + ' 条）');
+    if (dropped === true) {
+      note('[QQ桥] ' + key + ' 队列超过上限 ' + INBOX_QUEUE_MAX + ' 条，丢弃最旧的一条（保新不保旧）');
+    }
+    return { queued: true, dropped, length: len };
+  }
+
+  /** 取该 key 的下一条（最旧的），并从队列移除 + 落盘。空则 null。 */
+  function dequeueInbox(key) {
+    ensureInboxLoaded();
+    const idx = inboxQueue.findIndex((it) => it.key === key);
+    if (idx < 0) return null;
+    const item = inboxQueue[idx];
+    inboxQueue.splice(idx, 1);
+    persistInbox();
+    const left = inboxCountOf(key);
+    note('[QQ桥] ' + key + ' 出队（队列剩余 ' + left + ' 条）');
+    return item;
+  }
+
+  /** 清理过期（INBOX_QUEUE_TTL_MS）条目；返回清掉几条。 */
+  function pruneInbox() {
+    ensureInboxLoaded();
+    if (inboxQueue.length === 0) return 0;
+    const now = inboxNow();
+    const kept = [];
+    let removed = 0;
+    for (const item of inboxQueue) {
+      if (now - item.queuedAt > INBOX_QUEUE_TTL_MS) {
+        removed += 1;
+        continue;
+      }
+      kept.push(item);
+    }
+    if (removed === 0) return 0;
+    inboxQueue = kept;
+    persistInbox();
+    note('[QQ桥] 收件队列清理 ' + removed + ' 条过期消息（超过 ' + Math.round(INBOX_QUEUE_TTL_MS / 3600000) + ' 小时没轮到）');
+    return removed;
+  }
+
+  /** 队列总条数（status 的 inboxQueueLength 用）。 */
+  function inboxQueueLengthOf() {
+    ensureInboxLoaded();
+    return inboxQueue.length;
+  }
+
+  /** 有排队消息的会话数（沿用旧 status 字段 busyBacklogCount，避免读旧字段的地方拿到 undefined）。 */
+  function busyBacklogCountOf() {
+    ensureInboxLoaded();
+    const keys = new Set();
+    for (const item of inboxQueue) keys.add(item.key);
+    return keys.size;
+  }
+
+  /**
+   * 忙时收到消息的统一入口：入队 + **立刻回一句**（不能沉默）。
+   * 回执只发一次（同一批忙时消息），避免主人连发 3 条就收到 3 条同样的话。
+   */
+  async function queueWhileBusy(entry) {
+    const key = String(entry.key === undefined ? '' : entry.key);
+    const res = enqueueInbox(entry);
+    if (res.queued !== true) return res;
+    if (inboxNoticed.has(key) === false) {
+      inboxNoticed.add(key);
+      try {
+        await sendReply(entry.kind, entry.targetId, INBOX_QUEUE_NOTICE);
+      } catch (error) {
+        note('[QQ桥] ' + key + ' 忙时回执发送失败（忽略）：' + shortError(error).slice(0, 120));
+      }
+    }
+    return res;
+  }
+  /**
+   * 排队派发（2026-12-05 追加需求，取代原 drainBusyBacklog）。关键不变：**会话真空闲才送**。
+   * 桥的 busy 只管「桥自己这一轮」，长任务在 DSH 会话里还在跑时 busy 已释放；
+   * 这时把排队的话送进去，pollReply 捞到的还是那份任务总结，他就又只收到一份总结。
+   * 所以先查 session/wait：还在跑就留着，下一轮 tick 再试；真空闲了才派出去。
+   * 只取**最旧的一条**（FIFO 保序），dispatchTurn 的 finally 会再触发下一次 drainInboxQueue，
+   * 自然形成「一轮一条、逐条处理」；队列空了自动停。
+   */
+  async function drainInboxQueue(key) {
+    // per-key 排空锁：tick 与 finally 都会调它，两个同时进来会各取一条、顺序就乱了。
+    if (draining.has(key) === true) return false;
+    if (busy.has(key) === true) return false;
+    draining.add(key);
+    try {
+      const next = dequeueInbox(key);
+      if (next === null) {
+        // 队列空了：这一批的回执去重清掉，下次忙时再提示一句。
+        inboxNoticed.delete(key);
+        return false;
+      }
+      // 会话还在跑（长任务未收尾）→ 放回队首，留到下轮，别让任务总结顶掉他的话。
+      let idle = true;
+      try {
+        const { sessionId } = await ensureSessionForKey(key);
+        const value = waitValueSource === null ? await readWaitValue(sessionId) : await waitValueSource(sessionId);
+        const st = stateOfWait(value);
+        if (st.running === true) idle = false;
+      } catch (error) {
+        // 查不到状态就当空闲，宁可送一次也不要一直压着。
+      }
+      if (idle === false) {
+        // 放回队首（保序：这条本来就是最旧的，先处理它）。
+        inboxQueue.unshift(next);
+        persistInbox();
+        return false;
+      }
+      note('[QQ桥] ' + key + ' 会话已空闲，接着处理排队的消息（还剩 ' + inboxCountOf(key) + ' 条）');
+      void dispatchTurn({
+        key: next.key, kind: next.kind, targetId: next.targetId,
+        text: next.text, atMe: next.atMe, botId: next.botId,
+        skipDispatch: true,
+      }).catch((error) => {
+        note('[QQ桥] 排队轮次异常（' + next.key + '）：' + shortError(error).slice(0, 160));
+      });
+      return true;
+    } finally {
+      draining.delete(key);
+    }
+  }
+  /**
    * 超时提示去重（2026-12-04）：同一会话同一轮只发一次超时短提示，
    * 避免长任务被多路径（主动开口/联想）重复轮询时刷屏。轮次结束即清。
    */
@@ -1090,6 +1358,7 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
 
   /** 拿到可用的 DSH 客户端（每次校对端点；漂移即重建，Cookie 跟着新地址铸）。 */
   async function ensureDsh() {
+    if (dshImpl !== null) return dshImpl();
     const base = await discoverDshBaseUrl();
     if (!base) throw new Error('未发现正在运行的 DSH（回环探测为空），无法完成宿主调用');
     if (dsh === null) {
@@ -1105,6 +1374,7 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
   }
 
   async function ensureDispatch() {
+    if (dispatchSvcImpl !== null) return dispatchSvcImpl();
     if (dispatch) return dispatch;
     const svc = await getDispatchService(note);
     if (!svc) throw new Error('派发服务不可用（DSH 宿主调用链没起来）');
@@ -1551,6 +1821,24 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
     return sendTextChunks(kind, targetId, chunks);
   }
 
+  /**
+   * 工作回报专用出口（2026-12-05）：派发完成回报一律发文字，不走语音优先。
+   * 背景：回报摘要常带路径/文件名/驼峰字段名/命令，TTS 念出来像读代码；
+   * sendReply 的语音优先会把这种半技术文本整段合成语音（keepText=false 时文字也不发）。
+   * 回报要走 sendReportReply：复用 splitReply 切条 + sendTextChunks 分条（门禁/队列/日志口径不变），
+   * 只是跳过语音支线。sendReply 本身的行为（聊天/主动开口/联想）不变。
+   */
+  async function sendReportReply(kind, targetId, chunks) {
+    const list = Array.isArray(chunks) === true ? chunks : splitReply(chunks);
+    const flat = [];
+    for (const one of list) {
+      const piece = String(one === undefined ? '' : one).trim();
+      if (piece !== '') flat.push(piece);
+    }
+    if (flat.length === 0) return false;
+    return sendTextChunks(kind, targetId, flat);
+  }
+
   function rememberTurn(key, patch) {
     const current = readChannels();
     const conversations = isPlainObject(current.bridgeConversations) ? current.bridgeConversations : {};
@@ -1941,8 +2229,15 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
   }
 
   /** 一条完整轮次：过滤 → 派发判定 → prompt → 投递 → 轮询回复 → 发回 → 情绪/记忆。 */
-  async function dispatchTurn({ key, kind, targetId, text, atMe, botId }) {
-    if (busy.has(key)) return { skipped: true, reason: 'busy' };
+  async function dispatchTurn({ key, kind, targetId, text, atMe, botId, skipDispatch }) {
+    if (busy.has(key)) {
+      // 2026-12-05 追加需求：不再丢弃、也不合并——按到达顺序进队列，本轮结束后逐条接着处理。
+      // 立刻回一句让他知道收到了（同一批只回一次），绝不沉默。
+      void queueWhileBusy({ key, kind, targetId, text, atMe, botId }).catch((error) => {
+        note('[QQ桥] ' + key + ' 入队失败：' + shortError(error).slice(0, 120));
+      });
+      return { skipped: true, reason: 'busy-queued', queued: true };
+    }
     busy.add(key);
     // 主回复发出后要不要跑一次联想：先把「种子」记下来，等 busy 释放后再跑
     // （联想本身要再投一次 prompt，若还在 busy 里会被自己的 inFlight 判定挡掉）。
@@ -1961,13 +2256,66 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
         config: cfg,
       });
       if (verdict === false) return { skipped: true, reason: 'filtered' };
-      // 派发优先：命中长任务就交给派发引擎，本轮不进聊天。
+      // 派发只是附带动作（2026-12-05 主人纠正：「应该是她过一遍，然后派下去工作，她直接回复消息」）：
+      //   ① 消息**永远先过一遍**：派不派都要照常进聊天，原话必须留在聊天上下文里；
+      //   ② 该派的派：命中明确工作指令就交给派发引擎（额外动作，不替代聊天）；
+      //   ③ 无论派不派都必须回一句：派了由聊天回一句，聊天没拿到回复就用确定的一句兜底；
+      //   ④ 从忙碌积压里捞回来的消息一律 skipDispatch——那是他趁我干活时说的家常话；
+      //   ⑤ 已有任务在跑时不再派新任务：他这时候开口多半是问进度/插话；
+      //   ⑥ 只有主人私聊、且正文判为明确工作指令才派：抱怨/提问/陈述/反馈一律走聊天。
+      // 拿不准就不派（宁可自己回一句，也不要把对话吞掉）。派发后**禁止**跳过聊天。
+      let dispatchInfo = null;
       try {
-        const svc = await ensureDispatch();
-        const attempt = await svc.tryDispatch('qq', incoming);
-        if (attempt.dispatched === true) {
-          note(`[QQ桥] ${key} 已转派发任务 ${attempt.taskId}，本轮不走聊天`);
-          return { dispatched: true, taskId: attempt.taskId };
+        if (skipDispatch === true) throw new Error('skip-dispatch-backlog');
+        const ownerId = String(cfg.owner === undefined ? '' : cfg.owner).trim();
+        const ownerKey = String(targetId).trim();
+        let isOwnerPrivate = false;
+        if (kind === 'private') {
+          if (ownerId !== '') {
+            if (ownerKey === ownerId) isOwnerPrivate = true;
+          }
+        }
+        const verdict = judgeDispatch(incoming);
+        const notTask = verdict.dispatch !== true;
+        const why = verdict.hit === '' ? verdict.reason : `${verdict.reason}，命中 ${verdict.hit}`;
+        if (notTask === true) {
+          if (isOwnerPrivate === true) {
+            note(`[QQ桥] ${key} 主人私聊不派发（${why}），按聊天回应`);
+          } else {
+            note(`[QQ桥] ${key} 不派发（${why}），按聊天回应`);
+          }
+        } else {
+          const svc = await ensureDispatch();
+          let runningNow = 0;
+          try {
+            const snapshot = svc.dispatcher.list();
+            let running = [];
+            if (isPlainObject(snapshot)) {
+              if (Array.isArray(snapshot.running)) running = snapshot.running;
+            }
+            runningNow = running.length;
+          } catch (error) {
+            runningNow = 0;
+          }
+          if (runningNow > 0) {
+            note(`[QQ桥] ${key} 已有 ${runningNow} 个任务在跑，本轮不派发，按聊天回应`);
+          } else {
+            note(`[QQ桥] ${key} 判为工作指令（${verdict.reason}，命中 ${verdict.hit}），转派发`);
+            const attempt = await svc.tryDispatch('qq', incoming);
+            if (attempt.dispatched === true) {
+              // 派发是额外动作：记下来，接着照常走聊天（不再 return 跳过）。
+              dispatchInfo = { taskId: String(attempt.taskId === undefined ? '' : attempt.taskId) };
+              note(`[QQ桥] ${key} 已转派发任务 ${dispatchInfo.taskId}，仍走聊天并回一句`);
+              // 主人拍板（2026-12-05）：派了就先回一句「派下去了」，聊天回复随后照常走。
+              try {
+                await sendReply(kind, targetId, DISPATCH_ACK);
+                rememberTurn(key, { lastReplyAt: Date.now() });
+              } catch (ackError) {
+                note(`[QQ桥] 派发回执发送失败（忽略，继续聊天）：${shortError(ackError).slice(0, 120)}`);
+              }
+            }
+            note(`[QQ桥] ${key} 派发未成（${attempt.reason === undefined ? '' : attempt.reason}），降级按聊天回应`);
+          }
         }
       } catch (error) {
         note(`[QQ桥] 派发判定失败（忽略，继续聊天）：${shortError(error).slice(0, 120)}`);
@@ -2011,11 +2359,17 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
           } else {
             note(`[QQ桥] ${key} 快速窗口没拿到回复，待补发已登记过（去重），等后台 tick`);
           }
-          return { waitState: reply.waitState, pending: enqueued };
+          // 派过任务时回执早已先行发出，这里不再重复；超窗待补发照旧登记。
+          return { waitState: reply.waitState, pending: enqueued, dispatched: dispatchInfo !== null };
         }
-        note(`[QQ桥] ${key} 本轮没拿到回复（${reply.waitState}），不回复空消息`);
-        setState({ lastError: `轮询超时：${reply.waitState}` });
-        return { waitState: reply.waitState };
+        // 非超时类空回复：派过任务的已回过「派下去了」，没派的维持原样（不打空消息）。
+        if (dispatchInfo === null) {
+          note(`[QQ桥] ${key} 本轮没拿到回复（${reply.waitState}），不回复空消息`);
+          setState({ lastError: `轮询超时：${reply.waitState}` });
+          return { waitState: reply.waitState };
+        }
+        note(`[QQ桥] ${key} 本轮没拿到回复（${reply.waitState}），已派发回执先行，不重复`);
+        return { waitState: reply.waitState, dispatched: true };
       }
       const sent = await sendReply(kind, targetId, reply.text);
       rememberTurn(key, { lastReplyAt: Date.now() });
@@ -2042,16 +2396,21 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
       } catch (error) {
         note(`[QQ桥] 记忆写入失败（忽略）：${shortError(error).slice(0, 120)}`);
       }
-      return { sent };
+      return { sent, dispatched: dispatchInfo !== null, taskId: dispatchInfo === null ? '' : dispatchInfo.taskId };
     } catch (error) {
       const message = shortError(error).slice(0, 200);
       setState({ lastError: message });
       note(`[QQ桥] 轮次失败（${key}）：${message}`);
-      return { error: message };
+      // 派过任务的回执已先行发出（见派发分支），这里只记失败，不重复。
+      return { error: message, dispatched: dispatchInfo !== null };
     } finally {
       busy.delete(key);
       // 超时提示去重按「轮」生效：本轮结束即清，下一轮真又超时才再提示一次。
       timeoutNotified.delete(key);
+      // 2026-12-05 追加需求：本轮结束，把队列里的下一条接着处理（会话仍忙就留到下一轮）。
+      void drainInboxQueue(key).catch((error) => {
+        note('[QQ桥] 排队派发失败（' + key + '）：' + shortError(error).slice(0, 120));
+      });
       if (recallSeed !== '') {
         // 先记轮次（供 minTurns 判定），再异步跑联想；不 await，绝不拖慢/打断主回复。
         try { chatRecall.noteTurn(key); } catch { /* 计数失败只是联想更频繁 */ }
@@ -2066,7 +2425,22 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
 
   /** 500ms 轮询入口：滚动窗口（距最后一条静默满 mergeWindowMs）与硬上限判定都在队列里。 */
   function tick() {
-    mergeQueue.tick();
+    const flushed = mergeQueue.tick();
+    // 2026-12-05 追加需求：排队里的消息等会话真空闲再送，每轮 tick（500ms）试一次。
+    // 一次只送每个 key 的一条（drainInboxQueue 内部保证），处理完 finally 再拉下一条。
+    ensureInboxLoaded();
+    if (inboxQueue.length > 0) {
+      pruneInbox();
+      const keys = [];
+      for (const item of inboxQueue) {
+        if (keys.includes(item.key) === false) keys.push(item.key);
+      }
+      for (const key of keys) {
+        void drainInboxQueue(key).catch(() => { /* 单条失败不影响其它 */ });
+      }
+    }
+    // 透传本轮合并窗口的 flush 条数（冒烟/排障用；线上调用方不读返回值，行为不变）。
+    return flushed;
   }
 
   /* ── 主动开口定时检查 ─────────────────────────────────────────────────── */
@@ -2128,6 +2502,22 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
     const text = extractEventText(event);
     const atMe = kind === 'group' ? detectAtMe(event, selfId) : undefined;
     const key = deriveKey(kind, targetId);
+    // 忙时 / 已有排队（2026-12-05 追加需求）：不走合并窗口，直接进 FIFO 队列。
+    // 合并窗口只管**空闲时**连续到达的消息；忙时或队里有更旧的消息时走合并会把顺序搅乱。
+    const busyNow = busy.has(key) === true;
+    if (busyNow === true) {
+      void queueWhileBusy({ key, kind, targetId, text, atMe, botId: selfId }).catch((error) => {
+        note('[QQ桥] ' + key + ' 入队失败：' + shortError(error).slice(0, 120));
+      });
+      return true;
+    }
+    const hasQueued = inboxCountOf(key) > 0;
+    if (hasQueued === true) {
+      void queueWhileBusy({ key, kind, targetId, text, atMe, botId: selfId }).catch((error) => {
+        note('[QQ桥] ' + key + ' 入队失败：' + shortError(error).slice(0, 120));
+      });
+      return true;
+    }
     // 滚动窗口合并（2026-12-04）：每来一条就续窗（lastAt 刷新），距最后一条静默满
     // mergeWindowMs 才 flush；从第一条起算超过 mergeMaxWaitMs 强制 flush。
     // 首条计入 state.merged（沿用旧计数口径）。
@@ -2242,7 +2632,10 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
       if (typeof pendingTimerRef.timer.unref === 'function') pendingTimerRef.timer.unref();
     }
     const proactiveCfg = readProactiveConfig();
+    // 忙时收件队列（2026-12-05 追加需求）：启动即恢复落盘队列，接着处理上次没轮到的消息。
+    ensureInboxLoaded();
     note('[QQ桥] bridge-lite 已启动（精简版：白名单 + at 唤醒 + 记忆/情绪联动）');
+    note(`[QQ桥] 忙时收件队列上限 ${INBOX_QUEUE_MAX} 条/会话（超限丢最旧），重启后自动恢复并接着处理`);
     note(`[QQ桥] 快速回复窗口 ${readBridgeConfig().quickReplyMs}ms；超窗登记待补发，后台每 ${Math.round(PENDING_REPLY_TICK_MS / 1000)} 秒查一次，做完简化发 QQ`);
     note(proactiveCfg.enabled === true
       ? `[主动开口] 已开启（静默 ${proactiveCfg.idleHours} 小时后触发，冷却 ${proactiveCfg.cooldownHours} 小时，每日上限 ${proactiveCfg.maxPerDay} 次，安静时段 ${proactiveCfg.quietStart}–${proactiveCfg.quietEnd}）`
@@ -2330,6 +2723,8 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
     tick,
     handleIncoming,
     dispatchTurn,
+    /** 测试钩子（2026-12-05）：冒烟里不经 start() 直跑 dispatchTurn；线上不调。 */
+    __forceEnabled: () => { setState({ enabled: true }); },
     /** 回复等待上限（2026-12-04）：冒烟/排障读当前生效毫秒数。 */
     effectiveReplyTimeoutMs,
     /** 回复等待上限（2026-12-04）：冒烟用短值直接跑真实轮询路径（线上不调）。 */
@@ -2344,6 +2739,8 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
     sendReply,
     /** 拍板回复出口（2026-12-04）：冒烟/调试直接驱动「要点文字 + 收尾语音」分工发送。 */
     sendDecisionReplyOnce: sendDecisionReply,
+    /** 工作回报纯文字出口（2026-12-05）：派发回报专用，不发语音（冒烟/调试直调；线上由回报器调）。 */
+    sendReportReply,
     /** 主动开口：手动触发一次（API trigger-now 用；忽略时间条件）。 */
     triggerProactiveNow,
     /** 主动开口：状态视图（配置 + 上次检查结果）。 */
@@ -2428,6 +2825,8 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
         replyTimeoutMs: mc.replyTimeoutMs,
         quickReplyMs: mc.quickReplyMs,
         pendingCount: mergeQueue.size(),
+        busyBacklogCount: busyBacklogCountOf(),
+        inboxQueueLength: inboxQueueLengthOf(),
         pendingReplies: readPendingReplies().length,
         proactive: proactive.status(),
         voiceReply: {
@@ -2442,6 +2841,32 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
     pendingCount: () => mergeQueue.size(),
     busyCount: () => busy.size,
     sessionKeys,
+    /* ── 忙时收件队列（2026-12-05 追加需求）：冒烟/排障直接驱动，线上只经 dispatchTurn/tick ── */
+    /** 队列内容快照（只读，按入队顺序）。 */
+    inboxQueueSnapshot: () => {
+      ensureInboxLoaded();
+      return inboxQueue.map((it) => ({ ...it }));
+    },
+    /** 队列总条数。 */
+    inboxQueueLength: () => inboxQueueLengthOf(),
+    /** 某会话排队条数。 */
+    inboxQueueLengthOf,
+    /** 入队（含上限与落盘）。 */
+    enqueueInboxOnce: enqueueInbox,
+    /** 忙时入口：入队 + 立刻回一句（冒烟直接调它验证回执）。 */
+    queueWhileBusyOnce: queueWhileBusy,
+    /** 排空一轮（冒烟用：不等 tick，直接驱动下一条）。 */
+    drainInboxQueueOnce: drainInboxQueue,
+    /** 清理过期条目（冒烟用）。 */
+    pruneInboxOnce: pruneInbox,
+    /** 重置内存镜像（冒烟模拟重启：不清盘，只让下次读取重新从 channels.json 加载）。 */
+    reloadInboxFromDisk: () => {
+      inboxLoaded = false;
+      inboxQueue = [];
+      inboxNoticed.clear();
+      draining.clear();
+      return ensureInboxLoaded().length;
+    },
   };
 }
 
@@ -2471,6 +2896,8 @@ export function bridgeStatusView() {
     replyTimeoutMs: cfg.replyTimeoutMs,
     quickReplyMs: cfg.quickReplyMs,
     pendingCount: 0,
+    busyBacklogCount: 0,
+    inboxQueueLength: readInboxQueue().length,
     pendingReplies: readPendingReplies().length,
   };
 }
@@ -2509,4 +2936,8 @@ export default {
   PENDING_REPLY_MAX_AGE_MS,
   PENDING_REPLY_GIVEUP_NOTICE,
   SIMPLIFY_FALLBACK,
+  INBOX_QUEUE_MAX,
+  INBOX_QUEUE_TOTAL_MAX,
+  INBOX_QUEUE_TTL_MS,
+  INBOX_QUEUE_NOTICE,
 };

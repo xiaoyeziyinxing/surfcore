@@ -38,14 +38,72 @@ const SETTLE_MS = 20 * 1000;
 /** 已完成任务在内存里保留的条数上限（只用于诊断，不参与轮询）。 */
 const DONE_KEEP = 50;
 
-/** 判定「长任务」的关键词。宁可少派，也不要让一句闲聊把对话抢走。 */
-const LONG_TASK_KEYWORDS = [
-  '帮我', '做一下', '写一个', '整理', '研究', '查一下',
-  '实现', '修复', '部署', '批量',
+/* ── 派发判定词表（2026-12-05 收紧：长度不再是条件） ─────────────────────────
+ * 事故：主人 QQ 私聊里一句抱怨（「QQ 回丢会话，你干活时我发的消息没被回应」）去空白后
+ * 超过 40 字，被判成长任务派发出去 —— QQ 那边只收到一份任务总结，他原话的对话回应被吞。
+ * 结论：长 ≠ 任务。必须同时满足「有明确动作指令」并且「不是疑问 / 抱怨 / 陈述」才派。
+ * 拿不准一律不派（宁可自己回一句，也不要把对话吞掉）。 */
+
+/** 疑问 / 征询词：出现即当提问处理，走聊天。 */
+const QUESTION_WORDS = [
+  '怎么', '为什么', '为啥', '是不是', '能不能', '可不可以', '有没有',
+  '多少', '什么', '哪', '吗', '呢',
 ];
 
-/** 正文长度达到这个值（去掉空白后）就当长任务。 */
-const LONG_TASK_MIN_CHARS = 40;
+/** 陈述句标记：主语是「我 + 已经发生的事」，那是反馈/叙述，不是指令。 */
+const STATEMENT_WORDS = [
+  '我刚才', '我刚刚', '我昨天', '我上次', '我之前', '我今早', '我早上',
+  '我今天', '我这会', '我发现', '我看到', '我感觉', '我觉得', '我记得',
+  '我以为', '我发了', '我刚发', '已经发过',
+];
+
+/** 抱怨 / 故障反馈词：症状描述，不是要做的事。 */
+const COMPLAINT_WORDS = [
+  '丢', '没了', '收不到', '没收到', '没有回应', '没回应', '不对', '有问题',
+  '怎么回事', '石沉大海', '被吞', '漏了', '没反应', '不理我', '挂了', '坏了', '失败',
+];
+
+/** 「帮我/替我/给我」后面必须跟这些动词之一，才算指令（光有「帮我」不算）。 */
+const ASK_HEADS = ['帮我', '帮忙', '替我', '给我'];
+
+const ASK_VERBS = [
+  '做', '改', '修', '写', '弄', '搞', '整理', '查', '找', '删', '加', '建',
+  '生成', '装', '跑', '部署', '优化', '清理', '迁移', '接入', '实现', '排查',
+  '看', '统计', '汇总', '分析', '导出', '重写', '补', '换', '测',
+];
+
+/** 不带「帮我」也成立的强指令词（动词 + 对象感）。只收命令式，不收「迁移/优化」这类
+ *  既能当名词又能当动词的词——它们会让「我今天在弄迁移」这种陈述被误判成任务。 */
+const ACTION_WORDS = [
+  '修复', '实现', '部署', '重构', '排查并修', '写一个', '写个', '做个',
+  '改一下', '改下', '加一个', '加个', '重写', '生成一个', '整理成',
+];
+
+/** 正文长度上限：超过当「粘贴的材料」，不派。 */
+const JUDGE_MAX_CHARS = 2000;
+
+/** 「帮我+动词」命中时返回命中的短语；没命中返回空串。 */
+function hitAskVerb(dense) {
+  for (const head of ASK_HEADS) {
+    let from = dense.indexOf(head);
+    while (from >= 0) {
+      const tail = dense.slice(from + head.length, from + head.length + 2);
+      for (const verb of ASK_VERBS) {
+        if (tail.startsWith(verb)) return head + verb;
+      }
+      from = dense.indexOf(head, from + 1);
+    }
+  }
+  return '';
+}
+
+/** 词表里第一个出现的词；都没有返回空串。 */
+function firstHit(dense, words) {
+  for (const word of words) {
+    if (dense.includes(word)) return word;
+  }
+  return '';
+}
 
 /** 会话复用策略（2026-12-04）：绑定里 sessionReuse === 'always-new' 才每次派发都新建；
  *  其余值（含缺省 / 旧配置）一律「优先复用最近会话」。 */
@@ -147,18 +205,60 @@ function shortError(error) {
 }
 
 /**
- * 文本是否算「长任务」：长度够 或 命中任务类关键词。
- * 纯函数，方便单测；surfcore 桥接经 try-dispatch 端点间接用它。
+ * 派发判定（2026-12-05 从严重写）：这条 inbound 到底该不该转成任务？
+ *
+ * 返回 { dispatch, reason, hit }：
+ *   · dispatch —— 只有「明确的工作指令」才 true；
+ *   · reason   —— 中文理由（写日志用，一眼看出为什么派/没派）；
+ *   · hit      —— 命中的词（没有就给空串）。
+ *
+ * 判定顺序（先排除，再确认）：
+ *   1. 空文本 / 超长粘贴 → 不派；
+ *   2. 疑问句（问号结尾或含 怎么/为什么/是不是/能不能/吗…）→ 不派，那是提问；
+ *   3. 抱怨 / 故障反馈（丢/没了/收不到/不对/有问题…）→ 不派，那是反馈；
+ *   4. 纯陈述（我今天/我刚刚/我发现…）→ 不派，那是叙述；
+ *   5. 「帮我 + 动词」或强动作词（修复/实现/部署/重构…）→ 派；
+ *   6. 其余一律不派（拿不准就不派：宁可自己回一句，也别把对话吞掉）。
+ *
+ * 长度不再是条件：长消息不等于任务，短消息带明确指令（帮我修下备份）照样派。
+ * 纯函数，方便单测；QQ 桥接与 try-dispatch 端点都直接用它。
+ */
+export function judgeDispatch(text) {
+  const body = str(text).trim();
+  if (body === '') return { dispatch: false, reason: '空文本', hit: '' };
+  const dense = body.replace(/\s+/g, '');
+  if (dense.length > JUDGE_MAX_CHARS) {
+    return { dispatch: false, reason: '超长（当粘贴材料，不派）', hit: '' };
+  }
+  if (dense.endsWith('？')) return { dispatch: false, reason: '疑问句（问号结尾）', hit: '？' };
+  if (dense.endsWith('?')) return { dispatch: false, reason: '疑问句（问号结尾）', hit: '?' };
+  const question = firstHit(dense, QUESTION_WORDS);
+  if (question !== '') {
+    return { dispatch: false, reason: '疑问/征询词', hit: question };
+  }
+  // 「帮我 + 动词」是最硬的指令信号，先认它；
+  // 然后是陈述句（我今天/我刚刚/我发现…），最后才认宽一些的强动作词。
+  const ask = hitAskVerb(dense);
+  if (ask !== '') return { dispatch: true, reason: '明确指令（请托 + 动词）', hit: ask };
+  const statement = firstHit(dense, STATEMENT_WORDS);
+  if (statement !== '') {
+    return { dispatch: false, reason: '纯陈述（过去发生的事）', hit: statement };
+  }
+  const action = firstHit(dense, ACTION_WORDS);
+  if (action !== '') return { dispatch: true, reason: '明确指令（强动作词）', hit: action };
+  const complaint = firstHit(dense, COMPLAINT_WORDS);
+  if (complaint !== '') {
+    return { dispatch: false, reason: '抱怨/故障反馈', hit: complaint };
+  }
+  return { dispatch: false, reason: '没有明确动作指令', hit: '' };
+}
+
+/**
+ * 兼容旧调用：文本是否算「该派发的任务」。
+ * 语义已由 judgeDispatch 决定（不再是「够长就算」），这里只是布尔壳。
  */
 export function isLongTask(text) {
-  const body = str(text).trim();
-  if (body === '') return false;
-  const dense = body.replace(/\s+/g, '');
-  if (dense.length >= LONG_TASK_MIN_CHARS) return true;
-  for (const keyword of LONG_TASK_KEYWORDS) {
-    if (body.includes(keyword)) return true;
-  }
-  return false;
+  return judgeDispatch(text).dispatch === true;
 }
 
 function newTaskId() {
@@ -845,7 +945,7 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
 
   loadTasks();
 
-  return { ensureSession, dispatch, poll, list, resetBinding, readBinding, readGlobalBinding, isLongTask, globalActive, flushUnreported };
+  return { ensureSession, dispatch, poll, list, resetBinding, readBinding, readGlobalBinding, isLongTask, judgeDispatch, globalActive, flushUnreported };
 }
 
 export default createTaskDispatcher;

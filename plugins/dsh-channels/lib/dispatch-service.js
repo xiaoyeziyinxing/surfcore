@@ -12,7 +12,9 @@
  *      session/list、workspace/create、workspace/rename 六类宿主调用。
  *   3. 创建 task-dispatch 引擎实例，启动 60 秒 poll 循环；任务完成时经 onReport 回报——
  *      先探 surfcore /dispatch-report（成功就不重复发），405/失败就由 dsh-channels
- *      自己用 QQ 桥 OneBot 直发主人 QQ（summary 经 simplifyForQQ 压成短句）。
+ *      自己用 QQ 桥 OneBot 直发主人 QQ。2026-12-05 起：回报先过 humanizeReport 口语化
+ *      （滤掉路径/文件名/驼峰字段名/命令，只留大白话 1~3 句），且一律发文字不走语音
+ *      （sendReportReply 纯文字出口）——TTS 念技术串像读代码，主人明确要求改。
  *      任务表 reported 标记 + 内存 Set 双重去重；启动时扫未完成回报补发。
  *   4. tryDispatch：给 surfcore 桥接的判定入口（开关 → isLongTask → dispatch 全链）。
  *
@@ -873,8 +875,15 @@ export async function createDispatchService(log, opts) {
       return { dispatched: false, reason: 'binding-error' };
     }
     if (binding.dispatchEnabled !== true) return { dispatched: false, reason: 'disabled' };
-    const { isLongTask } = await import('./task-dispatch.js');
-    if (!isLongTask(body)) return { dispatched: false, reason: 'short-task' };
+    const { judgeDispatch } = await import('./task-dispatch.js');
+    // 2026-12-05 从严重写：判定理由要能一眼看出「为什么没派」。
+    const verdict = judgeDispatch(body);
+    if (verdict.dispatch !== true) {
+      const why = verdict.hit === '' ? verdict.reason : `${verdict.reason}（命中：${verdict.hit}）`;
+      log(`[派发] ${channel} 不派发：${why} → 走正常聊天`);
+      return { dispatched: false, reason: 'short-task', detail: why };
+    }
+    log(`[派发] ${channel} 判为工作指令：${verdict.reason}（命中：${verdict.hit}）`);
     try {
       const result = await dispatcher.dispatch({ channel, task: body, meta: { source: 'channel' } });
       if (result.ok) {
@@ -953,24 +962,149 @@ async function defaultBridgeFactory() {
   return mod.getQqBridge;
 }
 
-/** 默认简化器（同上，动态 import 拿 simplifyForQQ，复用而不复制粘贴）。 */
-async function defaultSimplifyFactory() {
-  const mod = await import('./qq-bridge.js');
-  return mod.simplifyForQQ;
+/* ── 工作回报口语化（2026-12-05）：回报先滤成大白话再出门，技术串绝不念出去 ── */
+
+/** 口语化兜底句：整段技术串滤不出人话时只发这一句（刻意不与 qq-bridge 的 SIMPLIFY_FALLBACK 共用文案）。 */
+export const HUMANIZE_FALLBACK = '弄好了，细节在 DSH 里';
+
+/** 清洗链：整段抹掉技术串（代码块/网址/盘符路径/文件名/驼峰与下划线标识符/命令与旗标/长混合编号/JSON 碎片/代码符号/emoji）。 */
+const REPORT_STRIP_PATTERNS = [
+  /```[\s\S]*?```/g,
+  /`[^`]*`/g,
+  /\bhttps?:\/\/\S+/gi,
+  /\b[A-Za-z]:\\[^\s，。；！？、）)'"’“]*/g,
+  /\b[A-Za-z]:\/[^\s，。；！？、）)'"’“]*/g,
+  /(?:^|[\s，。；！？、：（(])\/(?:[\w.\-]+\/)+[\w.\-]*/g,
+  /(?:^|[\s，。；！？、：（(])~[\\/][^\s，。；！？、）)'"’“]*/g,
+  /\b[\w\-]+\.(?:js|mjs|cjs|ts|tsx|jsx|json|md|txt|log|bat|cmd|ps1|sh|py|yaml|yml|toml|html|css|xml|exe|dll|zip|mp3|mp4|wav|silk|png|jpe?g|gif)\b/gi,
+  /\b[a-z]+(?:[A-Z][a-z0-9]+)+\b/g,
+  /\b[a-z]+(?:_[a-z0-9]+)+\b/g,
+  /\b[A-Z]{2,}(?:_[A-Z0-9]+)+\b/g,
+  /\b[a-z][a-z0-9]*(?:[-_.][a-z0-9]+)+\b/gi,
+  /\b(?:node|npm|npx|pnpm|git|winget|python|pip|curl|powershell|pwsh|ffmpeg)\b(?:\s+(?:--?[\w][\w-]*|[\w./\-]+))*?(?=\s|[，。；！？、：（）()'"’“]|$)/gi,
+  /(?:--|-)[a-z][\w\-]*/gi,
+  /\b(?:api|https?|json|xml|sql|url|uri|token|secret|cookie|password|apikey|cli|sdk|tts|asr)\b/gi,
+  /\b(?:test|tests|smoke|check|pass|passed|fail|failed|error|bug|fix|lint|build|run|task|todo|commit|push|pull|merge|branch|deploy|restart|reboot|script|config|setup|install|update|upgrade|download|upload|import|export|worker|server|client|service|plugin|module|package|endpoint|socket|queue|cache|session|dispatch)\b/gi,
+  /\b\d+(?:\.\d+)+(?:[-.](?:rc|beta|alpha)\.?\d*)?\b/gi,
+  /\b(?=[\w\-]*\d)(?=[\w\-]*[A-Za-z])[\w\-]{8,}\b/g,
+  /\{[^{}]*\}/g,
+  /\[[^\[\]]*\]/g,
+  /\\+/g,
+  /-{2,}/g,
+  /[{}[\]<>|=~^*#]+/g,
+  /[\u{1F300}-\u{1FAFF}\u{2700}-\u{27BF}\u{FE0F}]/gu,
+];
+
+/** 出门闸门：命中任一条就视为「还带技术串」（回报不得带这些出门）。 */
+const REPORT_RESIDUE_PATTERNS = [
+  /```/,
+  /`[^`]+`/,
+  /\bhttps?:\/\/\S+/i,
+  /[A-Za-z]:[\\/]/,
+  /(?:^|[\s，。；！？、：（(])\/[\w.\-]+(?:\/[\w.\-]+)+/,
+  /(?:^|[\s，。；！？、：（(])~[\\/]/,
+  /\b[\w\-]+\.(?:js|mjs|cjs|ts|tsx|jsx|json|md|txt|log|bat|cmd|ps1|sh|py|yaml|yml|toml|html|css|xml|exe|dll|zip|mp3|mp4|wav|silk|png|jpe?g|gif)\b/i,
+  /\b[a-z]+(?:[A-Z][a-z0-9]+)+\b/,
+  /\b[a-z]+(?:_[a-z0-9]+)+\b/,
+  /\b[A-Z]{2,}(?:_[A-Z0-9]+)+\b/,
+  /\b[a-z][a-z0-9]*(?:[-_.][a-z0-9]+)+\b/i,
+  /\b(?:node|npm|npx|pnpm|git|winget|python|pip|curl|powershell|pwsh|ffmpeg)\b/i,
+  /\b(?:api|https?|json|xml|sql|url|uri|token|secret|cookie|password|apikey|cli|sdk|tts|asr)\b/i,
+  /\b(?:test|tests|smoke|check|pass|passed|fail|failed|error|bug|fix|lint|build|run|task|todo|commit|push|pull|merge|branch|deploy|restart|reboot|script|config|setup|install|update|upgrade|download|upload|import|export|worker|server|client|service|plugin|module|package|endpoint|socket|queue|cache|session|dispatch)\b/i,
+  /(?:--|-)[a-z]{2,}/i,
+  /--/,
+  /\b\d+(?:\.\d+)+/,
+  /\b(?=[\w\-]*\d)(?=[\w\-]*[A-Za-z])[\w\-]{8,}\b/,
+  /\\/,
+  /[{}[\]<>|=~^*#]+/,
+];
+
+/** 数一句里的汉字个数（回报句子里汉字太少说明滤剩的不是人话）。 */
+function cjkCount(s) {
+  const hits = s.match(/[\u4e00-\u9fa5]/g);
+  return hits === null ? 0 : hits.length;
+}
+
+/** 检查一段文本是否还带技术残留（humanizeReport 的出门闸门；冒烟也直测它）。 */
+export function reportResidueHit(text) {
+  const body = String(text === undefined ? '' : text);
+  for (const re of REPORT_RESIDUE_PATTERNS) {
+    if (re.test(body) === true) return true;
+  }
+  return false;
 }
 
 /**
- * 派发完成回报器（2026-12-04 根治：绕开 surfcore 坏端点）。
+ * 工作回报口语化（2026-12-05）：把 DSH 任务摘要改写成能念出口的大白话短句。
+ *   · 保留：做了什么、结果如何、有没有遗留问题（纯本地处理，不造事实）；
+ *   · 抹掉：代码块/网址/盘符路径/文件名/驼峰与下划线标识符/命令与旗标/长混合编号/
+ *     JSON 碎片/代码符号/emoji；
+ *   · 产出：最多 3 句（取靠后的总结句），每句 ≤40 字，汉字 <3 的碎句丢弃；
+ *   · 兜底：滤不出人话、或滤完仍带技术残留 → 只发 HUMANIZE_FALLBACK 一句。
+ * 纯函数：只做字符串处理，不动配置、不碰网络、不发消息。
+ */
+export function humanizeReport(raw) {
+  let body = String(raw === undefined ? '' : raw).trim();
+  if (body === '') return [HUMANIZE_FALLBACK];
+  // ① 整行丢弃 JSON / 工具调用碎片。
+  body = body.split('\n').filter((line) => {
+    const t = line.trim();
+    if (/^\{.*\}$/.test(t) === true) return false;
+    if (/^\[.*\]$/.test(t) === true) return false;
+    if (/^(assistant|tool|system)\s+(to|called|with|=)/i.test(t) === true) return false;
+    return true;
+  }).join('\n');
+  // ② 逐条抹技术串。
+  for (const re of REPORT_STRIP_PATTERNS) {
+    body = body.replace(re, ' ');
+  }
+  // ③ 收拾滤剩的连接词残渣与多余空白（中文之间不留空格）。
+  body = body.replace(/\s+(?:和|与|及)\s+/g, '，');
+  body = body.replace(/(?:，|、)\s*(?:，|、)+/g, '，');
+  body = body.replace(/（\s*）|\(\s*\)/g, '');
+  body = body.replace(/(?<=[\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])/g, '');
+  body = body.replace(/\s{2,}/g, ' ');
+  // ④ 切句：去编号行头、去碎句，留汉字 ≥3 的句子，每句压到 ≤40 字。
+  const sentences = body.split(/(?<=[。！？!?；;\n])/);
+  const kept = [];
+  for (const piece of sentences) {
+    let s = piece.replace(/^\s*(?:\d+[.、)]|[①②③④⑤⑥⑦⑧⑨⑩]|[一二三四五六七八九十]+[、，.])\s*/, '');
+    s = s.replace(/^[\s，,、。；：:!！?？]+/, '').replace(/[\s，,、：:;；…]+$/, '').trim();
+    if (s === '') continue;
+    if (cjkCount(s) < 3) continue;
+    if (s.length > 40) {
+      const head = s.slice(0, 40);
+      let cut = 40;
+      const lastPunct = Math.max(head.lastIndexOf('，'), head.lastIndexOf('。'), head.lastIndexOf('？'), head.lastIndexOf('！'), head.lastIndexOf('；'));
+      if (lastPunct >= 10) cut = lastPunct + 1;
+      s = s.slice(0, cut).trim();
+    }
+    if (s === '') continue;
+    if (cjkCount(s) < 3) continue;
+    kept.push(s);
+  }
+  // ⑤ 滤不出人话 → 兜底；滤完仍带技术串 → 也兜底（宁可说少，不念代码）。
+  if (kept.length === 0) return [HUMANIZE_FALLBACK];
+  const chosen = kept.slice(-3);
+  if (reportResidueHit(chosen.join(' ')) === true) return [HUMANIZE_FALLBACK];
+  return chosen;
+}
+
+/**
+ * 派发完成回报器（2026-12-04 根治：绕开 surfcore 坏端点；2026-12-05 口语化 + 纯文字）。
  *
  * 链路：
- *   1. 可选探针——POST surfcore /dispatch-report。成功（ok:true）说明 surfcore 已投递 QQ，
- *      直接返回，**不再自己发**，避免重复打扰；405/没加载/网络错一律视为失败。
- *   2. 根治路径——dsh-channels 自己用 QQ 桥 OneBot 直发主人。
- *      summary 先经 simplifyForQQ 压成 1~3 条 ≤40 字短句（无 Markdown/代码块/JSON 碎片），
- *      空结果兜底一句；逐条 sendReply 到 owner.qq。
+ *   0. 口语化——summary 先过 humanizeReport：滤掉路径/文件名/字段名/命令，只留
+ *      1~3 句能念出口的大白话（滤不出人话给 HUMANIZE_FALLBACK 兜底）。
+ *   1. 可选探针——POST surfcore /dispatch-report（带口语化后的 summary）。成功（ok:true）
+ *      说明 surfcore 已投递 QQ（那边本来就走文字），直接返回，**不再自己发**，避免重复打扰；
+ *      405/没加载/网络错一律视为失败。
+ *   2. 根治路径——dsh-channels 自己用 QQ 桥 OneBot 直发主人，走 sendReportReply
+ *      **纯文字出口**：回报不发语音（语音念技术串=念代码，主人 2026-12-05 明确要求）；
+ *      聊天/主动开口的 sendReply 语音优先行为不变。
  *
  * 所有外部依赖可注入（冒烟纯内存 mock，不碰真实端口/凭据）：
- *   readCfg / discover / fetchImpl / bridgeFactory / simplifyFactory / log
+ *   readCfg / discover / fetchImpl / bridgeFactory / log
  * 本文件不使用 && / || / ??（仓库铁律），全部 if 分支或三元。
  */
 export function createDispatchReporter(deps) {
@@ -979,7 +1113,6 @@ export function createDispatchReporter(deps) {
   const discover = typeof d.discover === 'function' ? d.discover : discoverDshBaseUrl;
   const doFetch = typeof d.fetchImpl === 'function' ? d.fetchImpl : fetch;
   const bridgeFactory = typeof d.bridgeFactory === 'function' ? d.bridgeFactory : defaultBridgeFactory;
-  const simplifyFactory = typeof d.simplifyFactory === 'function' ? d.simplifyFactory : defaultSimplifyFactory;
   const note = (msg) => {
     try { d.log(msg); } catch { /* 日志失败不影响回报 */ }
   };
@@ -1019,8 +1152,8 @@ export function createDispatchReporter(deps) {
     }
   }
 
-  /** 路径 2：dsh-channels 自己发 QQ（根治）。 */
-  async function sendViaQQ(report) {
+  /** 路径 2：dsh-channels 自己发 QQ（根治；2026-12-05 起回报只发文字，不走语音）。 */
+  async function sendViaQQ(report, chunks) {
     const taskId = String(report.taskId === undefined ? '' : report.taskId);
     const channel = String(report.channel === undefined ? '' : report.channel);
     try {
@@ -1030,19 +1163,22 @@ export function createDispatchReporter(deps) {
         note(`[派发] 直发 QQ 失败（${taskId}）：channels.json 没配主人 QQ`);
         return { ok: false, reason: 'no-owner' };
       }
-      const simplify = await simplifyFactory();
-      const rawSummary = String(report.summary === undefined ? '' : report.summary).trim();
-      // 空结果用派发专用兜底句（不碰 qq-bridge 的待补发兜底文案）；非空复用 simplifyForQQ。
-      const chunks = rawSummary === '' ? ['弄好了，细节在 DSH 里'] : simplify(rawSummary);
       const getBridge = await bridgeFactory();
       const bridge = getBridge(d.log);
       let sentAny = false;
-      for (const chunk of chunks) {
-        const sent = await bridge.sendReply('private', owner, chunk);
+      if (typeof bridge.sendReportReply === 'function') {
+        // 回报专用出口：纯文字分条，绝不进语音优先（语音念路径/字段名=念代码）。
+        const sent = await bridge.sendReportReply('private', owner, chunks);
         if (sent === true) sentAny = true;
+      } else {
+        // 兼容旧桥/mock（没有纯文字出口就逐条 sendReply；回报文本已口语化，无技术串可念）。
+        for (const chunk of chunks) {
+          const sent = await bridge.sendReply('private', owner, chunk);
+          if (sent === true) sentAny = true;
+        }
       }
       if (sentAny === true) {
-        note(`[派发] 已直发 QQ 回报（${taskId} / ${channel} / 主人QQ），共 ${chunks.length} 条`);
+        note(`[派发] 已直发 QQ 回报（${taskId} / ${channel} / 主人QQ），纯文字 ${chunks.length} 条`);
         return { ok: true, via: 'qq-bridge', chunks };
       }
       note(`[派发] 直发 QQ 回报失败（${taskId}）：OneBot 没发出任何一条`);
@@ -1054,9 +1190,12 @@ export function createDispatchReporter(deps) {
   }
 
   return async function reportToSurfcore(report) {
-    const viaSurfcore = await postSurfcore(report);
-    if (viaSurfcore.ok === true) return { ok: true, via: 'surfcore' };
-    const sent = await sendViaQQ(report);
+    // 口语化先行：两条路径共用同一套大白话短句；探针带口语化 summary，自发按句分条。
+    const chunks = humanizeReport(report.summary);
+    const probeReport = Object.assign({}, report, { summary: chunks.join('') });
+    const viaSurfcore = await postSurfcore(probeReport);
+    if (viaSurfcore.ok === true) return { ok: true, via: 'surfcore', chunks };
+    const sent = await sendViaQQ(report, chunks);
     if (sent.ok === true) sent.viaSurfcoreReason = viaSurfcore.reason;
     return sent;
   };
@@ -1071,4 +1210,4 @@ function reportToSurfcore(report, log) {
   return defaultReporter(report);
 }
 
-export default { getDispatchService, discoverDshBaseUrl, unwrap, normalizeBindings, createDispatchReporter, dispatchReportTarget };
+export default { getDispatchService, discoverDshBaseUrl, unwrap, normalizeBindings, createDispatchReporter, dispatchReportTarget, humanizeReport, reportResidueHit, HUMANIZE_FALLBACK };

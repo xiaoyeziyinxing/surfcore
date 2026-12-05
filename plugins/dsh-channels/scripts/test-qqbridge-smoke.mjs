@@ -115,7 +115,7 @@ fs.writeFileSync(SURF_CONFIG_TMP, `${JSON.stringify({
 /* ── 动态 import（env 已定型）────────────────────────────────────────────── */
 
 const modUrl = (rel) => pathToFileURL(path.join(PLUGIN_ROOT, rel)).href;
-const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, normalizeQuickReply, simplifyForQQ, detectDecisionReply, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS, DSH_HTTP_TIMEOUT_MS, QUICK_REPLY_MS, QUICK_REPLY_MIN_MS, QUICK_REPLY_MAX_MS, PENDING_REPLY_MAX, PENDING_REPLY_MAX_AGE_MS, PENDING_REPLY_GIVEUP_NOTICE, SIMPLIFY_FALLBACK } = await import(modUrl('lib/qq-bridge.js'));
+const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, normalizeQuickReply, simplifyForQQ, detectDecisionReply, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS, DSH_HTTP_TIMEOUT_MS, QUICK_REPLY_MS, QUICK_REPLY_MIN_MS, QUICK_REPLY_MAX_MS, PENDING_REPLY_MAX, PENDING_REPLY_MAX_AGE_MS, PENDING_REPLY_GIVEUP_NOTICE, SIMPLIFY_FALLBACK, INBOX_QUEUE_MAX, INBOX_QUEUE_TTL_MS, INBOX_QUEUE_NOTICE } = await import(modUrl('lib/qq-bridge.js'));
 const { createChannelsApiHandler } = await import(modUrl('lib/client-api.js'));
 const { maskSecret } = await import(modUrl('lib/store.js'));
 
@@ -783,6 +783,357 @@ check('拍板识别：tick 命中走 sendDecisionReply', qqBridgeSrc.includes('c
 check('拍板识别：收尾复用 trySendVoiceReply 通道', qqBridgeSrc.includes('voice = await trySendVoiceReply(kind, targetId, tail);') === true, '语音复用接线');
 check('拍板识别：语音失败降级为文字', qqBridgeSrc.includes('已降级为文字') === true, '失败可见');
 check('拍板识别：新行无 &&/||/?? 增量', qqOps.length === 0, `operators=${qqOps.join(',')}`);
+
+/* ── 派发闸门收紧（2026-12-05）：主人私聊默认不派发 + 判定可观测 ───────────── */
+
+const { judgeDispatch } = await import(modUrl('lib/task-dispatch.js'));
+check('派发判定：qq-bridge 走 judgeDispatch（不再只按长度）', qqBridgeSrc.includes('const verdict = judgeDispatch(incoming);') === true, '接线');
+check('派发判定：主人私聊不派发时写日志理由', qqBridgeSrc.includes('主人私聊不派发（${why}）') === true, '日志可观测');
+check('派发判定：不派发时也写日志理由', qqBridgeSrc.includes('不派发（${why}），按聊天回应') === true, '日志可观测');
+check('派发判定：主人私聊靠 cfg.owner 判定', qqBridgeSrc.includes('if (ownerKey === ownerId) isOwnerPrivate = true;') === true, '身份判定');
+const qComplaint = judgeDispatch('紫轩QQ这边回丢会话，你刚刚在干活的时候，我发了条消息，我看到dsh上有回复，但是QQ这边只收到了你做任务的回应，没有我刚刚发出去的消息的回应');
+check('派发判定：抱怨类长消息不派发', qComplaint.dispatch === false, `reason=${qComplaint.reason}`);
+const qOrder = judgeDispatch('帮我修下备份');
+check('派发判定：短指令照样派发（长度不是条件）', qOrder.dispatch === true, `hit=${qOrder.hit}`);
+const qAsk = judgeDispatch('这个备份怎么弄？');
+check('派发判定：疑问句不派发', qAsk.dispatch === false, `reason=${qAsk.reason}`);
+const qState = judgeDispatch('我今天上午一直在弄那个迁移的事，弄了好久');
+check('派发判定：纯陈述不派发', qState.dispatch === false, `reason=${qState.reason}`);
+const qEmpty = judgeDispatch('');
+check('派发判定：空文本不派发且有理由', qEmpty.dispatch === false ? qEmpty.reason !== '' : false, `reason=${qEmpty.reason}`);
+
+/* ── 派发即回话（2026-12-05 主人拍板）：先过一遍 → 派活是附带 → 必回一句 ─────
+ *   ① 明确工作指令 → 派发 + 聊天里回一句「派下去了」（两条都要有）；
+ *   ② 派了但聊天没拿到回复 → 回执已先行，仍登记待补发（不重复补）；
+ *   ③ 抱怨/提问 → 不派发，但必须有聊天回复（任何输入都不能无回复）；
+ *   ④ 静态断言：不存在「派发后跳过聊天回复」的分支。
+ * ------------------------------------------------------------------------- */
+
+/** 文本段抓取器：把 OneBot send 请求里的 text 段收进数组（回执/聊天回复共用形状）。 */
+function makeTextCapture(sink) {
+  return async (url, opts) => {
+    try {
+      const body = JSON.parse(String(opts.body === undefined ? '' : opts.body));
+      const segments = Array.isArray(body.message) ? body.message : [];
+      for (const seg of segments) {
+        if (seg.type === 'text') sink.push(String(seg.data.text));
+      }
+    } catch (error) {
+      sink.push('PARSE_ERROR');
+    }
+    return { ok: true, status: 200, json: async () => ({ status: 'ok', retcode: 0 }) };
+  };
+}
+
+{
+  const sent = [];
+  const dispatchCalls = [];
+  const staleRecord = { event: { type: 'assistant/message', seq: 10, data: { message: { content: [{ type: 'text', text: '上一轮的旧回复' }] } } } };
+  const freshRecord = { event: { type: 'assistant/message', seq: 21, data: { message: { content: [{ type: 'text', text: '好嘞，先看了再回你。' }] } } } };
+  let waitCalls = 0;
+  const rt = createQqBridgeRuntime({
+    log: () => {},
+    fetchImpl: makeTextCapture(sent),
+    readWaitValueImpl: async () => {
+      waitCalls += 1;
+      if (waitCalls === 1) return { running: false, reason: 'idle', output: { records: [staleRecord] } };
+      return { running: false, reason: 'idle', output: { records: [freshRecord] } };
+    },
+    pollStepMs: 1,
+    dispatchImpl: () => ({
+      dispatcher: { list: () => ({ running: [] }) },
+      tryDispatch: async (channel, text) => {
+        dispatchCalls.push({ channel, text });
+        return { dispatched: true, taskId: 'dt-smoke-ack' };
+      },
+    }),
+    dshImpl: () => ({
+      callUnary: async (method) => {
+        if (method === 'session/list') throw new Error('冒烟：跳过清单，走新建');
+        if (method === 'session/create') return { rpcId: 'x', result: { ok: true, value: { sessionId: 'sess-smoke-ack' } } };
+        if (method === 'session/prompt') return { rpcId: 'x', result: { ok: true, value: { accepted: true } } };
+        throw new Error(`冒烟未实现的 method：${method}`);
+      },
+    }),
+  });
+  rt.__forceEnabled();
+  const turn = await rt.dispatchTurn({ key: 'private:10001', kind: 'private', targetId: '10001', text: '帮我导出上个月的账单' });
+  check('派发即回话：明确指令真的派出去', turn.dispatched === true ? turn.taskId === 'dt-smoke-ack' : false, JSON.stringify({ dispatched: turn.dispatched, taskId: turn.taskId }));
+  check('派发即回话：tryDispatch 恰好一次且收原话', dispatchCalls.length === 1 ? (dispatchCalls[0].channel === 'qq' ? dispatchCalls[0].text.includes('帮我导出上个月的账单') : false) : false, `次数=${dispatchCalls.length}`);
+  check('派发即回话：先回「派下去了」回执', sent.length >= 1 ? sent[0].includes('派下去了') : false, JSON.stringify(sent));
+  check('派发即回话：聊天回复随后照常发出', sent.length >= 2 ? sent[1].includes('好嘞') : false, JSON.stringify(sent));
+  check('派发即回话：消息已进聊天上下文（prompt 投过）', waitCalls >= 2, `wait 调用=${waitCalls}`);
+  rt.stop();
+}
+
+{
+  // ② 派了但快速窗口没拿到聊天回复：回执已先行，待补发照旧登记，不重复补。
+  const sent = [];
+  const rt = createQqBridgeRuntime({
+    log: () => {},
+    fetchImpl: makeTextCapture(sent),
+    readWaitValueImpl: async () => ({ running: true, reason: 'timeout', output: { records: [] } }),
+    pollStepMs: 1,
+    dispatchImpl: () => ({
+      dispatcher: { list: () => ({ running: [] }) },
+      tryDispatch: async () => ({ dispatched: true, taskId: 'dt-smoke-slow' }),
+    }),
+    dshImpl: () => ({
+      callUnary: async (method) => {
+        if (method === 'session/list') throw new Error('冒烟：跳过清单，走新建');
+        if (method === 'session/create') return { rpcId: 'x', result: { ok: true, value: { sessionId: 'sess-smoke-slow' } } };
+        if (method === 'session/prompt') return { rpcId: 'x', result: { ok: true, value: { accepted: true } } };
+        throw new Error(`冒烟未实现的 method：${method}`);
+      },
+    }),
+  });
+  rt.__forceEnabled();
+  writeChannelsJson({ qqBridge: { ...readChannelsJson().qqBridge, quickReplyMs: 5000 } });
+  const turn = await rt.dispatchTurn({ key: 'private:10001', kind: 'private', targetId: '10001', text: '帮我修一下语音桥的过期逻辑' });
+  check('派发即回话：聊天超时也算已派发', turn.dispatched === true, JSON.stringify({ dispatched: turn.dispatched, waitState: turn.waitState }));
+  const ackCount = sent.filter((t) => t.includes('派下去了')).length;
+  check('派发即回话：回执恰好一条（不重复轰炸）', ackCount === 1, `回执条数=${ackCount}`);
+  check('派发即回话：超窗待补发仍登记', turn.pending === true, `pending=${turn.pending}`);
+  rt.stop();
+}
+
+{
+  // ③ 抱怨/提问 → 不派发，但必须有聊天回复。
+  const sent = [];
+  const dispatchCalls = [];
+  const staleRecord = { event: { type: 'assistant/message', seq: 5, data: { message: { content: [{ type: 'text', text: '旧' }] } } } };
+  const freshRecord = { event: { type: 'assistant/message', seq: 31, data: { message: { content: [{ type: 'text', text: '没丢啦，我看了下都在。' }] } } } };
+  let waitCalls = 0;
+  const rt = createQqBridgeRuntime({
+    log: () => {},
+    fetchImpl: makeTextCapture(sent),
+    readWaitValueImpl: async () => {
+      waitCalls += 1;
+      if (waitCalls === 1) return { running: false, reason: 'idle', output: { records: [staleRecord] } };
+      return { running: false, reason: 'idle', output: { records: [freshRecord] } };
+    },
+    pollStepMs: 1,
+    dispatchImpl: () => ({
+      dispatcher: { list: () => ({ running: [] }) },
+      tryDispatch: async (channel, text) => {
+        dispatchCalls.push(text);
+        return { dispatched: true, taskId: 'dt-should-not-happen' };
+      },
+    }),
+    dshImpl: () => ({
+      callUnary: async (method) => {
+        if (method === 'session/list') throw new Error('冒烟：跳过清单，走新建');
+        if (method === 'session/create') return { rpcId: 'x', result: { ok: true, value: { sessionId: 'sess-smoke-ask' } } };
+        if (method === 'session/prompt') return { rpcId: 'x', result: { ok: true, value: { accepted: true } } };
+        throw new Error(`冒烟未实现的 method：${method}`);
+      },
+    }),
+  });
+  rt.__forceEnabled();
+  const askTurn = await rt.dispatchTurn({ key: 'private:10001', kind: 'private', targetId: '10001', text: '这个备份到底怎么弄？我昨天发的那条你怎么没回' });
+  check('派发即回话：抱怨提问不派发', dispatchCalls.length === 0, `tryDispatch 调用=${dispatchCalls.length}`);
+  check('派发即回话：抱怨提问仍有聊天回复', sent.length >= 1 ? sent[0].includes('没丢啦') : false, JSON.stringify(sent));
+  check('派发即回话：提问不误报已派发', askTurn.dispatched === false, `dispatched=${askTurn.dispatched}`);
+  rt.stop();
+}
+
+// ④ 静态断言：不存在「派发后跳过聊天回复」的分支。
+check('派发即回话：静态——不存在本轮不走聊天路径', qqBridgeSrc.includes('本轮不走聊天') === false, 'return 路径已删');
+check('派发即回话：静态——派发后仍走聊天并回一句', qqBridgeSrc.includes('仍走聊天并回一句') === true, '接线');
+check('派发即回话：静态——派发回执先行的 sendReply 接线', qqBridgeSrc.includes('await sendReply(kind, targetId, DISPATCH_ACK)') === true, 'DISPATCH_ACK');
+check('派发即回话：静态——派发判定失败不拦截聊天', qqBridgeSrc.includes('派发判定失败（忽略，继续聊天）') === true, '兜底');
+
+/* ── 忙时收件队列（2026-12-05 追加需求）：忙时排队、保序、不丢、落盘恢复 ────── */
+
+// ⑤ 队列基础：入队保序 + 上限 30（超限丢最旧）+ 落盘可恢复（模拟重启）。
+{
+  writeChannelsJson({ bridgeInboxQueue: [] });
+  const rt = createQqBridgeRuntime({ log: () => {}, pollStepMs: 1 });
+  for (let i = 1; i <= 3; i += 1) {
+    await rt.enqueueInboxOnce({ key: 'private:10001', kind: 'private', targetId: '10001', text: `排队第${i}条` });
+  }
+  const snap = rt.inboxQueueSnapshot();
+  check('忙时队列：3 条按入队顺序排', snap.length === 3, `条数=${snap.length}`);
+  check('忙时队列：顺序正确（第1条在最前）', snap.length === 3 ? (snap[0].text === '排队第1条' ? (snap[2].text === '排队第3条' ? true : false) : false) : false, snap.map((s) => s.text).join('｜'));
+  // 上限：一个 key 塞 32 条，只留最新 30 条（丢最旧的 2 条）。
+  for (let i = 4; i <= 32; i += 1) {
+    await rt.enqueueInboxOnce({ key: 'private:10001', kind: 'private', targetId: '10001', text: `排队第${i}条` });
+  }
+  const after = rt.inboxQueueSnapshot().filter((s) => s.key === 'private:10001');
+  check('忙时队列：上限 30（超限丢最旧）', after.length === INBOX_QUEUE_MAX, `条数=${after.length}`);
+  check('忙时队列：丢的是最旧（第1条已不在）', after.length === 30 ? (after[0].text === '排队第3条' ? (after[29].text === '排队第32条' ? true : false) : false) : false, `首条=${after.length > 0 ? after[0].text : ''}`);
+  // 落盘：模拟重启——新运行时从 channels.json 恢复。
+  const rt2 = createQqBridgeRuntime({ log: () => {}, pollStepMs: 1 });
+  const restored = rt2.inboxQueueSnapshot();
+  check('忙时队列：重启后从落盘恢复（仍 30 条保序）', restored.length === 30, `恢复条数=${restored.length}`);
+  check('忙时队列：恢复后顺序不变', restored.length === 30 ? (restored[0].text === '排队第3条' ? true : false) : false, `首条=${restored.length > 0 ? restored[0].text : ''}`);
+  rt2.stop();
+  rt.stop();
+  writeChannelsJson({ bridgeInboxQueue: [] });
+}
+
+// ⑥ 忙时入口：dispatchTurn 在忙时收到消息 → 入队 + 立刻回一句；会话空闲后逐条、保序处理。
+{
+  writeChannelsJson({ bridgeInboxQueue: [] });
+  const sent = [];
+  const promptReplies = {
+    '第一轮先跑起来': '好的第一轮说完了。',
+    '忙时插话一': '回你第一条。',
+    '忙时插话二': '回你第二条。',
+    '忙时插话三': '回你第三条。',
+  };
+  // 收到 prompt 才把对应回复吐给 pollReply：基线/空闲检查读不到回复（走空 records），
+  // 投完 prompt 的第一次轮询立刻拿到本条回复（seq 过滤基线为 -1 也能命中）。
+  let lastPromptText = '';
+  let pollSeqCounter = 100;
+  const rt = createQqBridgeRuntime({
+    log: () => {},
+    fetchImpl: makeTextCapture(sent),
+    readWaitValueImpl: async () => {
+      if (lastPromptText !== '') {
+        const text = promptReplies[lastPromptText] === undefined ? '默认回复' : promptReplies[lastPromptText];
+        lastPromptText = '';
+        pollSeqCounter += 1;
+        return { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: pollSeqCounter, data: { message: { content: [{ type: 'text', text }] } } } }] } };
+      }
+      // 基线/空闲检查：给一条旧回复（seq 5），让轮次走 seq 过滤路径
+      //（空 records 会让 baselineSeq=-1，pollReply 落回 20 秒安定窗，用例就假超时了）。
+      return { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 5, data: { message: { content: [{ type: 'text', text: '上一轮的旧回复' }] } } } }] } };
+    },
+    pollStepMs: 1,
+    dshImpl: () => ({
+      callUnary: async (method, body) => {
+        if (method === 'session/list') throw new Error('冒烟：跳过清单');
+        if (method === 'session/create') return { rpcId: 'x', result: { ok: true, value: { sessionId: 'sess-inbox' } } };
+        if (method === 'session/prompt') {
+          const content = isPlainBody(body) === true ? body.content : null;
+          const first = Array.isArray(content) ? content[0] : null;
+          lastPromptText = first !== null ? String(first.text === undefined ? '' : first.text) : '';
+          return { rpcId: 'x', result: { ok: true, value: { accepted: true } } };
+        }
+        throw new Error(`冒烟未实现：${method}`);
+      },
+    }),
+  });
+  rt.__forceEnabled();
+  // 第一轮占住 busy（用真实 dispatchTurn），趁它没结束连发 3 条。
+  const turnPromise = rt.dispatchTurn({ key: 'private:10001', kind: 'private', targetId: '10001', text: '第一轮先跑起来' });
+  await new Promise((r) => setTimeout(r, 30));
+  const busyRes1 = await rt.dispatchTurn({ key: 'private:10001', kind: 'private', targetId: '10001', text: '忙时插话一' });
+  const busyRes2 = await rt.dispatchTurn({ key: 'private:10001', kind: 'private', targetId: '10001', text: '忙时插话二' });
+  const busyRes3 = await rt.dispatchTurn({ key: 'private:10001', kind: 'private', targetId: '10001', text: '忙时插话三' });
+  const allQueued = busyRes1.queued === true ? (busyRes2.queued === true ? busyRes3.queued === true : false) : false;
+  check('忙时队列：忙时 3 条全部入队（返回 queued）', allQueued, JSON.stringify({ q1: busyRes1.queued, q2: busyRes2.queued, q3: busyRes3.queued }));
+  check('忙时队列：忙时不走合并窗口', busyRes1.reason === 'busy-queued', `reason=${busyRes1.reason}`);
+  await turnPromise;
+  // 第一轮结束后 finally 自动逐条拉队列；最多等 5 秒到队列清空。
+  for (let i = 0; i < 200; i += 1) {
+    if (rt.inboxQueueLength() === 0) break;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  await new Promise((r) => setTimeout(r, 100));
+  check('忙时队列：入队后立即回了一句提示（不沉默）', sent.includes(INBOX_QUEUE_NOTICE) === true, JSON.stringify(sent.slice(0, 3)));
+  const noticeCount = sent.filter((t) => t === INBOX_QUEUE_NOTICE).length;
+  check('忙时队列：提示只发一次（不刷屏）', noticeCount === 1, `提示条数=${noticeCount}`);
+  check('忙时队列：3 条逐条处理完（一条不丢）', sent.includes('回你第一条。') === true ? (sent.includes('回你第二条。') === true ? sent.includes('回你第三条。') === true : false) : false, `全部=${JSON.stringify(sent)}`);
+  const idx1 = sent.indexOf('回你第一条。');
+  const idx2 = sent.indexOf('回你第二条。');
+  const idx3 = sent.indexOf('回你第三条。');
+  const inOrder = idx1 >= 0 ? (idx2 > idx1 ? (idx3 > idx2 ? true : false) : false) : false;
+  check('忙时队列：顺序正确（先到先答）', inOrder, `索引=${idx1},${idx2},${idx3}`);
+  check('忙时队列：逐条处理不走合并（各自单独回复）', idx1 >= 0 ? (idx2 === idx1 + 1 ? (idx3 === idx2 + 1 ? true : false) : false) : false, `相邻索引=${idx1},${idx2},${idx3}`);
+  rt.stop();
+  writeChannelsJson({ bridgeInboxQueue: [] });
+}
+
+function isPlainBody(v) {
+  if (v === null) return false;
+  if (typeof v !== 'object') return false;
+  if (Array.isArray(v)) return false;
+  return true;
+}
+
+// ⑦ 会话仍在跑（长任务未收尾）时：排队消息不抢先，避免被任务总结顶掉。
+{
+  writeChannelsJson({ bridgeInboxQueue: [] });
+  let calls = 0;
+  let stillRunning = true;
+  const sent = [];
+  const rt = createQqBridgeRuntime({
+    log: () => {},
+    fetchImpl: makeTextCapture(sent),
+    readWaitValueImpl: async () => {
+      calls += 1;
+      if (stillRunning === true) return { running: true, reason: 'timeout', output: { records: [] } };
+      return { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 9, data: { message: { content: [{ type: 'text', text: '空闲了，回你。' }] } } } }] } };
+    },
+    pollStepMs: 1,
+    dshImpl: () => ({
+      callUnary: async (method) => {
+        if (method === 'session/list') throw new Error('冒烟：跳过清单');
+        if (method === 'session/create') return { rpcId: 'x', result: { ok: true, value: { sessionId: 'sess-hold' } } };
+        if (method === 'session/prompt') return { rpcId: 'x', result: { ok: true, value: { accepted: true } } };
+        throw new Error(`冒烟未实现：${method}`);
+      },
+    }),
+  });
+  rt.__forceEnabled();
+  await rt.enqueueInboxOnce({ key: 'private:10001', kind: 'private', targetId: '10001', text: '趁忙说的话' });
+  const drained = await rt.drainInboxQueueOnce('private:10001');
+  check('忙时队列：会话还在跑时不出队（留到下轮）', drained === false, `drained=${drained}`);
+  check('忙时队列：会话忙时消息仍在队列', rt.inboxQueueLength() === 1, `剩余=${rt.inboxQueueLength()}`);
+  stillRunning = false;
+  const drained2 = await rt.drainInboxQueueOnce('private:10001');
+  check('忙时队列：会话空闲后出队处理', drained2 === true, `drained=${drained2}`);
+  check('忙时队列：空闲处理时消息已出队', rt.inboxQueueLength() === 0, `剩余=${rt.inboxQueueLength()}`);
+  rt.stop();
+  writeChannelsJson({ bridgeInboxQueue: [] });
+}
+
+// ⑧ 过期清理：超过 24 小时的排队消息丢弃。
+{
+  writeChannelsJson({ bridgeInboxQueue: [{ key: 'private:10001', kind: 'private', targetId: '10001', text: '一天前的旧话', atMe: false, botId: '', queuedAt: Date.now() - INBOX_QUEUE_TTL_MS - 60000 }] });
+  const rt = createQqBridgeRuntime({ log: () => {}, pollStepMs: 1 });
+  const removed = rt.pruneInboxOnce();
+  check('忙时队列：过期消息被清理', removed === 1, `清理=${removed}`);
+  check('忙时队列：清理后队列为空', rt.inboxQueueLength() === 0, `剩余=${rt.inboxQueueLength()}`);
+  rt.stop();
+  writeChannelsJson({ bridgeInboxQueue: [] });
+}
+
+// ⑨ 回归：空闲时连发多条仍走合并窗口（不被队列抢走）。
+{
+  writeChannelsJson({ bridgeInboxQueue: [] });
+  const rt = createQqBridgeRuntime({ log: () => {}, pollStepMs: 1, readWaitValueImpl: async () => ({ running: false, reason: 'idle', output: { records: [] } }) });
+  rt.__forceEnabled();
+  rt.handleIncoming({ post_type: 'message', message_type: 'private', user_id: '10001', self_id: '999', message: [{ type: 'text', data: { text: '空闲消息A' } }] });
+  rt.handleIncoming({ post_type: 'message', message_type: 'private', user_id: '10001', self_id: '999', message: [{ type: 'text', data: { text: '空闲消息B' } }] });
+  check('忙时队列回归：空闲时消息进合并窗口（不进队列）', rt.inboxQueueLength() === 0 ? (rt.pendingCount() === 1 ? true : false) : false, `队列=${rt.inboxQueueLength()}，窗口=${rt.pendingCount()}`);
+  // tick 不抛错；窗口未静默满时不 flush（合并窗口语义未变，flush 细节由 test-merge-window-smoke 覆盖）。
+  let tickOk = true;
+  try { rt.tick(); } catch (error) { tickOk = false; }
+  check('忙时队列回归：tick 正常且未误 flush', tickOk === true ? (rt.pendingCount() === 1 ? true : false) : false, `窗口=${rt.pendingCount()}`);
+  rt.stop();
+  writeChannelsJson({ bridgeInboxQueue: [] });
+}
+
+// ⑩ status 透出 + 静态接线。
+writeChannelsJson({ bridgeInboxQueue: [] });
+{
+  const rt = createQqBridgeRuntime({ log: () => {}, pollStepMs: 1 });
+  await rt.enqueueInboxOnce({ key: 'private:10001', kind: 'private', targetId: '10001', text: '状态可见性' });
+  const st = rt.status();
+  check('忙时队列：status 透出 inboxQueueLength', st.inboxQueueLength === 1, `inboxQueueLength=${st.inboxQueueLength}`);
+  check('忙时队列：status 透出 busyBacklogCount（兼容旧字段）', st.busyBacklogCount === 1, `busyBacklogCount=${st.busyBacklogCount}`);
+  rt.stop();
+}
+writeChannelsJson({ bridgeInboxQueue: [] });
+check('忙时队列：入队/出队/剩余日志接线', qqBridgeSrc.includes('入队（队列剩余') === true ? (qqBridgeSrc.includes('出队（队列剩余') === true ? true : false) : false, '日志可见');
+check('忙时队列：dispatchTurn 忙时走 queueWhileBusy', qqBridgeSrc.includes('queueWhileBusy({ key, kind, targetId, text, atMe, botId })') === true, '接线');
+check('忙时队列：本轮结束自动拉下一条（finally 接线）', qqBridgeSrc.includes('void drainInboxQueue(key).catch') === true, 'finally 接线');
+check('忙时队列：超限丢最旧并记日志', qqBridgeSrc.includes('丢弃最旧的一条（保新不保旧）') === true, '超限策略');
+check('忙时队列：落盘字段 bridgeInboxQueue', qqBridgeSrc.includes('bridgeInboxQueue') === true, 'channels.json 顶层字段');
+check('忙时队列：即时回执文案中文短句', INBOX_QUEUE_NOTICE.includes('记下了') === true, INBOX_QUEUE_NOTICE);
 
 /* ── 收尾 ─────────────────────────────────────────────────────────────────── */
 

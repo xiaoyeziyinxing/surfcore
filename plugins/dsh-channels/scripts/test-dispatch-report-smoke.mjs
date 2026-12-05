@@ -1,15 +1,18 @@
 #!/usr/bin/env node
 /**
- * 派发完成回报根治冒烟（2026-12-04）：绕开 surfcore 坏端点，dsh-channels 自己发 QQ。
+ * 派发完成回报冒烟（2026-12-05 扩展：回报先口语化，只发文字不发语音）。
  *
  * 覆盖：
- *   1. surfcore 端点 405 → 降级用自己发 QQ，回报成功
- *   2. surfcore 成功（ok:true）→ 不再自己发（去重，不重复打扰）
- *   3. 同一 taskId 只回报一次（内存 Set + 任务表 reported 标记）
- *   4. summary 长文本 → 简化成 ≤40 字短句（复用 simplifyForQQ）
- *   5. 空 summary → 兜底「弄好了，细节在 DSH 里」
- *   6. 重启恢复：任务表里有已完成未回报任务 → 启动时 flushUnreported 补发
- *   7. dispatchReportTarget 从 channels.json owner.qq / qqBridge.owner 取目标
+ *   1. surfcore 端点 405 → 降级自发 QQ（兼容旧 sendReply mock 的兼容路径）
+ *   2. surfcore 成功（ok:true）→ 不再自己发（去重）；探针带口语化后的 summary
+ *   3. 长摘要 → humanizeReport 口语化成 ≤40 字短句；空 summary → 兜底句
+ *   4. humanizeReport 单测：路径/文件名/驼峰字段/命令被清掉；正常中文保留核心；
+ *      纯技术串 → HUMANIZE_FALLBACK 兜底；截图原文改前改后对比；残留判定直测
+ *   5. 回报不发语音：桥有纯文字出口时只调 sendReportReply，sendReply 零调用
+ *   6. 静态检查：回报器先口语化；sendReportReply 不进语音支线
+ *   7. engine：同一 taskId 只回报一次（内存 Set + 任务表 reported 标记）
+ *   8. 重启恢复：已完成未回报任务 → flushUnreported 补发
+ *   9. dispatchReportTarget 从 channels.json owner.qq / qqBridge.owner 取目标
  *
  * 全程内存 mock：不碰真实端口、不读真实凭据、不发真 QQ。
  * 编码约定：不使用 && / || / ??，一律 if 分支或三元。
@@ -18,7 +21,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createDispatchReporter, dispatchReportTarget } from '../lib/dispatch-service.js';
+import { createDispatchReporter, dispatchReportTarget, humanizeReport, reportResidueHit, HUMANIZE_FALLBACK } from '../lib/dispatch-service.js';
 import { createTaskDispatcher } from '../lib/task-dispatch.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -34,12 +37,11 @@ function check(name, cond) {
   }
 }
 
-/* ── 1. reporter：405 → 降级自发 QQ ─────────────────────────────────────── */
+/* ── 1. reporter：405 → 降级自发 QQ（旧桥只有 sendReply 的兼容路径） ─────── */
 {
   const sent = [];
   const cfg = { owner: { qq: '1427162657' }, dispatchReportSecret: 's' };
   const fetchImpl = async () => ({ ok: false, status: 405, body: { cancel: async () => {} } });
-  const simplifyFactory = async () => (raw) => [raw.slice(0, 40)];
   const bridgeFactory = async () => () => ({
     sendReply: async (kind, target, text) => {
       sent.push({ kind, target, text });
@@ -50,22 +52,27 @@ function check(name, cond) {
     readCfg: () => cfg,
     discover: async () => 'http://127.0.0.1:1',
     fetchImpl,
-    simplifyFactory,
     bridgeFactory,
     log: () => {},
   });
   const r = await reporter({ taskId: 't1', channel: 'qq', ok: true, summary: '任务做完了' });
   check('405 降级：回报 ok', r.ok === true);
   check('405 降级：via=qq-bridge', r.via === 'qq-bridge');
-  check('405 降级：发给主人 QQ', sent.length === 1 && sent[0].target === '1427162657');
-  check('405 降级：私聊 kind=private', sent[0].kind === 'private');
+  check('405 降级：发给主人 QQ（条数）', sent.length === 1);
+  check('405 降级：发给主人 QQ（目标）', sent.length === 1 ? sent[0].target === '1427162657' : false);
+  check('405 降级：私聊 kind=private', sent.length === 1 ? sent[0].kind === 'private' : false);
+  check('405 降级：正文保留原意', sent.length === 1 ? sent[0].text === '任务做完了' : false);
 }
 
-/* ── 2. reporter：surfcore 成功 → 不再自发 ──────────────────────────────── */
+/* ── 2. reporter：surfcore 成功 → 不再自发；探针带口语化后的 summary ─────── */
 {
+  let probeBody = null;
   let sentCount = 0;
   const cfg = { owner: { qq: '1427162657' } };
-  const fetchImpl = async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  const fetchImpl = async (url, init) => {
+    try { probeBody = JSON.parse(String(init.body)); } catch { probeBody = null; }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
   const bridgeFactory = async () => () => ({
     sendReply: async () => { sentCount += 1; return true; },
   });
@@ -80,34 +87,34 @@ function check(name, cond) {
   check('surfcore 成功：回报 ok', r.ok === true);
   check('surfcore 成功：via=surfcore', r.via === 'surfcore');
   check('surfcore 成功：不自发（去重）', sentCount === 0);
+  check('surfcore 成功：探针带 taskId', probeBody === null ? false : probeBody.taskId === 't2');
+  // 过短摘要（汉字 <3）滤不出人话 → 探针拿到的是兜底句，不是原文
+  check('surfcore 成功：探针带口语化 summary', probeBody === null ? false : probeBody.summary === HUMANIZE_FALLBACK);
 }
 
-/* ── 3. reporter：长 summary 简化 + 空兜底 ──────────────────────────────── */
+/* ── 3. 长摘要口语化 + 空兜底 ───────────────────────────────────────────── */
 {
-  // 用真实 simplifyForQQ 函数（静态 import 自 qq-bridge）验证 ≤40 字
-  const mod = await import('../lib/qq-bridge.js');
-  const simplify = mod.simplifyForQQ;
   const longText = '```js\nconst x = 1;\n```\n第一步做了很多事情，写了很长的代码，跑了测试，全部通过了。' +
     '第二步又做了很多事情，改了好几个文件，也全部通过了。最后结论：都弄好了，没有问题，你可以放心。';
-  const chunks = simplify(longText);
+  const chunks = humanizeReport(longText);
   let allShort = true;
-  let hasMarkdown = false;
+  let hasJunk = false;
   for (const c of chunks) {
     if (c.length > 40) allShort = false;
-    if (c.includes('```') || c.includes('**')) hasMarkdown = true;
+    if (c.includes('```') || c.includes('const') || c.includes('**')) hasJunk = true;
   }
-  check('简化：1~3 条', chunks.length >= 1 && chunks.length <= 3);
-  check('简化：每条 ≤40 字', allShort);
-  check('简化：无 Markdown 碎片', hasMarkdown === false);
+  check('口语化：1~3 条', chunks.length >= 1 ? chunks.length <= 3 : false);
+  check('口语化：每条 ≤40 字', allShort);
+  check('口语化：无代码/Markdown 碎片', hasJunk === false);
+  check('口语化：保留结论', chunks.join(' ').includes('都弄好了'));
 
-  // reporter 空 summary 兜底句
+  // 空摘要兜底（自发路径）
   const sent = [];
   const cfg = { owner: { qq: '1427162657' } };
   const reporter = createDispatchReporter({
     readCfg: () => cfg,
     discover: async () => '',
     fetchImpl: async () => ({ ok: false, status: 405, body: { cancel: async () => {} } }),
-    simplifyFactory: async () => simplify,
     bridgeFactory: async () => () => ({
       sendReply: async (kind, target, text) => { sent.push(text); return true; },
     }),
@@ -115,10 +122,127 @@ function check(name, cond) {
   });
   // discover 返回空 → postSurfcore 失败 → 走自发；空 summary 用兜底句
   await reporter({ taskId: 't3', channel: 'qq', ok: true, summary: '' });
-  check('空 summary：兜底句', sent.length === 1 && sent[0] === '弄好了，细节在 DSH 里');
+  check('空 summary：兜底句', sent.length === 1 ? sent[0] === HUMANIZE_FALLBACK : false);
 }
 
-/* ── 4. engine：同一 taskId 只回报一次 + reported 标记落盘 ──────────────── */
+/* ── 4. humanizeReport 单测：技术串清干净、人话留下来 ────────────────────── */
+{
+  // 4a. 文件清单 → 输出无文件名无路径
+  const a = humanizeReport('文件都在，原始的配置文件、channels.json 和 config.json 都在。');
+  let aDirty = false;
+  for (const c of a) {
+    if (c.includes('.json') || c.includes('channels') || c.includes('/') || c.includes('\\')) aDirty = true;
+  }
+  check('文件名被清掉', aDirty === false);
+  check('文件名用例：保留结果', a.join(' ').includes('配置文件'));
+
+  // 4b. 驼峰字段名 → 清掉，语义保留
+  const b = humanizeReport('配置文件里缺了 dispatchReportSecret 字段，迁移时没带过来…');
+  let bDirty = false;
+  for (const c of b) {
+    if (c.includes('dispatchReportSecret') || /[a-z][A-Z]/.test(c) === true) bDirty = true;
+  }
+  check('驼峰字段被清掉', bDirty === false);
+  check('驼峰用例：保留遗留问题', b.join(' ').includes('迁移时没带过来'));
+
+  // 4c. 命令 → 清掉（连旗标带参数）
+  const c = humanizeReport('跑了 node --check 和 npm test，全部通过。');
+  let cDirty = false;
+  for (const piece of c) {
+    if (piece.includes('node') || piece.includes('npm') || piece.includes('--check') || piece.includes('test')) cDirty = true;
+  }
+  check('命令被清掉', cDirty === false);
+  check('命令用例：保留结果', c.join(' ').includes('全部通过'));
+
+  // 4d. 正常中文 → 保留核心信息、1~3 句、每句 ≤40
+  const d = humanizeReport('第一步把队列补完了，第二步把测试修好了，全部通过，没有遗留问题。');
+  let dLong = false;
+  for (const piece of d) {
+    if (piece.length > 40) dLong = true;
+  }
+  check('正常中文：1~3 条', d.length >= 1 ? d.length <= 3 : false);
+  check('正常中文：每条 ≤40 字', dLong === false);
+  check('正常中文：保留核心信息', d.join(' ').includes('全部通过') ? d.join(' ').includes('没有遗留问题') : false);
+
+  // 4e. 纯技术串 → 滤不出人话，兜底句，绝不念出去
+  const e = humanizeReport('C:\\Users\\18109\\app\\channels.json 和 node --check 全绿');
+  check('纯技术串：兜底句', e.length === 1 ? e[0] === HUMANIZE_FALLBACK : false);
+
+  // 4e2. 连字符工具名（qq-bridge 一类）也算技术串
+  const e2 = humanizeReport('qq-bridge 桥接全绿，队列逻辑没动。');
+  let e2Dirty = false;
+  for (const c2 of e2) {
+    if (c2.includes('qq-bridge') || c2.includes('-')) e2Dirty = true;
+  }
+  check('连字符名被清掉', e2Dirty === false);
+  check('连字符用例：保留结果', e2.join(' ').includes('桥接全绿'));
+
+  // 4f. 截图原文（2026-12-05 主人收到的语音转写）：改前 → 改后
+  const f = humanizeReport('文件都在，原始的配置文件、channels.json 和 config.json 都在。现在复查发现一个严重问题：配置文件里缺了 dispatchReportSecret 字段，迁移时没带过来…');
+  let fDirty = false;
+  let fLong = false;
+  for (const piece of f) {
+    if (piece.includes('.json') || piece.includes('dispatchReportSecret') || piece.includes('/') || piece.includes('\\')) fDirty = true;
+    if (piece.length > 40) fLong = true;
+  }
+  check('截图原文：技术串清干净', fDirty === false);
+  check('截图原文：1~3 条', f.length >= 1 ? f.length <= 3 : false);
+  check('截图原文：每条 ≤40 字', fLong === false);
+  check('截图原文：保留遗留问题', f.join(' ').includes('迁移时没带过来'));
+
+  // 4g. 残留判定直测（出门闸门）
+  check('残留判定：文件名算残留', reportResidueHit('channels.json 都在') === true);
+  check('残留判定：命令算残留', reportResidueHit('node --check 通过') === true);
+  check('残留判定：驼峰算残留', reportResidueHit('缺了 dispatchReportSecret') === true);
+  check('残留判定：路径算残留', reportResidueHit('配置在 C:\\app\\x.json 里') === true);
+  check('残留判定：兜底句不算残留', reportResidueHit(HUMANIZE_FALLBACK) === false);
+  check('残留判定：正常中文不算残留', reportResidueHit('都弄好了，测试全部通过，没有遗留问题。') === false);
+}
+
+/* ── 5. 回报不发语音：有纯文字出口就绝不调 sendReply ────────────────────── */
+{
+  const calls = { text: 0, voicePathReply: 0 };
+  const textChunks = [];
+  const cfg = { owner: { qq: '1427162657' } };
+  const reporter = createDispatchReporter({
+    readCfg: () => cfg,
+    discover: async () => '',
+    fetchImpl: async () => ({ ok: false, status: 405, body: { cancel: async () => {} } }),
+    bridgeFactory: async () => () => ({
+      sendReply: async () => { calls.voicePathReply += 1; return true; },
+      sendReportReply: async (kind, target, chunks) => {
+        calls.text += 1;
+        for (const one of chunks) textChunks.push(one);
+        return true;
+      },
+    }),
+    log: () => {},
+  });
+  const r = await reporter({ taskId: 't-voice', channel: 'qq', ok: true, summary: '修好了备份链路，测试全部通过，没有遗留问题。' });
+  check('回报纯文字：回报 ok', r.ok === true);
+  check('回报纯文字：via=qq-bridge', r.via === 'qq-bridge');
+  check('回报纯文字：走 sendReportReply', calls.text === 1);
+  check('回报纯文字：sendReply 零调用（不进语音优先）', calls.voicePathReply === 0);
+  check('回报纯文字：内容口语化', textChunks.join(' ').includes('备份链路'));
+}
+
+/* ── 6. 静态检查：回报链路先口语化；纯文字出口不进语音支线 ───────────────── */
+{
+  const dsSrc = fs.readFileSync(path.join(HERE, '../lib/dispatch-service.js'), 'utf8');
+  const bridgeSrc = fs.readFileSync(path.join(HERE, '../lib/qq-bridge.js'), 'utf8');
+  check('静态：回报器先过 humanizeReport', dsSrc.includes('const chunks = humanizeReport(report.summary)'));
+  check('静态：探针带口语化 summary', dsSrc.includes('summary: chunks.join'));
+  check('静态：自发路径优先纯文字出口', dsSrc.includes("typeof bridge.sendReportReply === 'function'"));
+  check('静态：simplifyFactory 已退役', dsSrc.includes('simplifyFactory') === false);
+  check('静态：桥有 sendReportReply 纯文字出口', bridgeSrc.includes('async function sendReportReply'));
+  const fnIdx = bridgeSrc.indexOf('async function sendReportReply');
+  const fnBody = fnIdx < 0 ? '' : bridgeSrc.slice(fnIdx, fnIdx + 1400);
+  check('静态：sendReportReply 不调 trySendVoiceReply', fnBody.includes('trySendVoiceReply') === false);
+  check('静态：sendReportReply 不调 onebotSendVoice', fnBody.includes('onebotSendVoice') === false);
+  check('静态：sendReportReply 复用 sendTextChunks', fnBody.includes('sendTextChunks'));
+}
+
+/* ── 7. engine：同一 taskId 只回报一次 + reported 标记落盘 ──────────────── */
 {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatch-report-test-'));
   const alive = new Map();
@@ -153,14 +277,14 @@ function check(name, cond) {
   // 任务表 reported 标记
   const disk = JSON.parse(fs.readFileSync(path.join(tmp, 'dispatch-tasks.json'), 'utf8'));
   const settled = disk.recent.find((x) => x.taskId === r.taskId);
-  check('reported 标记落盘', settled && settled.reported === true);
+  check('reported 标记落盘', settled ? settled.reported === true : false);
   // 再 flush 一次不重复
   const extra = await d.flushUnreported();
-  check('去重：flush 不再重发', extra === 0 && reports.length === 1);
+  check('去重：flush 不再重发', extra === 0 ? reports.length === 1 : false);
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 
-/* ── 5. 重启恢复：已完成未回报任务 → flushUnreported 补发 ──────────────── */
+/* ── 8. 重启恢复：已完成未回报任务 → flushUnreported 补发 ───────────────── */
 {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatch-restart-test-'));
   const taskId = 'dt-done-unreported';
@@ -182,13 +306,13 @@ function check(name, cond) {
   });
   const sent = await d.flushUnreported();
   check('重启补发：补发 1 条', sent === 1);
-  check('重启补发：内容是历史任务', reports.length === 1 && reports[0].taskId === taskId);
+  check('重启补发：内容是历史任务', reports.length === 1 ? reports[0].taskId === taskId : false);
   const disk = JSON.parse(fs.readFileSync(path.join(tmp, 'dispatch-tasks.json'), 'utf8'));
   check('重启补发：标记 reported', disk.recent[0].reported === true);
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 
-/* ── 6. dispatchReportTarget ────────────────────────────────────────────── */
+/* ── 9. dispatchReportTarget ────────────────────────────────────────────── */
 check('目标：owner.qq 优先', dispatchReportTarget({ owner: { qq: '111' }, qqBridge: { owner: '222' } }) === '111');
 check('目标：回落 qqBridge.owner', dispatchReportTarget({ owner: {}, qqBridge: { owner: '222' } }) === '222');
 check('目标：都没有给空', dispatchReportTarget({}) === '');

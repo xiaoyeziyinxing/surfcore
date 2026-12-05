@@ -21,7 +21,7 @@ import { createDshClient, discoverDshBaseUrl, getDispatchService, unwrap, DISPAT
 import { readChannels, STATE_DIR } from './store.js';
 import { createMemoryV2Link } from './memory-v2-link.js';
 import { pickSession } from './qq-bridge.js';
-import { isLongTask } from './task-dispatch.js';
+import { isLongTask, judgeDispatch } from './task-dispatch.js';
 import { DISPATCHED_MARKER } from './dispatch-marker.js';
 import * as biliApi from './bili/api.js';
 import { createBiliMemory } from './bili/memory.js';
@@ -195,6 +195,13 @@ function dispatchFingerprint(channel, text) {
   return String(channel) + '|' + normalizeInbound(text);
 }
 
+/** 不派发理由的一句话（写日志用）：命中词拼在后面，一眼看出为什么没派。 */
+function judgeWhy(text) {
+  const verdict = judgeDispatch(text);
+  if (verdict.hit === '') return verdict.reason;
+  return `${verdict.reason}，命中 ${verdict.hit}`;
+}
+
 function pruneDedup(nowMs) {
   for (const [key, at] of dispatchedFingerprints) {
     if (nowMs - at > DEDUP_TTL_MS) dispatchedFingerprints.delete(key);
@@ -241,7 +248,11 @@ export async function dispatchGate(channel, inboundText, note, getSvc) {
     note(`[behavior] ${channel} 内容指纹近期已派发，跳过重复开任务`);
     return { dispatched: true, reason: 'duplicate', taskId: '' };
   }
-  if (!isLongTask(body)) return { dispatched: false, reason: 'short-task' };
+  if (!isLongTask(body)) {
+    // 2026-12-05：不派发也要留一行理由，下次能直接看出为什么没派。
+    note(`[behavior] ${channel} 不派发（${judgeWhy(body)}），走本体回复`);
+    return { dispatched: false, reason: 'short-task' };
+  }
   let svc = null;
   try {
     const loadSvc = typeof getSvc === 'function' ? getSvc : (() => getDispatchService(note));
