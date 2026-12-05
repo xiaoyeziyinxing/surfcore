@@ -323,7 +323,12 @@ check('prompt：明确写「不是主人说的话」', p.includes('不是主人�
 check('prompt：带上刚才聊的内容', p.includes('今天背单词背到第 300 个'), 'seed 已带');
 check('prompt：带上相关记忆', p.includes('记忆关联：他在背单词。'), 'memory 已带');
 check('prompt：给了跳过方式（-）', p.includes(`「${CHAT_RECALL_SKIP}」`), 'skip marker');
+check('prompt：保留「自己去 V2 记忆库查」引导句', p.includes('V2 记忆库'), '按需取，不被动塞满');
+check('prompt：长度 ≤200 字', p.length <= 200, `长度=${p.length}`);
 check('prompt：长原话会截断（不整段塞回去）', buildChatRecallPrompt({ lastText: '字'.repeat(400), memoryContext: 'm' }).length < 400, '已截断');
+const longRecall = '相关记忆：' + '他昨天背单词背到第 300 个。'.repeat(80);
+const pLong = buildChatRecallPrompt({ lastText: '嗯', memoryContext: longRecall });
+check('prompt：长记忆被截到 ≤120 字（不整段塞 V2 原文）', [pLong.length <= 240, pLong.includes('…')].every(Boolean), `长度=${pLong.length}，原记忆=${longRecall.length}`);
 
 /* ── 5. 端到端（注入依赖）────────────────────────────────────────────────── */
 

@@ -130,6 +130,8 @@ export const SETTLE_MS = 20 * 1000;
 /** 分条：40 字/条，最多 3 条（与 surfcore 的行为一致）。 */
 export const REPLY_CHUNK_CHARS = 40;
 export const REPLY_MAX_CHUNKS = 3;
+/** 语音最多切几段（2026-12-05）：超长回复才切，最多 3 段，短回复一律 1 段念完。 */
+export const VOICE_CHUNK_MAX_PARTS = 3;
 /** 语音优先（2026-12-04）：OneBot 发语音的预算（网关要做一次 SILK 转码，比文本的 15s 稍宽）。 */
 export const VOICE_SEND_TIMEOUT_MS = 20 * 1000;
 /** 语音优先连续失败自动停用阈值：TTS 失败与 OneBot 拒收各计一次，成功发一条即清零；停用后重启桥恢复。 */
@@ -256,6 +258,46 @@ export function effectiveVoiceMaxChars(bridgeCfg, voiceCfg) {
     }
   }
   return limit;
+}
+
+/**
+ * 语音分段（2026-12-05）：整段语气超过生效上限时才切，按标点尽量塞满 limit，最多 3 段。
+ * 日常短回复（<= limit）返回单段 → 语音一次念完，不再按 40 字碎切成多条语音。
+ * chunks（40 字/条）只用于文字版分条，语音长度与它解耦；无 && / || / ??。
+ */
+export function splitVoiceChunks(text, limit) {
+  const body = String(text === undefined ? '' : text).replace(/\s+/g, ' ').trim();
+  if (body === '') return [];
+  let cap = Math.round(Number(limit));
+  if (Number.isFinite(cap) === false) cap = 80;
+  if (cap < 10) cap = 80;
+  if (body.length <= cap) return [body];
+  const parts = [];
+  let rest = body;
+  while (rest.length > 0) {
+    if (rest.length <= cap) {
+      if (parts.length + 1 > VOICE_CHUNK_MAX_PARTS) return [];
+      parts.push(rest.trim());
+      rest = '';
+      break;
+    }
+    if (parts.length >= VOICE_CHUNK_MAX_PARTS) return [];
+    const window = rest.slice(0, cap);
+    const punct = Math.max(
+      window.lastIndexOf('，'),
+      window.lastIndexOf('。'),
+      window.lastIndexOf('？'),
+      window.lastIndexOf('！'),
+      window.lastIndexOf('；'),
+    );
+    let cut = cap;
+    if (punct >= Math.floor(cap / 2)) cut = punct + 1;
+    const piece = rest.slice(0, cut).trim();
+    if (piece === '') return [];
+    parts.push(piece);
+    rest = rest.slice(cut).trim();
+  }
+  return parts.filter((one) => one !== '');
 }
 
 /**
@@ -1811,6 +1853,50 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
     }
   }
 
+  /**
+   * 语音优先统一出口（2026-12-05）：整段话先合成一条语音，短回复不再按 40 字碎切成多条语音。
+   *   · voiceParts = splitVoiceChunks(整段 text, 生效上限)：<= 上限 1 段，超长按上限切 2~3 段；
+   *   · textList（chunks / splitReply）只用于文字版，语音长度与它解耦；
+   *   · 语音全发出且 keepText=false → 到此为止；keepText=true 或任一语音没发成 → 文字版兜底。
+   * 拍板回复不经过这里（sendDecisionReply 单独处理，收尾语音保持独立一条）。
+   */
+  async function sendVoiceFirstReply(kind, targetId, text, chunks) {
+    const body = String(text === undefined ? '' : text).replace(/\s+/g, ' ').trim();
+    if (body === '') return false;
+    const cfg = readBridgeConfig();
+    const voiceCfg = readVoiceConfig();
+    let voiceOn = false;
+    if (cfg.voiceReplyEnabled === true) {
+      if (voiceCfg !== null) {
+        if (voiceCfg.enabled !== false) {
+          if (voiceFailStreak < VOICE_FAIL_STREAK_LIMIT) voiceOn = true;
+        }
+      }
+    }
+    const limit = effectiveVoiceMaxChars(cfg, voiceCfg);
+    const voiceParts = splitVoiceChunks(body, limit);
+    let canVoice = false;
+    if (voiceOn === true) {
+      if (voiceParts.length > 0) canVoice = true;
+    }
+    const given = Array.isArray(chunks) === true ? chunks : splitReply(body);
+    const textList = [];
+    for (const one of given) {
+      const piece = String(one === undefined ? '' : one).trim();
+      if (piece !== '') textList.push(piece);
+    }
+    if (textList.length === 0) textList.push(body);
+    if (canVoice === false) return sendTextChunks(kind, targetId, textList);
+    const keepText = cfg.voiceReplyKeepText === true;
+    for (const part of voiceParts) {
+      const voice = await trySendVoiceReply(kind, targetId, part);
+      if (voice.sent !== true) return sendTextChunks(kind, targetId, textList);
+    }
+    if (keepText === false) return true;
+    // keepText=true：语音 + 文字各一次（整段一条，不按 40 字逐条刷屏）。
+    return sendTextChunks(kind, targetId, [body]);
+  }
+
   /** 文字分条发送（原 sendReply 的循环体原样抽出来；语音降级与 keepText 都走这里）。 */
   async function sendTextChunks(kind, targetId, chunks) {
     let sentAny = false;
@@ -1829,20 +1915,16 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
   }
 
   /**
-   * 发送回复（2026-12-04 语音优先出口；keepText 默认反转为互斥）：
-   *   1. 门禁通过 → 先 TTS 合成，成功则整段话作为一条语音发出；
+   * 发送回复（2026-12-04 语音优先出口；2026-12-05 改为整段一条语音）：
+   *   1. 门禁通过 → 整段话合成一条语音；短回复（<= 生效上限）只发一条，不再按 40 字碎切；
    *      keepText=false（默认）→ 文字不再发，到此为止（有语音就不发文字）。
-   *   2. keepText=true（设置页显式开的对照模式）或语音没发成（没试/合成失败/发送失败）→
-   *      原文字分条路径（行为与改造前一致）。
+   *   2. keepText=true（设置页显式开的对照模式）或语音没发成 → 原文字分条路径兜底。
+   * 文字版分条仍走 splitReply（40 字/条），与语音长度解耦。
    */
   async function sendReply(kind, targetId, text) {
-    const chunks = splitReply(text);
-    if (chunks.length === 0) return false;
-    const voice = await trySendVoiceReply(kind, targetId, chunks.join(''));
-    if (voice.sent === true) {
-      if (voice.keepText === false) return true;
-    }
-    return sendTextChunks(kind, targetId, chunks);
+    const body = String(text === undefined ? '' : text).replace(/\s+/g, ' ').trim();
+    if (body === '') return false;
+    return sendVoiceFirstReply(kind, targetId, body, splitReply(body));
   }
 
   /**
@@ -1914,19 +1996,21 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
     return list.length - kept.length;
   }
 
-  /** 发送一组简化短句（逐条 sendReply，一条失败就停，返回是否至少发出一条）。 */
+  /**
+   * 发送一组简化短句（2026-12-05 修碎语音）：整段合成一条语音，短回复不再逐条各念一遍。
+   * chunks 只作文字版分条；语音长度由 sendVoiceFirstReply 按生效上限决定。
+   * 一条失败就停的语义保留在 sendVoiceFirstReply 的语音循环里（任一语音没发成 → 文字兜底）。
+   */
   async function sendSimplifiedReply(kind, targetId, chunks) {
-    let sentAny = false;
-    for (const chunk of chunks) {
-      try {
-        const sent = await sendReply(kind, targetId, chunk);
-        if (sent === true) sentAny = true;
-      } catch (error) {
-        note(`[QQ桥] 待补发发送失败（${kind}:${targetId}）：${shortError(error).slice(0, 120)}`);
-        return sentAny;
-      }
+    const list = Array.isArray(chunks) === true ? chunks : [];
+    const body = list.join('').replace(/\s+/g, ' ').trim();
+    if (body === '') return false;
+    try {
+      return await sendVoiceFirstReply(kind, targetId, body, list);
+    } catch (error) {
+      note(`[QQ桥] 待补发发送失败（${kind}:${targetId}）：${shortError(error).slice(0, 120)}`);
+      return false;
     }
-    return sentAny;
   }
 
   /**
@@ -2933,6 +3017,8 @@ export default {
   shouldRespond,
   buildPrompt,
   splitReply,
+  splitVoiceChunks,
+  VOICE_CHUNK_MAX_PARTS,
   pickSession,
   buildNowLine,
   detectAtMe,

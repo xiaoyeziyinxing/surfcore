@@ -287,21 +287,60 @@ export function decideProactive({ key, conv, config, now, inFlight, force } = {}
 
 /* ── 内部 prompt（标注「这是你自己想开口」，不是主人发言） ─────────────────── */
 
+/** 记忆片段注入上限：1~2 条关键片段，绝不整段贴 V2 原文。 */
+export const PROMPT_MEMORY_FRAGMENT_LIMIT = 120;
+
 /**
- * 主动开口的内部 prompt。
+ * 把 V2 召回块挤成 1~2 条关键片段（≤120 字）。
+ * 跳过标题/心情/提示行，优先取「- 」开头的记忆条目；没有条目时取首个非空行。
+ */
+export function compactMemoryForPrompt(memoryContext, maxChars) {
+  const raw = String(memoryContext === undefined ? '' : (memoryContext === null ? '' : memoryContext)).trim();
+  if (raw === '') return '';
+  const cap = Math.max(1, Math.floor(finiteOr(maxChars, PROMPT_MEMORY_FRAGMENT_LIMIT)));
+  const picks = [];
+  const fallback = [];
+  for (const line of raw.split('\n')) {
+    const t = line.trim();
+    if (t === '') continue;
+    if (t.startsWith('―――')) continue;
+    if (t.startsWith('当前心情')) continue;
+    if (t.startsWith('另外')) continue;
+    if (t.startsWith('相关记忆')) {
+      const rest = t.slice(t.indexOf('：') + 1).trim();
+      if (rest !== '') fallback.push(rest);
+      continue;
+    }
+    const body = t.startsWith('- ') ? t.slice(2).trim() : t;
+    if (body !== '') picks.push(body);
+    if (picks.length === 2) break;
+  }
+  if (picks.length === 0) {
+    for (const one of fallback) {
+      picks.push(one);
+      if (picks.length === 2) break;
+    }
+  }
+  let out = picks.join('；');
+  if (out.length > cap) out = `${out.slice(0, cap - 1)}…`;
+  return out;
+}
+
+/**
+ * 主动开口的内部 prompt（2026-12-05 瘦身）。
  *
  * 关键：必须明确写清「不是他发的消息」——否则模型会把这段当成主人说话，
  * 从而在回复里回答一个并不存在的问题。
+ * 触发判断（沉默多久、冷却、安静时段、次数上限）全在代码层，prompt 只管
+ * 「开口那一句怎么说」：短骨架 + 最多两条记忆片段 + 「需要更多自己去 V2 记忆库查」。
  */
 export function buildProactivePrompt({ idleHours, memoryContext } = {}) {
-  const hours = finiteOr(idleHours, 0);
-  let shown = Math.round(hours * 10) / 10;
-  if (hours >= 10) shown = Math.round(hours);
   const lines = [];
-  lines.push(`（系统提示：主人已经 ${shown} 小时没说话了。这是你自己想主动找他，不是他发的消息。`);
-  const memory = String(memoryContext === undefined ? '' : (memoryContext === null ? '' : memoryContext)).trim();
-  if (memory !== '') lines.push(`参考记忆：\n${memory}`);
-  lines.push('按你平时说话的口吻，主动说一句短的，别提这条提示本身。）');
+  lines.push('（系统提示：这是你自己想主动找他，不是他发的消息。');
+  lines.push('说一句短的，别提这条提示本身；');
+  lines.push('需要背景就自己去 V2 记忆库查。）');
+  const memory = compactMemoryForPrompt(memoryContext);
+  if (memory !== '') lines.push(`参考记忆：${memory}`);
   return lines.join('\n');
 }
 
@@ -465,16 +504,17 @@ export function decideChatRecall(input = {}) {
  * 发完单独取回复、单独发一条消息。composePrompt 仍然是纯原话（2026-12-03 修复不能被破坏）。
  *
  * 必须写清「这是给你自己看的，不是主人说的话」，否则模型会把它当主人发言回答。
+ * 2026-12-05 瘦身：记忆同样只放 1~2 条关键片段（≤120 字），要更多自己查 V2 记忆库。
  */
 export function buildChatRecallPrompt({ lastText, memoryContext } = {}) {
   const said = clip(String(lastText === undefined ? '' : (lastText === null ? '' : lastText)).replace(/\s+/g, ' ').trim(), 120);
-  const memory = String(memoryContext === undefined ? '' : (memoryContext === null ? '' : memoryContext)).trim();
+  const memory = compactMemoryForPrompt(memoryContext);
   const lines = [];
   lines.push('（系统提示：这段是给你自己看的，不是主人说的话。');
   if (said !== '') lines.push(`刚才聊到：${said}`);
-  lines.push(`相关记忆：\n${memory}`);
-  lines.push('如果你想顺着记忆补一句相关的话题，就用你平时的口吻说一句短的；');
-  lines.push(`不想说就只回复一个「${CHAT_RECALL_SKIP}」表示跳过，什么都别发。）`);
+  if (memory !== '') lines.push(`相关记忆：${memory}`);
+  lines.push('需要背景就自己去 V2 记忆库查。');
+  lines.push(`想补一句就说一句短的；不想说就只回复一个「${CHAT_RECALL_SKIP}」，什么都别发。）`);
   return lines.join('\n');
 }
 
@@ -928,6 +968,8 @@ export default {
   cooldownBaseOf,
   decideProactive,
   buildProactivePrompt,
+  compactMemoryForPrompt,
+  PROMPT_MEMORY_FRAGMENT_LIMIT,
   CHAT_RECALL_SKIP,
   CHAT_RECALL_SESSION_GAP_MS,
   chatRecallDayCountOf,

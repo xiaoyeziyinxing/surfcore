@@ -220,13 +220,19 @@ check('条件：force 忽略 enabled / 时间 / 冷却 / 静音 / 上限', vForc
 /* ── 7. 内部 prompt 标注（不是主人发言）───────────────────────────────────── */
 
 const p1 = buildProactivePrompt({ idleHours: 6, memoryContext: '' });
-check('prompt：写明「这是你自己想主动找他，不是他发的消息」', p1.includes('不是他发的消息'), '含关键标注');
+check('prompt：写明「这是你自己想主动找他，不是他发的消息」', ['不是他发的消息', '自己想主动找他'].every((s) => p1.includes(s)), '含关键标注');
 check('prompt：写明「系统提示」', p1.includes('系统提示'), '含系统提示');
-check('prompt：带上沉默小时数', p1.includes('6 小时'), '含 6 小时');
+check('prompt：要求别提提示本身', p1.includes('别提这条提示本身'), '含约束');
+check('prompt：保留「自己去 V2 记忆库查」引导句', p1.includes('V2 记忆库'), '按需取，不被动塞满');
 check('prompt：没有记忆时不留「参考记忆：」空段', p1.indexOf('参考记忆') < 0, '无空记忆段');
+check('prompt：骨架 ≤200 字（不含记忆）', p1.length <= 200, `长度=${p1.length}`);
 const p2 = buildProactivePrompt({ idleHours: 12, memoryContext: '相关记忆：他昨天在背单词' });
-check('prompt：有记忆时带「参考记忆：」', p2.includes('参考记忆：') && p2.includes('背单词'), '含记忆召回');
-check('prompt：要求别提提示本身', p2.includes('别提这条提示本身'), '含约束');
+check('prompt：有记忆时带压缩后的「参考记忆：」', ['参考记忆：', '背单词'].every((s) => p2.includes(s)), '含记忆召回');
+check('prompt：带记忆时仍 ≤200 字', p2.length <= 200, `长度=${p2.length}`);
+const longMemory = '相关记忆：' + '背单词背到第 300 个，背完就去睡觉了。'.repeat(60);
+const p3 = buildProactivePrompt({ idleHours: 12, memoryContext: longMemory });
+check('prompt：长记忆被截到 ≤120 字（绝不整段贴 V2 原文）', [p3.length <= 200, p3.length > p1.length, p3.includes('…')].every(Boolean), `长度=${p3.length}，原记忆=${longMemory.length}`);
+check('prompt：长记忆场景下仍保留关键标注与 V2 引导', ['不是他发的消息', 'V2 记忆库'].every((s) => p3.includes(s)), '身份标注不丢');
 
 /* ── 8. key 解析 ─────────────────────────────────────────────────────────── */
 

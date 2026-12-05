@@ -123,7 +123,7 @@ function writeConfig(obj) {
 /* ── 动态 import（env 已定型）────────────────────────────────────────────── */
 
 const modUrl = (rel) => pathToFileURL(path.join(PLUGIN_ROOT, rel)).href;
-const { createQqBridgeRuntime, readBridgeConfig, effectiveVoiceMaxChars, VOICE_FAIL_STREAK_LIMIT, VOICE_SEND_TIMEOUT_MS } = await import(modUrl('lib/qq-bridge.js'));
+const { createQqBridgeRuntime, readBridgeConfig, effectiveVoiceMaxChars, splitVoiceChunks, VOICE_CHUNK_MAX_PARTS, VOICE_FAIL_STREAK_LIMIT, VOICE_SEND_TIMEOUT_MS } = await import(modUrl('lib/qq-bridge.js'));
 const qqVoice = await import(modUrl('lib/qq-voice.js'));
 
 /* ── 假端点：TTS（/v1/speak/file）与 OneBot（send_*_msg）──────────────────── */
@@ -211,6 +211,14 @@ function callsOf(list, kind) {
   return list.filter((c) => c.kind === kind);
 }
 
+/** 多条件与（替代 &&，本文件不新增逻辑与/或运算符）。 */
+function allTrue(...bits) {
+  for (const bit of bits) {
+    if (bit !== true) return false;
+  }
+  return true;
+}
+
 /* ── 0. 配置默认值与归一 ──────────────────────────────────────────────────── */
 
 writeConfig(baseConfig({}));
@@ -277,20 +285,74 @@ await rtB3.sendReply('private', '10001', '默认就不带文字啦。');
 check('缺 keepText 键：默认反转 → 只有 语音 一段（tts→record，无文字）', callsB3.map((c) => c.kind).join(',') === 'tts,record', callsB3.map((c) => c.kind).join(','));
 check('缺 keepText 键：voiceStatus 回显 keepText=false', rtB3.voiceStatus().keepText === false, JSON.stringify(rtB3.voiceStatus()));
 
-/* ── 3. 文本超长 → 纯文字（门禁先拦，不算失败）────────────────────────────── */
+/* ── 3. 文本超长 → 按上限切 2~3 段语音（2026-12-05 新行为：不再整段丢弃）────── */
 
 writeConfig(baseConfig({ voiceReplyEnabled: true, voiceReplyKeepText: true, voiceReplyMaxChars: 80 }));
 const callsC = [];
 const rtC = createQqBridgeRuntime({ log: () => {}, fetchImpl: makeFetchImpl(callsC) });
-// 16 字/句 × 6 = 96 字：> 80（voiceReplyMaxChars）且 ≤ 120（voice.maxChars），门禁必拦。
+// 16 字/句 × 6 = 96 字：> 80（生效上限），按上限切成 2 段语音（80 + 16）。
 const longText = '今天的事情挺多的，我慢慢跟你说。'.repeat(6);
 check('超长文本构造：>80 字', longText.length > 80, `${longText.length} 字`);
 const r3 = await rtC.sendReply('private', '10001', longText);
-check('超长：sendReply true（文字发成功）', r3 === true, String(r3));
-check('超长：零 TTS 调用', callsOf(callsC, 'tts').length === 0, `tts=${callsOf(callsC, 'tts').length}`);
-check('超长：零语音段', callsOf(callsC, 'record').length === 0, `record=${callsOf(callsC, 'record').length}`);
-check('超长：文字分条 ≤3 条', callsOf(callsC, 'text').length >= 1 && callsOf(callsC, 'text').length <= 3, `text=${callsOf(callsC, 'text').length}`);
-check('超长：streak 保持 0（门禁跳过不算失败）', rtC.voiceStatus().failStreak === 0, String(rtC.voiceStatus().failStreak));
+check('超长：sendReply true', r3 === true, String(r3));
+check('超长：TTS 调用 2 次（按上限切段，不是按 40 字碎切）', callsOf(callsC, 'tts').length === 2, `tts=${callsOf(callsC, 'tts').length}`);
+check('超长：语音段 2 条', callsOf(callsC, 'record').length === 2, `record=${callsOf(callsC, 'record').length}`);
+check('超长：每段 <= 生效上限 80', callsOf(callsC, 'tts').every((c) => c.text.length <= 80), callsOf(callsC, 'tts').map((c) => c.text.length).join(','));
+check('超长：keepText=true → 文字整段 1 条（不逐条刷）', allTrue(callsOf(callsC, 'text').length === 1, callsOf(callsC, 'text')[0].text === longText), `text=${callsOf(callsC, 'text').length}`);
+check('超长：streak 保持 0', rtC.voiceStatus().failStreak === 0, String(rtC.voiceStatus().failStreak));
+
+/* ── 3b. 语音合并（2026-12-05 核心回归）：3 句短回复只发 1 条语音 ─────────────── */
+
+check('splitVoiceChunks：短回复（3 句合计 <80）→ 1 段', splitVoiceChunks('搬完了。一起验吧。辛苦啦。', 80).length === 1, JSON.stringify(splitVoiceChunks('搬完了。一起验吧。辛苦啦。', 80)));
+check('splitVoiceChunks：超长（>80）→ 2~3 段', splitVoiceChunks('今天的事挺多的，我慢慢说给你听，一件一件来。'.repeat(6), 80).length >= 2, `段数=${splitVoiceChunks('今天的事挺多的，我慢慢说给你听，一件一件来。'.repeat(6), 80).length}`);
+check('splitVoiceChunks：空文本 → 空数组', splitVoiceChunks('', 80).length === 0, 'empty');
+check('splitVoiceChunks：每段不超上限', splitVoiceChunks('甲乙丙丁戊己庚辛，壬癸子丑寅卯辰巳。'.repeat(8), 80).every((p) => p.length <= 80), 'cap');
+check('splitVoiceChunks：切完不丢字（拼接还原）', splitVoiceChunks('今天的事挺多的，我慢慢说给你听，一件一件来。'.repeat(6), 80).join('') === '今天的事挺多的，我慢慢说给你听，一件一件来。'.repeat(6), 'no-loss');
+check('VOICE_CHUNK_MAX_PARTS = 3', VOICE_CHUNK_MAX_PARTS === 3, String(VOICE_CHUNK_MAX_PARTS));
+
+// 3 句短回复（合计 <80 字），keepText=false → 只 1 条语音，不是 3 条。
+writeConfig(baseConfig({ voiceReplyEnabled: true, voiceReplyKeepText: false }));
+const callsShort = [];
+const rtShort = createQqBridgeRuntime({ log: () => {}, fetchImpl: makeFetchImpl(callsShort) });
+const threeSentences = '搬完了。一起验吧。辛苦啦。';
+await rtShort.sendReply('private', '10001', threeSentences);
+check('3 句短回复：只调 1 次 TTS（不是 3 次）', callsOf(callsShort, 'tts').length === 1, `tts=${callsOf(callsShort, 'tts').length}`);
+check('3 句短回复：只发 1 条语音', callsOf(callsShort, 'record').length === 1, `record=${callsOf(callsShort, 'record').length}`);
+check('3 句短回复：语音念的是整段（含 3 句）', allTrue(callsOf(callsShort, 'tts')[0].text.includes('搬完了'), callsOf(callsShort, 'tts')[0].text.includes('一起验吧'), callsOf(callsShort, 'tts')[0].text.includes('辛苦啦')), callsOf(callsShort, 'tts')[0].text);
+check('3 句短回复：keepText=false → 零文字', callsOf(callsShort, 'text').length === 0, `text=${callsOf(callsShort, 'text').length}`);
+check('3 句短回复：句间保留中文标点自然停顿（不念成一坨、无奇怪符号）', allTrue(callsOf(callsShort, 'tts')[0].text.includes('。'), callsOf(callsShort, 'tts')[0].text.includes('，') === false, callsOf(callsShort, 'tts')[0].text.includes('#') === false), callsOf(callsShort, 'tts')[0].text);
+
+// keepText=true → 语音 1 条 + 文字 1 条（整段一条，不逐条刷 3 条）。
+writeConfig(baseConfig({ voiceReplyEnabled: true, voiceReplyKeepText: true }));
+const callsKeep = [];
+const rtKeep = createQqBridgeRuntime({ log: () => {}, fetchImpl: makeFetchImpl(callsKeep) });
+await rtKeep.sendReply('private', '10001', threeSentences);
+check('keepText=true：语音 1 条', callsOf(callsKeep, 'record').length === 1, `record=${callsOf(callsKeep, 'record').length}`);
+check('keepText=true：文字 1 条（不逐条刷）', callsOf(callsKeep, 'text').length === 1, `text=${callsOf(callsKeep, 'text').length}`);
+check('keepText=true：文字内容 = 整段', callsOf(callsKeep, 'text')[0].text === threeSentences, callsOf(callsKeep, 'text')[0].text);
+
+// 长回复（>120 字但 <= 3 段 ×80）→ 2~3 段语音，每段接近上限。
+writeConfig(baseConfig({ voiceReplyEnabled: true, voiceReplyKeepText: false, voiceReplyMaxChars: 80 }));
+const callsLong = [];
+const rtLong = createQqBridgeRuntime({ log: () => {}, fetchImpl: makeFetchImpl(callsLong) });
+const longEnough = '搬家的箱子今天全归位了，书房那摞书也理清楚了。厨房的锅碗重新摆过，抽屉里的线材分了类。阳台上两盆花浇了水，窗台擦干净透亮。旧纸箱折好塞进储物间，工具箱归到墙角。你回来慢慢看，哪里不顺手再跟我讲，我照着调。';
+await rtLong.sendReply('private', '10001', longEnough);
+const longTts = callsOf(callsLong, 'tts');
+check('长回复：语音 2~3 条', allTrue(longTts.length >= 2, longTts.length <= 3), `tts=${longTts.length}`);
+check('长回复：每段 <=80 字', longTts.every((c) => c.text.length <= 80), longTts.map((c) => c.text.length).join(','));
+check('长回复：首段接近上限（>60 字，不是按 40 碎切）', longTts[0].text.length > 60, `首段=${longTts[0].text.length}`);
+check('长回复：语音拼接覆盖整段（不丢字）', longTts.map((c) => c.text).join('').length >= longEnough.length - 3, `拼=${longTts.map((c) => c.text).join('').length} 原=${longEnough.length}`);
+
+// 拍板收尾语音仍独立一条：要点文字 + 收尾语音，不被合并。
+writeConfig(baseConfig({ voiceReplyEnabled: true, voiceReplyKeepText: false }));
+const callsDecision = [];
+const rtDecision = createQqBridgeRuntime({ log: () => {}, fetchImpl: makeFetchImpl(callsDecision) });
+const decision = { hit: true, points: ['一、备份要做。', '二、人格要写。'], tail: '你拍板，我再往下走。' };
+const decisionOut = await rtDecision.sendDecisionReplyOnce('private', '10001', decision);
+check('拍板收尾：语音独立 1 条', callsOf(callsDecision, 'record').length === 1, `record=${callsOf(callsDecision, 'record').length}`);
+check('拍板收尾：语音内容是收尾句', callsOf(callsDecision, 'tts')[0].text === decision.tail, callsOf(callsDecision, 'tts')[0].text);
+check('拍板收尾：要点走文字 2 条', callsOf(callsDecision, 'text').length === 2, `text=${callsOf(callsDecision, 'text').length}`);
+check('拍板收尾：voiceSent=true', decisionOut.voiceSent === true, JSON.stringify(decisionOut));
 
 /* ── 4. TTS 失败 → 降级纯文字 + streak；连续 3 次 → 锁（keepText 缺省也照降级）────────── */
 
@@ -394,7 +456,7 @@ check('qq-bridge.js：无 && / || / ?? 残留（注释除外）', bridgeOps.leng
 check('qq-bridge.js：keepText 默认 false（互斥口径）', qqBridgeSrc.includes('voiceReplyKeepText: false') === true, 'bridgeConfigDefaults');
 check('qq-bridge.js：keepText 判定 === true（缺省不跟文字）', qqBridgeSrc.includes('out.keepText = cfg.voiceReplyKeepText === true') === true, 'trySendVoiceReply');
 check('qq-bridge.js：三条出站路径统一走 sendReply 出口', qqBridgeSrc.includes('const ok = await sendReply(kind, targetId, text);') === true && qqBridgeSrc.includes('sendChatRecall'), 'sendProactive / sendChatRecall 都调 sendReply');
-check('qq-bridge.js：语音优先门禁在 sendReply 层', qqBridgeSrc.includes('trySendVoiceReply(kind, targetId, chunks.join(') === true, 'sendReply → trySendVoiceReply');
+check('qq-bridge.js：语音优先门禁在 sendVoiceFirstReply 层（整段一条，不按 chunks 碎切）', allTrue(qqBridgeSrc.includes('async function sendVoiceFirstReply(') === true, qqBridgeSrc.includes('const voiceParts = splitVoiceChunks(body, limit);') === true), 'sendReply → sendVoiceFirstReply → splitVoiceChunks');
 check('qq-bridge.js：voiceFetchImpl 注入覆盖 TTS 与 OneBot', qqBridgeSrc.split('voiceFetchImpl === null ? fetch : voiceFetchImpl').length >= 3, 'synthesize / onebotSend / onebotSendVoice 三处');
 check('qq-bridge.js：status 暴露 voiceReply（失败可见）', qqBridgeSrc.includes('voiceReply: {') === true && qqBridgeSrc.includes('failStreak'), 'status() 带 streak');
 
