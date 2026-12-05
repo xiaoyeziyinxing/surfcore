@@ -37,6 +37,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { readChannels, writeChannels, maskSecret, maskPathIn, STATE_DIR } from './store.js';
 import { currentEmotion, recordEmotion, autoEmotionFromText } from './emotion-state.js';
@@ -211,6 +212,8 @@ export function bridgeConfigDefaults() {
     voiceReplyEnabled: false,
     voiceReplyMaxChars: 80,
     voiceReplyKeepText: false,
+    // 语音首尾静音留白（2026-12-05）：默认前后各 1000ms；0=关闭；越界/非法回落默认。
+    voicePadMs: VOICE_PAD_MS_DEFAULT,
     // 多条消息合并窗口（2026-12-04）：静默窗口 + 硬上限，毫秒；归一/夹界在 readBridgeConfig。
     mergeWindowMs: MERGE_WINDOW_MS,
     mergeMaxWaitMs: MERGE_MAX_WAIT_MS,
@@ -260,6 +263,102 @@ export function effectiveVoiceMaxChars(bridgeCfg, voiceCfg) {
     }
   }
   return limit;
+}
+
+/* ── 语音首尾静音留白（2026-12-05）─────────────────────────────────────────
+ * 现象：QQ 收语音首字/尾字被裁。修法：TTS 合成后、发送前，用 ffmpeg 在音频
+ * 前后各拼一段静音（默认各 1000ms，可配 0~3000ms，0=关闭）再交给 OneBot。
+ * 只改发送侧这一处：TTS 内容寻址缓存、voice-test、文字分条都不受影响。
+ * 任何一步失败都回落原音频，不阻断语音发送（降级不发静音，而不是不发语音）。 */
+
+/** 静音时长默认/上限（毫秒）。 */
+export const VOICE_PAD_MS_DEFAULT = 1000;
+export const VOICE_PAD_MS_MAX = 3000;
+
+/**
+ * 归一 voicePadMs（纯函数）：缺失/非法/越界一律回落 1000；0 表示关闭留白。
+ * 接受 number 或纯数字字符串；null、空串、布尔、数组等按非法处理。
+ */
+export function normalizeVoicePadMs(raw) {
+  if (raw === undefined) return VOICE_PAD_MS_DEFAULT;
+  if (raw === null) return VOICE_PAD_MS_DEFAULT;
+  if (typeof raw === 'boolean') return VOICE_PAD_MS_DEFAULT;
+  if (Array.isArray(raw) === true) return VOICE_PAD_MS_DEFAULT;
+  if (typeof raw === 'object') return VOICE_PAD_MS_DEFAULT;
+  if (typeof raw === 'string') {
+    if (raw.trim() === '') return VOICE_PAD_MS_DEFAULT;
+  }
+  const n = Number(raw);
+  if (Number.isFinite(n) === false) return VOICE_PAD_MS_DEFAULT;
+  if (n < 0) return VOICE_PAD_MS_DEFAULT;
+  if (n > VOICE_PAD_MS_MAX) return VOICE_PAD_MS_DEFAULT;
+  return Math.round(n);
+}
+
+/**
+ * 给合成出的音频首尾各拼 padMs 静音，生成临时 wav，返回 { ok, path, code, error }。
+ * · runImpl 是 spawnSync 形状的注入点（冒烟用；线上默认 node:child_process.spawnSync）。
+ * · 用 adelay 做头、apad 做尾，不需要知道原时长，也不改动原音频的采样率/声道。
+ * · 输出固定 pcm_s16le wav（QQ 网关按 wav→SILK 转码，现有链路已验证）。
+ * · 失败时由调用方删半成品、改用原音频。
+ */
+export function padAudioWithSilence(inputPath, padMs, opts) {
+  const o = opts ? opts : {};
+  const ms = normalizeVoicePadMs(padMs);
+  const src = String(inputPath === undefined ? '' : inputPath);
+  if (ms <= 0) return { ok: true, path: src, padded: false, code: 'DISABLED', error: '' };
+  if (src === '') return { ok: false, path: '', padded: false, code: 'EMPTY_PATH', error: '合成路径为空' };
+  const run = typeof o.runImpl === 'function' ? o.runImpl : spawnSync;
+  let bin = 'ffmpeg';
+  if (typeof o.ffmpegBin === 'string') {
+    if (o.ffmpegBin !== '') bin = o.ffmpegBin;
+  }
+  let rate = 24000;
+  let channels = 1;
+  try {
+    const buf = fs.readFileSync(src);
+    if (buf.length >= 44) {
+      if (buf.toString('ascii', 0, 4) === 'RIFF') {
+        const gotRate = buf.readUInt32LE(24);
+        const gotChannels = buf.readUInt16LE(22);
+        if (gotRate > 0) {
+          if (gotRate <= 384000) rate = gotRate;
+        }
+        if (gotChannels > 0) {
+          if (gotChannels <= 8) channels = gotChannels;
+        }
+      }
+    }
+  } catch { /* 读不到头就按默认采样率/单声道，不阻断 */ }
+  let outPath = '';
+  try {
+    const ext = path.extname(src);
+    const stem = path.basename(src, ext);
+    const tag = `${process.pid}-${Date.now()}-${Math.floor(Math.random() * 1000000)}`;
+    outPath = path.join(path.dirname(src), `${stem}.voicepad-${tag}.wav`);
+    const delay = channels === 1 ? String(ms) : new Array(channels).fill(String(ms)).join('|');
+    const filter = `adelay=${delay},apad=pad_dur=${String(ms / 1000)}`;
+    const args = [
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-i', src, '-af', filter,
+      '-ar', String(rate), '-ac', String(channels), '-c:a', 'pcm_s16le',
+      outPath,
+    ];
+    const r = run(bin, args, { encoding: 'utf8' });
+    if (r === undefined) return { ok: false, path: '', padded: false, code: 'FFMPEG_NO_RESULT', error: 'ffmpeg 注入点没返回结果' };
+    if (r === null) return { ok: false, path: '', padded: false, code: 'FFMPEG_NO_RESULT', error: 'ffmpeg 注入点没返回结果' };
+    const status = Number(r.status);
+    if (status !== 0) {
+      const detail = String(r.error ? r.error : (r.stderr ? r.stderr : '')).slice(0, 120);
+      return { ok: false, path: '', padded: false, code: 'FFMPEG_FAILED', error: `ffmpeg 加静音失败：${detail}` };
+    }
+    let size = 0;
+    try { size = fs.statSync(outPath).size; } catch { /* 下面统一判失败 */ }
+    if (size <= 44) return { ok: false, path: outPath, padded: false, code: 'PAD_FILE_INVALID', error: '加静音后的文件为空或过小' };
+    return { ok: true, path: outPath, padded: true, code: 'OK', error: '' };
+  } catch (error) {
+    return { ok: false, path: outPath, padded: false, code: 'PAD_EXCEPTION', error: shortError(error).slice(0, 120) };
+  }
 }
 
 /**
@@ -498,6 +597,8 @@ export function readBridgeConfig() {
   out.replyTimeoutMs = normalizeReplyTimeout(raw);
   // 快速回复等待窗口（2026-12-04）：单一归一入口，缺失/非法默认 20 秒，夹到 5~60 秒。
   out.quickReplyMs = normalizeQuickReply(raw);
+  // 语音首尾静音留白（2026-12-05）：0~3000ms，缺失/非法回落 1000。
+  out.voicePadMs = normalizeVoicePadMs(raw.voicePadMs);
   return out;
 }
 
@@ -1119,10 +1220,15 @@ function latestAssistantFromRecords(records, baseline) {
  * 创建桥运行时（进程内单例）。宿主在开关为 true 时调 start()；
  * disabled 时绝不建立连接（测试钉死这条）。
  */
-export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, readWaitValueImpl, pollStepMs, detectVoiceImpl, dispatchImpl, dshImpl: dshImplArg } = {}) {
+export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, readWaitValueImpl, pollStepMs, detectVoiceImpl, dispatchImpl, dshImpl: dshImplArg, ffmpegBinImpl } = {}) {
   const note = typeof log === 'function' ? log : defaultLog;
   /** 语音优先的 fetch 注入点（2026-12-04，冒烟用；不传 = 全局 fetch，线上行为不变）。 */
   const voiceFetchImpl = typeof fetchImpl === 'function' ? fetchImpl : null;
+  /** ffmpeg 可执行文件注入点（2026-12-05，冒烟用；不传 = PATH 上的 ffmpeg）。 */
+  let ffmpegBin = 'ffmpeg';
+  if (typeof ffmpegBinImpl === 'string') {
+    if (ffmpegBinImpl !== '') ffmpegBin = ffmpegBinImpl;
+  }
   /** 拍板收尾语音注入点（冒烟用）；不传 = 复用线上 trySendVoiceReply 同一条语音链路。 */
   const detectVoiceImplFn = typeof detectVoiceImpl === 'function' ? detectVoiceImpl : null;
   /** 回复等待上限/轮询注入点（2026-12-04，冒烟用；线上不传 = 读 channels.json 配置 + 默认步长）。 */
@@ -1830,11 +1936,29 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
         out.reason = 'tts-failed';
         return out;
       }
+      // 首尾静音留白（2026-12-05）：合成成功、发送失败都只影响 padding，不阻断原语音发送。
+      let padPath = '';
+      const sendPath = await (async () => {
+        if (cfg.voicePadMs <= 0) return synth.path;
+        const padded = padAudioWithSilence(synth.path, cfg.voicePadMs, { ffmpegBin });
+        if (padded.ok === true) {
+          if (padded.padded === true) {
+            padPath = padded.path;
+            return padded.path;
+          }
+        }
+        note(`[语音留白] 加静音失败（${padded.code}），改用原音频发送：${padded.error.slice(0, 100)}`);
+        return synth.path;
+      })();
       let sent = null;
       try {
-        sent = await onebotSendVoice(kind, targetId, synth.path);
+        sent = await onebotSendVoice(kind, targetId, sendPath);
       } catch (error) {
         sent = { ok: false, code: 'VOICE_SEND_ERROR', error: shortError(error), hint: '确认 SnowLuma 网关开着' };
+      } finally {
+        if (padPath !== '') {
+          try { fs.unlinkSync(padPath); } catch { /* 临时文件清不掉不影响结论 */ }
+        }
       }
       if (sent.ok !== true) {
         bumpVoiceFailStreak(`OneBot 发语音失败（${sent.code}）：${sent.error.slice(0, 120)}`);
@@ -2929,6 +3053,7 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
         replyEnabled: cfg.voiceReplyEnabled === true,
         maxChars: cfg.voiceReplyMaxChars,
         keepText: cfg.voiceReplyKeepText === true,
+        voicePadMs: cfg.voicePadMs,
         failStreak: voiceFailStreak,
         locked: voiceFailStreak >= VOICE_FAIL_STREAK_LIMIT,
         note: voiceLockNote,
@@ -3050,6 +3175,10 @@ export default {
   normalizeMergeConfig,
   normalizeReplyTimeout,
   normalizeQuickReply,
+  normalizeVoicePadMs,
+  padAudioWithSilence,
+  VOICE_PAD_MS_DEFAULT,
+  VOICE_PAD_MS_MAX,
   simplifyForQQ,
   detectDecisionReply,
   createMergeQueue,

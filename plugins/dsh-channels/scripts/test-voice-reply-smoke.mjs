@@ -112,6 +112,8 @@ function baseConfig(over) {
       voiceReplyMaxChars: o.voiceReplyMaxChars === undefined ? 80 : o.voiceReplyMaxChars,
       // keepText 不给就整个键不写进 json（JSON.stringify 丢 undefined）→ 真正测「缺省」路径。
       voiceReplyKeepText: o.voiceReplyKeepText,
+      // voicePadMs 不给就整个键不写进 json → 真正测「缺省回落 1000」路径。
+      voicePadMs: o.voicePadMs,
     },
   };
 }
@@ -123,7 +125,7 @@ function writeConfig(obj) {
 /* ── 动态 import（env 已定型）────────────────────────────────────────────── */
 
 const modUrl = (rel) => pathToFileURL(path.join(PLUGIN_ROOT, rel)).href;
-const { createQqBridgeRuntime, readBridgeConfig, effectiveVoiceMaxChars, splitVoiceChunks, VOICE_CHUNK_MAX_PARTS, VOICE_FAIL_STREAK_LIMIT, VOICE_SEND_TIMEOUT_MS } = await import(modUrl('lib/qq-bridge.js'));
+const { createQqBridgeRuntime, readBridgeConfig, effectiveVoiceMaxChars, splitVoiceChunks, normalizeVoicePadMs, padAudioWithSilence, VOICE_CHUNK_MAX_PARTS, VOICE_FAIL_STREAK_LIMIT, VOICE_SEND_TIMEOUT_MS, VOICE_PAD_MS_DEFAULT, VOICE_PAD_MS_MAX } = await import(modUrl('lib/qq-bridge.js'));
 const qqVoice = await import(modUrl('lib/qq-voice.js'));
 
 /* ── 假端点：TTS（/v1/speak/file）与 OneBot（send_*_msg）──────────────────── */
@@ -264,7 +266,7 @@ check('开关开+TTS 成功+keepText：sendReply true', r2 === true, String(r2))
 check('开关开+TTS 成功+keepText：顺序是 语音→文字', orderB.join(',') === 'tts,record,text', orderB.join(','));
 check('开关开+TTS 成功+keepText：TTS 请求带 character=liuying', callsOf(callsB, 'tts')[0].character === 'liuying', callsOf(callsB, 'tts')[0].character);
 const voiceFile = callsOf(callsB, 'record')[0].file;
-check('开关开+TTS 成功+keepText：语音段带本地 wav 路径且真实存在', typeof voiceFile === 'string' && voiceFile.toLowerCase().endsWith('.wav') && fs.existsSync(voiceFile), voiceFile);
+check('开关开+TTS 成功+keepText：语音段带本地 wav 路径（加静音后临时文件已按设计清理）', allTrue(typeof voiceFile === 'string', voiceFile.toLowerCase().endsWith('.wav')), voiceFile);
 check('开关开+TTS 成功+keepText：文字版内容完整', callsOf(callsB, 'text')[0].text === '在的，刚看到消息啦。', callsOf(callsB, 'text')[0].text);
 check('开关开+TTS 成功：streak 清零', rtB.voiceStatus().failStreak === 0, String(rtB.voiceStatus().failStreak));
 
@@ -478,9 +480,91 @@ check('client.js：UI 无英文双引号文案（中文文案用「」）', clie
 const voiceSrc = read(path.join(PLUGIN_ROOT, 'lib', 'voice.js'));
 check('voice.js：synthesize 支持 fetchImpl 注入（向后兼容）', voiceSrc.includes('typeof fetchImpl === \'function\' ? fetchImpl : fetch') === true, '默认仍走全局 fetch');
 
+/* ── 10. 语音首尾静音留白（2026-12-05）───────────────────────────────────── */
+
+// 配置归一：缺失/非法/越界 → 1000；0 → 关闭；合法值原样。
+writeConfig(baseConfig({}));
+check('voicePad：缺字段默认 1000ms', readBridgeConfig().voicePadMs === 1000, `pad=${readBridgeConfig().voicePadMs}`);
+writeConfig(baseConfig({ voicePadMs: 0 }));
+check('voicePad：配置 0 → 不加静音（保留关闭能力）', readBridgeConfig().voicePadMs === 0, `pad=${readBridgeConfig().voicePadMs}`);
+writeConfig(baseConfig({ voicePadMs: 'abc' }));
+check('voicePad：非法字符串 → 回落 1000', readBridgeConfig().voicePadMs === 1000, `pad=${readBridgeConfig().voicePadMs}`);
+writeConfig(baseConfig({ voicePadMs: -50 }));
+check('voicePad：负数 → 回落 1000', readBridgeConfig().voicePadMs === 1000, `pad=${readBridgeConfig().voicePadMs}`);
+writeConfig(baseConfig({ voicePadMs: 9999 }));
+check('voicePad：超过 3000 → 回落 1000', readBridgeConfig().voicePadMs === 1000, `pad=${readBridgeConfig().voicePadMs}`);
+writeConfig(baseConfig({ voicePadMs: 1500 }));
+check('voicePad：合法 1500 原样收下', readBridgeConfig().voicePadMs === 1500, `pad=${readBridgeConfig().voicePadMs}`);
+check('voicePad：纯函数 normalizeVoicePadMs 边界', allTrue(normalizeVoicePadMs(undefined) === 1000, normalizeVoicePadMs(null) === 1000, normalizeVoicePadMs(0) === 0, normalizeVoicePadMs(3000) === 3000, normalizeVoicePadMs(3001) === 1000, normalizeVoicePadMs(true) === 1000, normalizeVoicePadMs('') === 1000, normalizeVoicePadMs('500') === 500), 'normalize');
+check('voicePad：默认/上限常量 1000/3000', allTrue(VOICE_PAD_MS_DEFAULT === 1000, VOICE_PAD_MS_MAX === 3000), `${VOICE_PAD_MS_DEFAULT}/${VOICE_PAD_MS_MAX}`);
+
+// 纯函数：padAudioWithSilence 用注入的 runImpl 模拟 ffmpeg，不依赖真实二进制。
+const padSrc = path.join(OUT_DIR_TMP, 'pad-src.wav');
+fs.mkdirSync(OUT_DIR_TMP, { recursive: true });
+fs.writeFileSync(padSrc, tinyWav());
+let fakeRunArgs = null;
+const fakeRunOk = (bin, args) => {
+  fakeRunArgs = { bin, args };
+  const out = args[args.length - 1];
+  fs.writeFileSync(out, Buffer.concat([tinyWav(), Buffer.alloc(2400)]));
+  return { status: 0, stderr: '' };
+};
+const padOk = padAudioWithSilence(padSrc, 1000, { runImpl: fakeRunOk });
+check('voicePad 纯函数：默认 1000ms → 生成新文件且 padded=true', allTrue(padOk.ok === true, padOk.padded === true, fs.existsSync(padOk.path)), JSON.stringify({ ok: padOk.ok, padded: padOk.padded }));
+check('voicePad 纯函数：ffmpeg 参数含 adelay=1000 与 apad=pad_dur=1', allTrue(fakeRunArgs.args.some((a) => String(a) === 'adelay=1000,apad=pad_dur=1'), fakeRunArgs.args.some((a) => String(a) === 'pcm_s16le')), fakeRunArgs.args.filter((a) => String(a).includes('adelay')).join(','));
+check('voicePad 纯函数：输出无水印后缀 .voicepad-*.wav', allTrue(padOk.path.includes('.voicepad-'), padOk.path.endsWith('.wav')), path.basename(padOk.path));
+fs.unlinkSync(padOk.path);
+
+const padOff = padAudioWithSilence(padSrc, 0, { runImpl: fakeRunOk });
+check('voicePad 纯函数：pad=0 → 返回原路径、不调 ffmpeg', allTrue(padOff.ok === true, padOff.padded === false, padOff.path === padSrc), padOff.path);
+
+let calledFail = false;
+const padFail = padAudioWithSilence(padSrc, 1000, { runImpl: () => { calledFail = true; return { status: 1, stderr: 'boom' }; } });
+check('voicePad 纯函数：ffmpeg 失败 → ok=false、code=FFMPEG_FAILED', allTrue(calledFail === true, padFail.ok === false, padFail.code === 'FFMPEG_FAILED'), padFail.code);
+
+// 端到端（注入 ffmpeg mock）：默认 1000 → 发的是 padded 临时文件，发完被清理。
+writeConfig(baseConfig({ voiceReplyEnabled: true, voiceReplyKeepText: false }));
+const callsPad = [];
+// 通过真实 PATH 上的 ffmpeg 跑端到端：makeFetchImpl 记下的 file 即发送侧最终选中的音频路径。
+const rtPad = createQqBridgeRuntime({ log: () => {}, fetchImpl: makeFetchImpl(callsPad) });
+const e2eOut = await rtPad.sendReply('private', '10001', '首尾留白端到端测试。');
+const e2eRecord = callsOf(callsPad, 'record')[0];
+check('voicePad 端到端：默认配置下语音仍成功发出', allTrue(e2eOut === true, callsOf(callsPad, 'record').length === 1), `sent=${e2eOut} record=${callsOf(callsPad, 'record').length}`);
+check('voicePad 端到端：发出的是 .voicepad- 临时文件（已加静音）', allTrue(typeof e2eRecord.file === 'string', e2eRecord.file.includes('.voicepad-'), fs.existsSync(e2eRecord.file) === false), path.basename(e2eRecord.file));
+const e2eDir = path.dirname(e2eRecord.file);
+check('voicePad 端到端：临时文件发完即清理（目录无残留 .voicepad-）', fs.readdirSync(e2eDir).filter((f) => f.includes('.voicepad-')).length === 0, 'no-residue');
+
+// 配置 0 → 直接发 TTS 原文件（无 .voicepad- 后缀）。
+writeConfig(baseConfig({ voiceReplyEnabled: true, voiceReplyKeepText: false, voicePadMs: 0 }));
+const callsNoPad = [];
+const rtNoPad = createQqBridgeRuntime({ log: () => {}, fetchImpl: makeFetchImpl(callsNoPad) });
+await rtNoPad.sendReply('private', '10001', '不加静音这句。');
+const noPadFile = callsOf(callsNoPad, 'record')[0].file;
+check('voicePad 端到端：配置 0 → 发原 wav（无 .voicepad- 后缀）', allTrue(typeof noPadFile === 'string', noPadFile.includes('.voicepad-') === false), path.basename(noPadFile));
+
+// padding 失败 → 用原音频发送、不崩、有日志（注入假的 ffmpeg 路径让 spawnSync 失败）。
+writeConfig(baseConfig({ voiceReplyEnabled: true, voiceReplyKeepText: false, voicePadMs: 1000 }));
+const callsPadFail = [];
+const logsPadFail = [];
+const rtPadFail = createQqBridgeRuntime({ log: (s) => logsPadFail.push(String(s)), fetchImpl: makeFetchImpl(callsPadFail), ffmpegBinImpl: 'definitely-not-a-real-ffmpeg-binary-12345' });
+let padFailThrew = false;
+let padFailOut = null;
+try {
+  padFailOut = await rtPadFail.sendReply('private', '10001', '加静音失败也要发。');
+} catch {
+  padFailThrew = true;
+}
+check('voicePad 降级：padding 失败不抛错', padFailThrew === false, padFailThrew ? 'threw' : 'ok');
+check('voicePad 降级：仍发出语音一条', allTrue(padFailOut === true, callsOf(callsPadFail, 'record').length === 1), `record=${callsOf(callsPadFail, 'record').length}`);
+check('voicePad 降级：发的是原 wav（无 .voicepad- 后缀）', callsOf(callsPadFail, 'record')[0].file.includes('.voicepad-') === false, path.basename(callsOf(callsPadFail, 'record')[0].file));
+check('voicePad 降级：记了失败日志（失败可见）', logsPadFail.some((s) => s.includes('加静音失败')), logsPadFail.filter((s) => s.includes('留白')).slice(0, 2).join(' | '));
+
+// status 暴露 voicePadMs（排障可见）。
+check('voicePad：voiceStatus 回显 voicePadMs', rtPad.voiceStatus().voicePadMs === 1000, JSON.stringify(rtPad.voiceStatus()));
+
 /* ── 收尾 ─────────────────────────────────────────────────────────────────── */
 
-for (const rt of [rtA, rtB, rtB2, rtB3, rtC, rtD, rtE, rtF, rtG, rtH, rtI, rtJ]) {
+for (const rt of [rtA, rtB, rtB2, rtB3, rtC, rtD, rtE, rtF, rtG, rtH, rtI, rtJ, rtPad, rtNoPad, rtPadFail]) {
   rt.stop();
 }
 try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { /* 临时目录清不掉不影响结论 */ }
