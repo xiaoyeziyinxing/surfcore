@@ -36,6 +36,10 @@ import { getBiliScheduler, getDouyinBehavior } from './behavior-runtime.js';
 // 一键启动 + 健康巡检（bootstrap/supervisor）：延迟 3 秒自启，之后每 60 秒探活。
 import { getBootstrap } from './bootstrap.js';
 import { getSupervisor } from './supervisor.js';
+// soul 系统提示段（2026-12-05 阶段 A）：人格 order=260 required / 惦记 order=240。
+// soul.enabled !== true 时一个段都不挂（registerSoulSegments 内部直接返回）。
+import { registerSoulSegments } from './soul-index.js';
+import { readChannels } from './store.js';
 
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { homedir as _hd } from 'node:os';
@@ -146,6 +150,27 @@ export function apply(ctx) {
     plog(`[dsh-channels] 注册异常：${String(error ? error.message : error)}`);
   }
 
+  // soul 系统提示段（2026-12-05 阶段 A）：默认关，开了才挂人格段与惦记段。
+  // 失败只记一行日志 —— soul 挂了不能连累通道层。
+  try {
+    const soulState = registerSoulSegments(ctx, {
+      getSoulConfig: () => {
+        const now = readChannels();
+        return now ? now.soul : {};
+      },
+      getMemoryV2Config: () => {
+        const now = readChannels();
+        return now ? now.memoryV2 : undefined;
+      },
+      log: plog,
+    });
+    if (soulState.enabled !== true) {
+      // 关着的时候不刷日志：默认状态每轮装配都打一行会把日志淹掉。
+    }
+  } catch (error) {
+    plog(`[dsh-channels] soul 段挂载异常：${String(error ? error.message : error)}`);
+  }
+
   // 设置页数据面（可选）：webServer 服务在就挂，不在就跳过。
   try {
     const ws = ctx ? (ctx.webServer ? ctx.webServer : (typeof ctx.get === 'function' ? ctx.get('webServer') : null)) : null;
@@ -171,12 +196,26 @@ export function apply(ctx) {
       sameOrigin,
       requestRejection: rejection,
     });
-    const dispose = ws.register({
-      kind: 'prefix',
-      path: '/dsh-channels/api',
-      handler,
-    });
-    plog(`[dsh-channels] client API 已挂载：/dsh-channels/api（设置页数据面）`);
+    // 2026-12-05 紧急修：宿主偶发对同一插件装配两次时，register 会抛
+    // 「webserver: duplicate prefix route "/dsh-channels/api"」——原实现直接冒泡到外层
+    // catch，QQ 桥 / 派发 / 调度器 / 自启巡检全部不启动（06:54 那次启动的事故）。
+    // duplicate 视为「已挂载过」幂等跳过；其它错误维持原语义往外抛。
+    let dispose = null;
+    try {
+      dispose = ws.register({
+        kind: 'prefix',
+        path: '/dsh-channels/api',
+        handler,
+      });
+      plog(`[dsh-channels] client API 已挂载：/dsh-channels/api（设置页数据面）`);
+    } catch (regError) {
+      const regMsg = String(regError ? regError.message : regError);
+      if (regMsg.indexOf('duplicate') >= 0) {
+        plog('[dsh-channels] client API 前缀已挂载过（宿主重复装配），跳过重复注册，子系统照常启动');
+      } else {
+        throw regError;
+      }
+    }
     // 派发运行时（Phase C）：异步启动，不阻塞插件装配；失败只记日志（/dispatch 端点会回结构化错误）。
     try {
       getDispatchService(plog).then((svc) => {

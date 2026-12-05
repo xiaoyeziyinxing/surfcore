@@ -169,6 +169,28 @@ function shortError(error) {
   return String(error);
 }
 
+/**
+ * text 归一（2026-12-05 紧急修）：任何来路的 text/summary/content 进字符串处理前一律过这里。
+ * 背景：内核对投进会话的文本做 interpolate（text.indexOf('{{')），数组/对象/undefined
+ * 一旦漏过归一就会以 `text.indexOf is not a function` 让整轮在第一步之前失败。
+ * 规则：undefined/null → 空串；数组 → 各元素 String 后按行拼（多条消息语义 = 逐行原文）；
+ * 其余 → String()。字符串原样透传（composePrompt 纯原话透传语义不变）。
+ */
+function textToLine(value) {
+  if (value === undefined) return '';
+  if (value === null) return '';
+  if (Array.isArray(value) === true) {
+    const parts = [];
+    for (const one of value) {
+      if (one === undefined) continue;
+      if (one === null) continue;
+      parts.push(String(one));
+    }
+    return parts.join('\n');
+  }
+  return String(value);
+}
+
 /* ── 配置 ─────────────────────────────────────────────────────────────────── */
 
 /** qqBridge 段默认值（channels.json 里缺什么补什么）。 */
@@ -337,7 +359,7 @@ export function createMergeQueue(opts = {}) {
     const now = nowFn();
     const entry = pending.get(key);
     if (entry) {
-      const text = String(item.text === undefined ? '' : item.text);
+      const text = textToLine(item.text);
       entry.text = entry.text === '' ? text : `${entry.text}\n${text}`;
       entry.lastAt = now;
       entry.atMe = entry.atMe === true ? true : item.atMe;
@@ -347,7 +369,7 @@ export function createMergeQueue(opts = {}) {
       key,
       kind: item.kind,
       targetId: item.targetId,
-      text: String(item.text === undefined ? '' : item.text),
+      text: textToLine(item.text),
       atMe: item.atMe,
       botId: item.botId,
       firstAt: now,
@@ -1180,7 +1202,7 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
     ensureInboxLoaded();
     const key = String(entry.key === undefined ? '' : entry.key);
     if (key === '') return { queued: false, dropped: false, length: 0 };
-    const text = String(entry.text === undefined ? '' : entry.text).trim();
+    const text = textToLine(entry.text).trim();
     if (text === '') return { queued: false, dropped: false, length: inboxCountOf(key) };
     const item = {
       key,
@@ -1451,7 +1473,9 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
    * agent 需要背景时自己用 v2 记忆工具按需读取。
    */
   function composePrompt(key, text) {
-    return String(text === undefined ? '' : text);
+    // 2026-12-05 紧急修：归一收口在这里——数组按行拼、undefined 给空串，绝不让非字符串
+    // 漏进 session/prompt（内核 interpolate 对 text 调 indexOf，非字符串整轮崩）。
+    return textToLine(text);
   }
 
   /** 轮询一轮（session/wait 1 秒；老宿主回落 session/state）。 */

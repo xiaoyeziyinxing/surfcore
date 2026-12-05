@@ -378,7 +378,7 @@ T = 0;
   check('静态：handleIncoming 走 mergeQueue.push', bridge.includes('mergeQueue.push('), '缺 push 接线');
   check('静态：tick 走 mergeQueue.tick', bridge.includes('mergeQueue.tick()'), '缺 tick 接线');
   check('静态：inFlight 走 mergeQueue.has', bridge.includes('mergeQueue.has(key)'), '缺 has 接线');
-  check('静态：composePrompt 仍是纯原话透传', bridge.includes('return String(text === undefined ? \'\' : text);'), 'composePrompt 语义被改动');
+  check('静态：composePrompt 仍是纯原话透传（textToLine 收口）', bridge.includes('return textToLine(text);'), 'composePrompt 语义被改动');
   const client = read(path.join(PLUGIN_ROOT, 'lib', 'client.js'));
   check('静态：设置页有合并等待输入框', client.includes('多条消息合并等待（秒）'), '缺文案');
   check('静态：设置页有最长等待输入框', client.includes('最长等待（秒）'), '缺文案');
