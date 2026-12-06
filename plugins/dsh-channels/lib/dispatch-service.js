@@ -965,7 +965,7 @@ async function defaultBridgeFactory() {
 /* ── 工作回报口语化（2026-12-05）：回报先滤成大白话再出门，技术串绝不念出去 ── */
 
 /** 口语化兜底句：整段技术串滤不出人话时只发这一句（刻意不与 qq-bridge 的 SIMPLIFY_FALLBACK 共用文案）。 */
-export const HUMANIZE_FALLBACK = '弄好了，细节在 DSH 里';
+export const HUMANIZE_FALLBACK = '弄好啦，细节在 DSH 里';
 
 /** 清洗链：整段抹掉技术串（代码块/网址/盘符路径/文件名/驼峰与下划线标识符/命令与旗标/长混合编号/JSON 碎片/代码符号/emoji）。 */
 const REPORT_STRIP_PATTERNS = [
@@ -1096,7 +1096,7 @@ export function humanizeReport(raw) {
   //    清洗后正文超过 120 字说明展示的只是截选 —— 末条补「，细节在 DSH 里」，
   //    裁切预算让给标记（最后一句最多留 29 字），保证每条仍 ≤40 字、总量仍 ≤120 字。
   if (body.length > REPORT_MAX_CHARS) {
-    const marker = '，细节在 DSH 里';
+    const marker = '，细节在 DSH 里，先这样啦';
     const budget = 40 - marker.length - 1;
     const lastRaw = chosen[chosen.length - 1];
     let tail = lastRaw;

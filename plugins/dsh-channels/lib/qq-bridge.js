@@ -104,7 +104,7 @@ export const REPLY_TIMEOUT_NOTICE = '这个任务还在跑，我先忙完再回�
  * 派发确认（2026-12-06 主人铁律）：工作类消息派出去后本体只回这一句短确认
  * （紫轩口吻、不超过 20 字），本轮不再投聊天会话；结果由派发回报链路做完直发 QQ。
  */
-export const DISPATCH_ACK = '在弄了，好了跟你说。';
+export const DISPATCH_ACK = '在弄了在弄了，催什么呀，好了叫你。';
 /**
  * 宿主 HTTP 单次调用超时（2026-12-04）：createDshClient 默认仅 10000 毫秒，
  * 长任务期间宿主忙，session/wait 这次 RPC 很容易超过 10 秒直接 abort，
