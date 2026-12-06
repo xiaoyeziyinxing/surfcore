@@ -13,7 +13,7 @@
  * - 本文件不使用逻辑与/或运算符（&& / || / ??），一律 if 分支或三元。
  */
 import fs from 'node:fs';
-import { readChannels } from './store.js';
+import { readChannels, expandPathIn } from './store.js';
 
 export const BOOTSTRAP_ORDER = [
   'dsh',
@@ -70,12 +70,14 @@ export function dispatchWanted(cfg) {
   return false;
 }
 
-/** 判定 B站 调度是否具备启动条件：开关 + cookie 文件存在。 */
+/** 判定 B站 调度是否具备启动条件：开关 + cookie 文件存在。
+ *  2026-12-06：credFile 可能是 `$DSH_HOME\...` 占位串，必须展开后再判存在，
+ *  否则 existsSync 恒为 false → 调度器被判「cookie 文件不存在」永远不启动。 */
 export function biliWanted(cfg, credFile) {
   const c = plainObject(cfg) ? cfg : {};
   const bili = plainObject(c.biliScheduler) ? c.biliScheduler : {};
   if (bili.enabled !== true) return { ok: false, detail: 'B站 调度器未开启' };
-  const file = String(credFile ? credFile : '');
+  const file = expandPathIn(String(credFile ? credFile : ''));
   if (!file) return { ok: false, detail: 'B站 cookie 未配置' };
   try {
     if (!fs.existsSync(file)) return { ok: false, detail: 'B站 cookie 文件不存在' };
@@ -140,7 +142,10 @@ function defaultModules() {
     async biliScheduler() {
       const { getBiliScheduler, biliCredFile } = await import('./behavior-runtime.js');
       const cfg = readChannels();
-      const wanted = biliWanted(cfg.biliScheduler, biliCredFile());
+      // 2026-12-06：这里以前传的是 cfg.biliScheduler，而 biliWanted 的签名要整个 cfg
+      // （它自己取 cfg.biliScheduler）。参数错位导致 c.biliScheduler 恒为 undefined，
+      // 于是永远返回「B站 调度器未开启」——即使配置里 enabled=true。
+      const wanted = biliWanted(cfg, biliCredFile());
       if (!wanted.ok) return { ok: true, detail: `${wanted.detail}（跳过）`, skipped: true };
       const scheduler = getBiliScheduler();
       scheduler.start();

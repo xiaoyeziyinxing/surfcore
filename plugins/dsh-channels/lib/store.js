@@ -58,7 +58,35 @@ export const VOICE_DEFAULTS = {
   maxChars: 120,
   character: '',
   outDir: '',
+  // 情绪风格 id（voice.js VOICE_STYLES 里的 id；空 = 不加情绪）。自定义描述非空时优先用自定义。
+  styleId: '',
+  styleInstructions: '',
+  // 情绪跟随（2026-12-03）：true = styleId/styleInstructions 都为空时，按 surfcore 的
+  // 当前情绪（state/emotion.json）自动映射风格并注入；false = 完全不自动注入情绪。
+  emotionFollow: true,
+  // 音色包目录覆盖（.breeze 所在目录；空 = %LOCALAPPDATA%\breeze-tts2\voices）。
+  voicesDir: '',
 };
+
+/**
+ * 配置里的路径变量展开（2026-12-06）。
+ *
+ * 为什么要有：channels.json 里的 credFile / homeDir 可能是从模板原样抄进来的占位串，
+ * 例如字面量 `$DSH_HOME\surfcore\bili\credentials.json`。以前 readCred 直接把它当路径
+ * 去 fs.readFileSync，必然 ENOENT——B站 私信轮询于是每 10 分钟失败一次，永远走不到
+ * aiRound，也就永远走不到派发闸门（日志里「私信轮询失败：没有凭据文件」就是这个）。
+ *
+ * 只在**读**的时候展开，不写回配置：用户已经写下的值一个字都不改，只让代码正确读到它。
+ * 认三种前缀：$DSH_HOME、%USERPROFILE%、~。
+ */
+export function expandPathIn(value) {
+  const raw = String(value === undefined ? '' : (value === null ? '' : value));
+  if (raw === '') return '';
+  if (raw.startsWith('$DSH_HOME')) return DSH_HOME + raw.slice('$DSH_HOME'.length);
+  if (raw.startsWith('%USERPROFILE%')) return HOME + raw.slice('%USERPROFILE%'.length);
+  if (raw.startsWith('~')) return HOME + raw.slice(1);
+  return raw;
+}
 
 /** 是不是「普通对象」（非数组、非 null）。替代 b && typeof b === 'object' 的写法。 */
 function isPlainObject(v) {
@@ -75,6 +103,89 @@ function errText(error) {
   return String(error);
 }
 
+/** soul 段（2026-12-05 阶段 A）：人格/笔记/日记/惦记/心情镜像的开关。
+ *  默认全关 —— 装上去与改造前逐字节等价，开关打开才注册工具与系统提示段。 */
+export const SOUL_DEFAULTS = {
+  enabled: false,
+  source: 'v2',
+  mirror: false,
+};
+
+/** soul 段合并（确保新字段补齐，旧文件升级安全）。 */
+function readSoul(rawSoul) {
+  const out = { ...SOUL_DEFAULTS };
+  if (!isPlainObject(rawSoul)) return out;
+  out.enabled = rawSoul.enabled === true;
+  if (typeof rawSoul.source === 'string') {
+    if (rawSoul.source.trim() !== '') out.source = rawSoul.source.trim();
+  }
+  out.mirror = rawSoul.mirror === true;
+  if (typeof rawSoul.v2ModulePath === 'string') {
+    if (rawSoul.v2ModulePath.trim() !== '') out.v2ModulePath = rawSoul.v2ModulePath.trim();
+  }
+  if (typeof rawSoul.v2DataDir === 'string') {
+    if (rawSoul.v2DataDir.trim() !== '') out.v2DataDir = rawSoul.v2DataDir.trim();
+  }
+  if (isPlainObject(rawSoul.persona)) out.persona = rawSoul.persona;
+  return out;
+}
+
+/** douyinComments 段（2026-12-05 阶段 A）：channels 自己的抖音评论模块开关。
+ *  默认关 —— 装上去与改造前行为一致；enabled:true 才注册 douyin_comments_* 工具。 */
+export const DOUYIN_COMMENTS_DEFAULTS = {
+  enabled: false,
+  perSession: 5,
+  maxChars: 60,
+  perHour: 6,
+  perDay: 30,
+  dedupeHours: 168,
+  bannedWords: '',
+  withReplies: true,
+  maxComments: 20,
+  timeoutMs: 180000,
+  homeDir: '',
+  browser: '',
+  // 阶段 B：自动刷视频链路子开关（默认关，与手动评论工具共存）
+  autoWatch: false,
+  autoScrollWhen: 'uptime',
+  autoScrollWindows: [],
+  autoScrollWindowPer: [],
+  autoScrollPerDay: 5,
+  autoScrollSpread: 'spread',
+  autoScrollMaxAgeHours: 48,
+  autoScrollSkipNicks: '豆包,抖音求真',
+  autoScrollSkipPureMention: true,
+  autoScrollReplyPerVideo: 1,
+  autoScrollAnalyze: false,
+  autoScrollMinDescLen: 0,
+  autoScrollMinComments: 0,
+  feedDedupeHours: 168,
+  autoScrollTickMinutes: 1,
+  // 通知互动（阶段 C）：默认关，沿用 autoWatch 总开关。
+  notify: false,
+  notifyTypes: '31,45',
+  notifyScanMinutes: 10,
+  notifyMaxPerRound: 3,
+  notifyMaxAgeHours: 48,
+  notifySkipPureMention: true,
+  notifySkipNicks: '',
+  notifyAnnounceMinutes: 40,
+  notifyTimeoutMs: 90000,
+};
+
+/** douyinComments 段合并（缺字段补默认，旧文件升级安全）。 */
+function readDouyinComments(rawDyc) {
+  const out = { ...DOUYIN_COMMENTS_DEFAULTS };
+  if (!isPlainObject(rawDyc)) return out;
+  const keys = Object.keys(out);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    const v = rawDyc[k];
+    if (v !== undefined) out[k] = v;
+  }
+  out.enabled = out.enabled === true;
+  return out;
+}
 function emptyConfig() {
   return {
     version: 1,
@@ -112,6 +223,10 @@ function emptyConfig() {
     },
     // 语音通道（第二步）：配置仍在同一份文件里，只是独立成段。
     voice: { ...VOICE_DEFAULTS },
+    // soul 段（2026-12-05 阶段 A）：默认关，开了才注册 soul_* 工具与人格段。
+    soul: { ...SOUL_DEFAULTS },
+    // douyinComments 段（2026-12-05 阶段 A）：默认关，开了才注册评论两工具。
+    douyinComments: { ...DOUYIN_COMMENTS_DEFAULTS },
   };
 }
 
@@ -183,6 +298,10 @@ export function readChannels() {
   if (!merged.owner.qq) merged.owner.qq = DEFAULT_OWNER_QQ;
   // 语音段单独归一（补默认值；route 只认 local/cloud）。
   merged.voice = readVoice(isPlainObject(merged.voice) ? merged.voice : {});
+  // soul 段单独归一（2026-12-05 阶段 A）：缺字段补默认，enabled 只认严格 true。
+  merged.soul = readSoul(isPlainObject(merged.soul) ? merged.soul : {});
+  // douyinComments 段单独归一（2026-12-05 阶段 A）：缺字段补默认，enabled 只认严格 true。
+  merged.douyinComments = readDouyinComments(isPlainObject(merged.douyinComments) ? merged.douyinComments : {});
   return merged;
 }
 
@@ -258,6 +377,10 @@ export function voiceView(cfg) {
     maxChars: Number(v.maxChars) > 0 ? Number(v.maxChars) : VOICE_DEFAULTS.maxChars,
     character: v.character,
     outDir: v.outDir ? maskPathIn(v.outDir) : '',
+    styleId: v.styleId ? String(v.styleId) : '',
+    styleInstructions: v.styleInstructions ? String(v.styleInstructions) : '',
+    emotionFollow: v.emotionFollow !== false,
+    voicesDir: v.voicesDir ? maskPathIn(v.voicesDir) : '',
   };
 }
 

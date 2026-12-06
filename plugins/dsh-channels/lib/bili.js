@@ -1,31 +1,21 @@
 /**
  * B站 通道适配器（cookie 直连 HTTP API，不需要浏览器常驻）。
  *
- * ## 复用而不是重写
+ * ## 2026-12-02 第二棒：完全独立化
  *
- * 真正干活的是 surfcore 包的工具链（tools/bili.mjs → commands/dm.mjs / comment.mjs 等），
- * 它们已经带了额度闸门、出站身份闸、去重、互关校验。这里只做两件事：
- *   ① 探活：读 cookie → 调 x/web-interface/nav 验证登录态
- *   ② 发送：按 target 类型 spawn 对应的既有脚本，参数原样透传
+ * 写操作（私信/评论/动态）现在走**本包内置**的工具链 lib/bili-send/：
+ *   · cli.mjs       统一入口（路由到 commands/）
+ *   · commands/dm.mjs       私信（只发主人 + 必须互关 + 一天锁定 1 人，写死）
+ *   · commands/comment.mjs  评论（四本账额度 + 鱼群保护 + 出站身份闸）
+ *   · commands/dynamic.mjs  动态
+ *   · commands/quota.mjs    限额闸（额度账本）
+ *   · lib/outbound-guard.mjs 出站身份/隐私闸（读 src/ 的三份闸）
  *
- * ## 2026-12-02 拆包后的依赖探测（跨包依赖不再走隐式相对路径）
+ * 安全闸一条不少：interact.enabled（沉默逛）、quota（额度）、outbound-guard
+ * （出站身份/个人信息/私人经历回声）。与 surfcore 里的同名脚本同源同判。
  *
- * 本包（dsh-channels）曾经寄居在 surfcore 里，当时用 `HERE/../..` 就能找到
- * tools/bili.mjs；拆出来之后这是**隐式相对路径假设**，装到别的 profile 就断。
- * 现在按优先级探测，全部失败时给出结构化报错（fail-loud，绝不静默降级成 fetch）：
- *
- *   ① 显式路径：channels.json 的 bili.biliTools 字段（换电脑后向导会写）
- *   ② 环境变量：SURFCORE_BILI_TOOLS
- *   ③ import.meta.resolve('surfcore')：dsh-channels 和 surfcore 装在同一个
- *      node_modules（profile 根）时直接命中 —— 这是 DSH 装机后的标准形态
- *   ④ 兜底：保留一次旧布局猜测（…/surfcore 目录在 dsh-channels 旁边），且
- *      必须通过「bili.mjs + commands/dm.mjs 同时存在」的指纹校验才采用
- *
- * ## 为什么发送必须走子进程而不是直接 fetch
- *
- * B站 私信/评论的写操作背后有三道闸：`interact.enabled`、`quota-gate`、
- * `outbound-guard`（身份/隐私/私人经历）。它们都在脚本里，直接 fetch 会绕过全部三道。
- * 所以统一入口只负责路由，判定交给既有脚本 —— 这就是「不重写能用的部分」。
+ * 兼容性：channels.json 的 bili.biliTools 字段仍在，但只作**显式覆盖**用；
+ * 不填就走本包内置工具链 —— surfcore 停了/卸了完全不影响本包发送。
  *
  * ## 编码约定
  *
@@ -36,94 +26,58 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { expandPathIn } from './store.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOME = process.env.USERPROFILE ? process.env.USERPROFILE : os.homedir();
 const DSH_HOME = process.env.DSH_HOME ? process.env.DSH_HOME : path.join(HOME, '.dsh');
 
-/** 指纹校验：这个目录必须长得像 surfcore 的 tools/（入口 + 私信脚本都在）。 */
-function looksLikeSurfcoreTools(dir) {
-  if (!dir) return false;
-  const entry = path.join(dir, 'bili.mjs');
-  const dm = path.join(dir, 'commands', 'dm.mjs');
-  try {
-    if (!fs.existsSync(entry)) return false;
-    if (!fs.existsSync(dm)) return false;
-    return true;
-  } catch {
-    return false;
-  }
+/** 本包内置工具链入口（cli.mjs），随包分发，永远存在（除非装漏文件）。 */
+function localCli() {
+  return path.join(HERE, 'bili-send', 'cli.mjs');
 }
 
 /**
- * 定位 surfcore 的 tools/bili.mjs。
- * 返回 { ok, file, via } 或 { ok:false, code, error, hint } —— 永远结构化，不静默。
+ * 解析 B站 工具链位置。返回 { ok, file, via }。
+ * 独立化后只有两种来源：
+ *   ① 显式覆盖：channels.json 的 bili.biliTools（换工具链时用，仍做指纹校验）
+ *   ② 本包内置 lib/bili-send/cli.mjs（默认，不再依赖 surfcore）
  */
 export function resolveBiliTools(explicit) {
-  // ① 显式：调用方（channels.json 的 bili.biliTools）说了算
   if (explicit) {
     const p = path.resolve(String(explicit));
-    if (looksLikeSurfcoreTools(path.dirname(p))) {
-      return { ok: true, file: p, via: 'config' };
-    }
-  }
-  // ② 环境变量
-  const envP = String(process.env.SURFCORE_BILI_TOOLS ? process.env.SURFCORE_BILI_TOOLS : '').trim();
-  if (envP) {
-    const p = path.resolve(envP);
-    if (looksLikeSurfcoreTools(path.dirname(p))) {
-      return { ok: true, file: p, via: 'env:SURFCORE_BILI_TOOLS' };
-    }
-  }
-  // ③ 同一个 node_modules 里的 surfcore 包（DSH profile 标准形态）
-  let surfPkgUrl = '';
-  try {
-    surfPkgUrl = import.meta.resolve('surfcore');
-  } catch {
-    surfPkgUrl = '';
-  }
-  if (surfPkgUrl) {
+    const dir = path.dirname(p);
     try {
-      const surfPkgDir = path.dirname(fileURLToPath(surfPkgUrl));
-      const p = path.join(surfPkgDir, 'tools', 'bili.mjs');
-      if (looksLikeSurfcoreTools(path.join(surfPkgDir, 'tools'))) {
-        return { ok: true, file: p, via: 'surfcore-package' };
+      const hasEntry = fs.existsSync(p);
+      const hasDm = fs.existsSync(path.join(dir, 'commands', 'dm.mjs'));
+      if (hasEntry) {
+        if (hasDm) {
+          return { ok: true, file: p, via: 'config-override' };
+        }
       }
     } catch {
-      /* resolve 失败就继续走兜底 */
+      /* 探测失败就回落内置 */
     }
   }
-  // ④ 旧布局兜底：dsh-channels 与 surfcore 平级（开发仓库里的形态）。
-  //    必须过指纹校验，否则宁可报错也不拿一个不是 tools/ 的目录去 spawn。
-  const guess = path.resolve(HERE, '..', '..', '..', 'surfcore', 'tools', 'bili.mjs');
-  if (looksLikeSurfcoreTools(path.dirname(guess))) {
-    return { ok: true, file: guess, via: 'sibling-layout' };
-  }
-  const DSH_PROFILES = path.join(DSH_HOME, 'profiles');
-  let profDirs = [];
+  const local = localCli();
   try {
-    profDirs = fs.readdirSync(DSH_PROFILES);
-  } catch {
-    profDirs = [];
-  }
-  for (let i = 0; i < profDirs.length; i += 1) {
-    const p = path.join(DSH_PROFILES, profDirs[i], 'node_modules', 'surfcore', 'tools', 'bili.mjs');
-    if (looksLikeSurfcoreTools(path.dirname(p))) {
-      return { ok: true, file: p, via: `profiles/${profDirs[i]}` };
+    if (fs.existsSync(local)) {
+      return { ok: true, file: local, via: 'builtin' };
     }
+  } catch {
+    /* fallthrough */
   }
   return {
     ok: false,
     code: 'BILI_TOOLS_MISSING',
-    error: '找不到 surfcore 的 tools/bili.mjs（B站 通道的写操作全靠它，本包不内置副本）',
-    hint: '装上 surfcore 插件（与本插件同一 profile），或在 channels.json 的 bili.biliTools 写 tools/bili.mjs 的绝对路径，或设环境变量 SURFCORE_BILI_TOOLS',
+    error: '本包内置的 lib/bili-send/cli.mjs 不见了（装漏文件）',
+    hint: '重新安装 dsh-channels 插件（plugin_manager install_bundle）',
   };
 }
 
-/** 当前解析结果（doctor / setup 共用；每次调用重新解析，跟随配置变化）。 */
+/** 当前解析结果（doctor / setup 共用；每次调用重新解析）。 */
 export function biliToolsState(explicit) {
-  const r = resolveBiliTools(explicit);
-  return r;
+  return resolveBiliTools(explicit);
 }
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -145,7 +99,10 @@ function readJson(file, fallback) {
 }
 
 /** 读 cookie 文件。兼容两种键名（sessdata / SESSDATA），避免手抄时大小写不一致。 */
-export function readCred(file) {
+export function readCred(credFile) {
+  // 2026-12-06：配置里可能写的是 `$DSH_HOME\...` 这种占位前缀，直接当路径读必然 ENOENT。
+  // 只在读时展开（expandPathIn 不写回配置），用户已写的值一个字不改。
+  const file = expandPathIn(credFile);
   const raw = readJson(file, null);
   if (!raw) return { ok: false, code: 'NO_CRED_FILE', error: `没有凭据文件：${file}` };
   const sessdata = String(raw.sessdata ? raw.sessdata : (raw.SESSDATA ? raw.SESSDATA : '')).trim();
@@ -174,13 +131,12 @@ export function readCred(file) {
   };
 }
 
-/** 探活：先确认工具链在不在，再调 nav 验证登录态（轻量、只读、不改任何状态）。 */
+/** 探活：确认内置工具链在，再调 nav 验证登录态（轻量、只读、不改任何状态）。 */
 export async function status(cfg) {
   const file = String(cfg.credFile ? cfg.credFile : '');
   if (!file) {
     return { channel: 'bili', ready: false, code: 'NO_CRED_PATH', detail: 'channels.json 里没有 bili.credFile', fix: 'node dsh-channels/tools/channels.mjs setup --only bili' };
   }
-  // 工具链探测（拆包后新增）：写操作靠 surfcore 的脚本，没有它状态就是「半就绪」。
   const tools = resolveBiliTools(cfg.biliTools);
   if (tools.ok !== true) {
     return { channel: 'bili', ready: false, code: tools.code, detail: tools.error, fix: tools.hint };
@@ -242,20 +198,15 @@ export async function status(cfg) {
   }
 }
 
-/** 解析结果缓存（resolve 失败时是 null；biliTools 变化后由 store 的 patch 触发不了缓存 —— 干脆不缓存，每次 send 前解析一次，开销可忽略）。 */
-function biliEntry(explicit) {
-  return resolveBiliTools(explicit);
-}
-
 function runBili(explicit, args, timeoutMs) {
-  const entry = biliEntry(explicit);
+  const entry = resolveBiliTools(explicit);
   if (entry.ok !== true) {
     return { status: -1, stdout: '', stderr: '', missing: entry };
   }
   const r = spawnSync(process.execPath, [entry.file, ...args], {
     encoding: 'utf8',
     timeout: timeoutMs ? timeoutMs : 120000,
-    cwd: path.dirname(path.dirname(entry.file)),
+    cwd: path.dirname(entry.file),
     windowsHide: true,
   });
   const stdout = r.stdout ? String(r.stdout) : '';
@@ -274,7 +225,7 @@ function missingResult(entry) {
 }
 
 /**
- * 私信主人：走 surfcore 既有的 tools/commands/dm.mjs。
+ * 私信主人：走本包内置 commands/dm.mjs（与 surfcore 同源）。
  *
  * 为什么只给一条路：dm.mjs 里写死了「只发主人 + 必须互关 + 一天锁 1 个收信人」，
  * 那是 B站 风控下唯一能长期活着的姿势。适配器不提供任何绕过开关。
@@ -289,7 +240,7 @@ function sendDm(cfg, options, text, dry) {
     ok: okSent,
     channel: 'bili',
     code: okSent ? (dry ? 'DRY_RUN' : 'SENT') : 'DM_FAILED',
-    detail: okSent ? (dry ? '预检通过（--dry，未真的发出）' : '已交给 dm.mjs 发送，看它打印的回读') : `dm.mjs 退出码 ${r.status}`,
+    detail: okSent ? (dry ? '预检通过（--dry，未真的发出）' : '已交给内置 dm.mjs 发送，看它打印的回读') : `dm.mjs 退出码 ${r.status}`,
     output: `${r.stdout}${r.stderr}`.slice(0, 1200),
     hint: okSent ? '' : '常见原因：没互关 / 今天已锁定别的收信人 / 额度用完；看 output 里的原因',
   };
@@ -349,7 +300,7 @@ export async function send(cfg, options) {
       return { ok: false, channel: 'bili', code: 'BAD_TARGET', error: 'comment: 后面要跟 BV 号', hint: '例如 comment:BV1xx411c7mD' };
     }
     // comment.mjs 的参数是 --oid / --bvid / --message（不是 --msg）；
-    // 只给 bvid 时它自己用 WBI 换 aid（见 tools/commands/comment.mjs 的 recon 分支）。
+    // 只给 bvid 时它自己用 WBI 换 aid（见 commands/comment.mjs 的 recon 分支）。
     const args = ['comment', '--bvid', bvid, '--message', text];
     args.push(dry ? '--dry' : '--go');
     const r = runBili(cfg.biliTools, args, 180000);
@@ -359,7 +310,7 @@ export async function send(cfg, options) {
       ok: okSent,
       channel: 'bili',
       code: okSent ? (dry ? 'DRY_RUN' : 'SENT') : 'COMMENT_FAILED',
-      detail: okSent ? (dry ? '预检通过（--dry，未真的发出）' : '已交给 comment.mjs 发送') : `comment.mjs 退出码 ${r.status}`,
+      detail: okSent ? (dry ? '预检通过（--dry，未真的发出）' : '已交给内置 comment.mjs 发送') : `comment.mjs 退出码 ${r.status}`,
       output: `${r.stdout}${r.stderr}`.slice(0, 1200),
       hint: okSent ? '' : '常见原因：额度用完 / 同视频冷却 / 出站身份闸命中；看 output',
     };
@@ -376,7 +327,7 @@ export async function send(cfg, options) {
       ok: okSent,
       channel: 'bili',
       code: okSent ? (dry ? 'DRY_RUN' : 'SENT') : 'DYNAMIC_FAILED',
-      detail: okSent ? (dry ? '预检通过（--dry，未真的发出）' : '已交给 dynamic.mjs 发送') : `dynamic.mjs 退出码 ${r.status}`,
+      detail: okSent ? (dry ? '预检通过（--dry，未真的发出）' : '已交给内置 dynamic.mjs 发送') : `dynamic.mjs 退出码 ${r.status}`,
       output: `${r.stdout}${r.stderr}`.slice(0, 1200),
       hint: okSent ? '' : '常见原因：额度 / 冷却 / 出站闸；看 output',
     };
