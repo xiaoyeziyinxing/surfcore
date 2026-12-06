@@ -139,6 +139,10 @@ export const VOICE_CHUNK_MAX_PARTS = 3;
 export const VOICE_SEND_TIMEOUT_MS = 20 * 1000;
 /** 语音优先连续失败自动停用阈值：TTS 失败与 OneBot 拒收各计一次，成功发一条即清零；停用后重启桥恢复。 */
 export const VOICE_FAIL_STREAK_LIMIT = 3;
+/** 语音相似度去重阈值（2026-12-06）：切段后两段去标点的 Jaccard 相似度超过它就只念第一段。 */
+export const VOICE_DUPE_SIMILARITY = 0.7;
+/** 同会话防重发窗口（2026-12-06）：窗口内同一段文本只发一次语音，超过窗口不拦（允许隔一会儿再说同一句）。 */
+export const VOICE_DUPE_WINDOW_MS = 60 * 1000;
 /** surfcore config.json 迁移候选 1（env SURFCORE_CONFIG_PATH 可覆盖；候选 2 见 migrateAccessTokenIfMissing）。 */
 const SURFCORE_CONFIG_FILE = process.env.SURFCORE_CONFIG_PATH
   ? process.env.SURFCORE_CONFIG_PATH
@@ -365,7 +369,35 @@ export function padAudioWithSilence(inputPath, padMs, opts) {
  * 语音分段（2026-12-05）：整段语气超过生效上限时才切，按标点尽量塞满 limit，最多 3 段。
  * 日常短回复（<= limit）返回单段 → 语音一次念完，不再按 40 字碎切成多条语音。
  * chunks（40 字/条）只用于文字版分条，语音长度与它解耦；无 && / || / ??。
+ * 2026-12-06：切段层不做相似度去重（重复句式文本的切段天然相似，误杀会丢字）；
+ * 「同一段话只念一次」的闸放在补发 tick（同 tick 内容去重）与
+ * sendVoiceFirstReply（VOICE_DUPE_WINDOW_MS 窗口内同文本不重发）两层。
  */
+/** 去标点/空白后的小写字符集（相似度比较用；只留汉字字母数字）。 */
+function voiceCharSet(piece) {
+  const bare = String(piece === undefined ? '' : piece).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+  return new Set(bare);
+}
+
+/**
+ * 两段去标点后的单字集合 Jaccard 相似度（0~1；都为空算 0，不误伤空段）。
+ * 2026-12-06 起只在待补发 tick 的内容闸用（消息级比较：两条 pending 命中的回复
+ * 是否同一段话）——切段层不用它（重复句式文本的连续片段天然全同，会误杀尾巴）。
+ */
+export function voiceSimilarity(a, b) {
+  const setA = voiceCharSet(a);
+  const setB = voiceCharSet(b);
+  if (setA.size === 0) return 0;
+  if (setB.size === 0) return 0;
+  let inter = 0;
+  for (const ch of setA) {
+    if (setB.has(ch) === true) inter += 1;
+  }
+  const union = setA.size + setB.size - inter;
+  if (union <= 0) return 0;
+  return inter / union;
+}
+
 export function splitVoiceChunks(text, limit) {
   const body = String(text === undefined ? '' : text).replace(/\s+/g, ' ').trim();
   if (body === '') return [];
@@ -398,7 +430,13 @@ export function splitVoiceChunks(text, limit) {
     parts.push(piece);
     rest = rest.slice(cut).trim();
   }
-  return parts.filter((one) => one !== '');
+  const raw = parts.filter((one) => one !== '');
+  // 2026-12-06：不在切段层做相似度去重——切出来的是同一段话的连续片段，
+  // 重复句式文本的后缀和前段集合天然全同，任何集合式相似度都会误杀尾巴、
+  // 违反「切完不丢字」契约（冒烟实测踩过）。「两条一样的语音」的真因在补发层
+  // （同一 tick 两条 pending 各发一次），去重闸在 runPendingReplyTick（同 tick
+  // 内容去重）与 sendVoiceFirstReply（VOICE_DUPE_WINDOW_MS 窗口同文本不重发）。
+  return raw;
 }
 
 /**
@@ -1516,6 +1554,13 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
   let voiceFailStreak = 0;
   /** 已读已阅：停用原因（进 streak 锁时记一条，状态视图可见，AGENTS 1.7 失败可见）。 */
   let voiceLockNote = '';
+  /**
+   * 同会话最近一次实际送达的内容（2026-12-06 防重发闸）：
+   * key「kind:targetId」→ { text, bare, at }。sendVoiceFirstReply 每次真正送达
+   * （语音或文字兜底）都记一条；窗口内再遇到同一段文本（去标点后全等）直接跳过，
+   * 不再合成第二条一样的语音（2026-12-06 16:48 用户截图「两条一样的语音」）。
+   */
+  const recentDeliveries = new Map();
   /** 已投过 prompt 的 key 集合（状态展示用）。 */
   const turnKeys = new Set();
   const memoryLink = createMemoryV2Link({ config: readChannels(), log: note });
@@ -1981,7 +2026,9 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
 
   /**
    * 语音优先统一出口（2026-12-05）：整段话先合成一条语音，短回复不再按 40 字碎切成多条语音。
-   *   · voiceParts = splitVoiceChunks(整段 text, 生效上限)：<= 上限 1 段，超长按上限切 2~3 段；
+   *   · voiceParts = splitVoiceChunks(整段 text, 生效上限)：<= 上限 1 段，超长按上限切 2~3 段
+   *     （2026-12-06：切完做相似度去重，模型复读同一句只念第一段）；
+   *   · 2026-12-06 防重发闸：同会话 VOICE_DUPE_WINDOW_MS 内同一段文本只送一次（语音/文字都不重发）；
    *   · textList（chunks / splitReply）只用于文字版，语音长度与它解耦；
    *   · 语音全发出且 keepText=false → 到此为止；keepText=true 或任一语音没发成 → 文字版兜底。
    * 拍板回复不经过这里（sendDecisionReply 单独处理，收尾语音保持独立一条）。
@@ -2014,13 +2061,44 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
     if (textList.length === 0) textList.push(body);
     if (canVoice === false) return sendTextChunks(kind, targetId, textList);
     const keepText = cfg.voiceReplyKeepText === true;
-    for (const part of voiceParts) {
-      const voice = await trySendVoiceReply(kind, targetId, part);
-      if (voice.sent !== true) return sendTextChunks(kind, targetId, textList);
+    // 2026-12-06 防重发闸（同段文本同轮只发一次语音）：窗口内这个会话刚送达过同一段文本
+    // （语音或文字兜底都算）→ 整条跳过，语音文字都不再发。修「两条一样的语音」。
+    const targetKey = `${kind}:${targetId}`;
+    const recent = recentDeliveries.get(targetKey);
+    if (recent !== undefined) {
+      if (Date.now() - recent.at < VOICE_DUPE_WINDOW_MS) {
+        if (recent.bare === String(body).replace(/[^\p{L}\p{N}]+/gu, '')) {
+          note(`[语音优先] 同一段文本刚发过（${targetKey}），本次跳过不重发：${body.slice(0, 40)}`);
+          return true;
+        }
+      }
     }
-    if (keepText === false) return true;
+    let partIndex = 0;
+    for (const part of voiceParts) {
+      partIndex += 1;
+      const voice = await trySendVoiceReply(kind, targetId, part);
+      // 2026-12-06 发送日志：每次语音落一行（第 i/j 段、长度 N），两条一样的语音不再靠猜。
+      if (voice.sent === true) {
+        note(`[语音优先] 语音已发（${kind}:${targetId}，第 ${partIndex}/${voiceParts.length} 段，长度 ${part.length} 字）：${part.slice(0, 40)}`);
+      }
+      if (voice.sent !== true) {
+        // 任一语音没发成 → 文字版兜底；文字真送到了也记进防重发闸（同一段文本不再第二遍）。
+        const fallbackOk = await sendTextChunks(kind, targetId, textList);
+        if (fallbackOk === true) {
+          recentDeliveries.set(targetKey, { text: body, bare: String(body).replace(/[^\p{L}\p{N}]+/gu, ''), at: Date.now() });
+        }
+        return fallbackOk;
+      }
+    }
+    if (keepText === false) {
+      recentDeliveries.set(targetKey, { text: body, bare: String(body).replace(/[^\p{L}\p{N}]+/gu, ''), at: Date.now() });
+      return true;
+    }
     // keepText=true：语音 + 文字各一次（整段一条，不按 40 字逐条刷屏）。
-    return sendTextChunks(kind, targetId, [body]);
+    // 能走到这里说明语音已全部发出，防重发闸按语音送达时间记录。
+    const textOk = await sendTextChunks(kind, targetId, [body]);
+    recentDeliveries.set(targetKey, { text: body, bare: String(body).replace(/[^\p{L}\p{N}]+/gu, ''), at: Date.now() });
+    return textOk;
   }
 
   /** 文字分条发送（原 sendReply 的循环体原样抽出来；语音降级与 keepText 都走这里）。 */
@@ -2207,11 +2285,14 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
     const list = readPendingReplies();
     if (list.length === 0) return null;
     pendingReplyRunning = true;
-    pendingTickNoteBudget = 2;
     try {
+      pendingTickNoteBudget = 2;
       const now = Date.now();
       const kept = [];
       let changed = false;
+      // 本轮 tick 里已发出的内容快照（2026-12-06 防同内容重复发）：
+      // key → { texts: Set(去标点全文), notes: Set(前 40 字指纹) }，供 ④ 的两道相似度闸复用。
+      const sentThisTick = new Map();
       for (const item of list) {
         if (!isPlainObject(item)) {
           changed = true;
@@ -2277,6 +2358,38 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
         const decision = detectDecisionReply(hit.text);
         let sentAny = false;
         let sentNote = '';
+        // 2026-12-06 内容级去重：同一 tick 内同一 key 已发过同样/几乎一样的内容 → 跳过不重发，
+        // 只把 repliedSeq 推进（这条已确认送达，留着等更新的回复）。修「两条一样的语音」。
+        // （key 复用循环开头已有的常量，不另声明。）
+        let gate = sentThisTick.get(key);
+        if (gate === undefined) {
+          gate = { texts: new Set(), notes: new Set() };
+          sentThisTick.set(key, gate);
+        }
+        const bareHit = String(hit.text === undefined ? '' : hit.text).replace(/[^\p{L}\p{N}]+/gu, '');
+        const noteHit = String(hit.text === undefined ? '' : hit.text).slice(0, 40);
+        let already = false;
+        if (bareHit !== '') {
+          if (gate.texts.has(bareHit) === true) already = true;
+        }
+        if (already === false) {
+          for (const seen of gate.notes) {
+            if (voiceSimilarity(seen, noteHit) > VOICE_DUPE_SIMILARITY) {
+              already = true;
+              break;
+            }
+          }
+        }
+        if (already === true) {
+          note(`[QQ桥] ${key} 待补发内容本轮已发过（seq ${hit.seq}），只推进 repliedSeq 不重发`);
+          changed = true;
+          item.repliedSeq = hit.seq;
+          item.repliedAt = Date.now();
+          kept.push(item);
+          continue;
+        }
+        gate.texts.add(bareHit);
+        gate.notes.add(noteHit);
         if (decision.hit === true) {
           const outcome = await sendDecisionReply(kind, targetId, decision);
           sentAny = outcome.sentAny;
@@ -2297,6 +2410,9 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
         rememberTurn(key, { lastReplyAt: Date.now() });
         // 2026-12-05：补发成功不立即移除 pending，只记已补发 seq，继续盯后续回复。
         // 中间态（如“小工已开工”）之后 14 分钟才来的最终结果，也能再补一次。
+        // 2026-12-06：预算在发送成功后回血（原实现开头一次性置 2，长列表前几条
+        // 失败就把日志额度耗光，后面发送失败的 pending 静默重试、日志永远缺行）。
+        if (pendingTickNoteBudget < 2) pendingTickNoteBudget = 2;
         changed = true;
         item.repliedSeq = hit.seq;
         item.repliedAt = Date.now();

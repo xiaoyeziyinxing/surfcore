@@ -656,6 +656,72 @@ check('待补发：超期发收尾提示', pendingSent.includes(PENDING_REPLY_GI
 check('待补发：超期后从队列移除', readChannelsJson().bridgePendingReplies.length === 0, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
 check('待补发：收尾文案为中文短句', PENDING_REPLY_GIVEUP_NOTICE.includes('忙完') === true, PENDING_REPLY_GIVEUP_NOTICE);
 
+// 2026-12-06 修「两条一样的语音」：同一 tick 里两条 pending 各自命中回复、但内容一样 → 只发一条，
+// 第二条只推进 repliedSeq 不重发（16:48 事故：seq 1914 被两条 pending 在同一 tick 各发一遍）。
+writeChannelsJson({ bridgePendingReplies: [] });
+const dupeFlushText = '看完了，那个视频演示的就是备份流程，讲得挺清楚的。';
+pendingWaitValue = { running: false, reason: 'idle', output: { records: [
+  { event: { type: 'assistant/message', seq: 50, data: { message: { content: [{ type: 'text', text: dupeFlushText }] } } } },
+  { event: { type: 'assistant/message', seq: 51, data: { message: { content: [{ type: 'text', text: dupeFlushText }] } } } },
+] } };
+writeChannelsJson({ bridgePendingReplies: [
+  { key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-a', baselineSeq: 40, queuedAt: Date.now() },
+  { key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-a', baselineSeq: 49, queuedAt: Date.now() },
+] });
+const sentBeforeFlushDupe = pendingSent.length;
+await rtPending.runPendingReplyTick();
+check('防重复语音：同一 tick 两条 pending 命中同样内容只发一条', pendingSent.length - sentBeforeFlushDupe === 1, `本 tick 发出 ${pendingSent.length - sentBeforeFlushDupe} 条`);
+check('防重复语音：两条 pending 都保留跟踪', readChannelsJson().bridgePendingReplies.length === 2, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
+const flushDupeSeqs = readChannelsJson().bridgePendingReplies.map((p) => numOrZero(p.repliedSeq)).sort((a, b) => a - b);
+check('防重复语音：两条 repliedSeq 都推进到 51（已确认送达）', flushDupeSeqs.join(',') === '51,51', `repliedSeq=${flushDupeSeqs.join(',')}`);
+// 相似但不完全一样的内容（改两三个字）也拦：前 40 字指纹相似度 > 0.7。
+// 注意：同一 session 的两条 pending 在同一 tick 永远命中同一条最新回复（latest-wins），
+// 近重复闸只在「同 key 跨 session」时触发，所以用按 sid 分流的 readWaitValueImpl 注入。
+const dupeFlushNear = '看完了，那个视频演示的就是备份流程，讲得挺明白呀。';
+const dupeFlushDiffA = '备份做完啦，文件都在回收站旁边放着。';
+const dupeFlushDiffB = '还原演练也过了，随时可以动手。';
+let dupeWaitBySid = null;
+const rtFlushDupe = createQqBridgeRuntime({
+  log: () => {},
+  fetchImpl: pendingCapture,
+  readWaitValueImpl: async (sid) => {
+    if (dupeWaitBySid !== null) {
+      return String(sid).includes('sess-a') === true ? dupeWaitBySid.a : dupeWaitBySid.b;
+    }
+    return pendingWaitValue;
+  },
+  pollStepMs: 1,
+});
+dupeWaitBySid = {
+  a: { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 50, data: { message: { content: [{ type: 'text', text: dupeFlushText }] } } } }] } },
+  b: { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 90, data: { message: { content: [{ type: 'text', text: dupeFlushNear }] } } } }] } },
+};
+writeChannelsJson({ bridgePendingReplies: [
+  { key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-a', baselineSeq: 40, queuedAt: Date.now() },
+  { key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-b', baselineSeq: 88, queuedAt: Date.now() },
+] });
+const sentBeforeNearDupe = pendingSent.length;
+await rtFlushDupe.runPendingReplyTick();
+check('防重复语音：相似内容（>0.7）同一 tick 只发一条', pendingSent.length - sentBeforeNearDupe === 1, `本 tick 发出 ${pendingSent.length - sentBeforeNearDupe} 条`);
+// 相似闸回归：同 key 两个 session 命中内容不同 → 各发一条。
+dupeWaitBySid = {
+  a: { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 70, data: { message: { content: [{ type: 'text', text: dupeFlushDiffA }] } } } }] } },
+  b: { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 91, data: { message: { content: [{ type: 'text', text: dupeFlushDiffB }] } } } }] } },
+};
+writeChannelsJson({ bridgePendingReplies: [
+  { key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-a', baselineSeq: 65, queuedAt: Date.now() },
+  { key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-b', baselineSeq: 89, queuedAt: Date.now() },
+] });
+const sentBeforeDiffFlush = pendingSent.length;
+await rtFlushDupe.runPendingReplyTick();
+check('防重复语音回归：内容不同的两条照常各发一条', pendingSent.length - sentBeforeDiffFlush === 2, `本 tick 发出 ${pendingSent.length - sentBeforeDiffFlush} 条`);
+const diffFlushSeqs = readChannelsJson().bridgePendingReplies.map((p) => numOrZero(p.repliedSeq)).sort((a, b) => a - b);
+check('防重复语音回归：不同内容的 repliedSeq 各自推进', diffFlushSeqs.join(',') === '70,91', `repliedSeq=${diffFlushSeqs.join(',')}`);
+// 恢复后续用例依赖的状态：空队列 + 注入复位。
+dupeWaitBySid = null;
+rtFlushDupe.stop();
+writeChannelsJson({ bridgePendingReplies: [] });
+
 // 队列上限 50。
 writeChannelsJson({ bridgePendingReplies: [] });
 for (let i = 0; i < 60; i += 1) {

@@ -125,7 +125,7 @@ function writeConfig(obj) {
 /* ── 动态 import（env 已定型）────────────────────────────────────────────── */
 
 const modUrl = (rel) => pathToFileURL(path.join(PLUGIN_ROOT, rel)).href;
-const { createQqBridgeRuntime, readBridgeConfig, effectiveVoiceMaxChars, splitVoiceChunks, normalizeVoicePadMs, padAudioWithSilence, VOICE_CHUNK_MAX_PARTS, VOICE_FAIL_STREAK_LIMIT, VOICE_SEND_TIMEOUT_MS, VOICE_PAD_MS_DEFAULT, VOICE_PAD_MS_MAX } = await import(modUrl('lib/qq-bridge.js'));
+const { createQqBridgeRuntime, readBridgeConfig, effectiveVoiceMaxChars, splitVoiceChunks, voiceSimilarity, normalizeVoicePadMs, padAudioWithSilence, VOICE_CHUNK_MAX_PARTS, VOICE_FAIL_STREAK_LIMIT, VOICE_SEND_TIMEOUT_MS, VOICE_PAD_MS_DEFAULT, VOICE_PAD_MS_MAX, VOICE_DUPE_SIMILARITY, VOICE_DUPE_WINDOW_MS } = await import(modUrl('lib/qq-bridge.js'));
 const qqVoice = await import(modUrl('lib/qq-voice.js'));
 
 /* ── 假端点：TTS（/v1/speak/file）与 OneBot（send_*_msg）──────────────────── */
@@ -561,6 +561,54 @@ check('voicePad 降级：记了失败日志（失败可见）', logsPadFail.some
 
 // status 暴露 voicePadMs（排障可见）。
 check('voicePad：voiceStatus 回显 voicePadMs', rtPad.voiceStatus().voicePadMs === 1000, JSON.stringify(rtPad.voiceStatus()));
+
+/* ── 10. 防重复语音（2026-12-06 修「两条一样的语音」）───────────────────────
+ *   ① voiceSimilarity 单元：相同=1、几乎无交集≈0、相似改写 > 0.7（供 tick 内容闸用）；
+ *   ② 切段回归：分段层不做相似度去重（切完不丢字契约不变）；
+ *   ③ 发送层防重发闸：同一 text 连调两次 sendReply → 只发一条语音、第二次不调 TTS、有跳过日志；
+ *   ④ 回归：不同 text 正常再发，不受闸影响。
+ */
+
+check('防重复：VOICE_DUPE_SIMILARITY = 0.7', VOICE_DUPE_SIMILARITY === 0.7, String(VOICE_DUPE_SIMILARITY));
+check('防重复：VOICE_DUPE_WINDOW_MS = 60000（窗口内同段文本只发一次）', VOICE_DUPE_WINDOW_MS === 60000, String(VOICE_DUPE_WINDOW_MS));
+check('相似度：完全相同 → 1', voiceSimilarity('看完了，那个视频讲的就是备份。', '看完了，那个视频讲的就是备份。') === 1, '1');
+check('相似度：几乎无交集 → 接近 0', voiceSimilarity('今天天气真的很好。', '账单已经付清了呀。') < 0.2, String(voiceSimilarity('今天天气真的很好。', '账单已经付清了呀。')));
+check('相似度：相似改写（换两三个字）> 0.7', voiceSimilarity('看完了，视频演示的是备份流程，讲得挺清楚。', '看完了，视频演示的是备份流程，讲得挺明白。') > 0.7, String(voiceSimilarity('看完了，视频演示的是备份流程，讲得挺清楚。', '看完了，视频演示的是备份流程，讲得挺明白。')));
+
+// 切段层不做相似度去重：重复句是同一段话的连续片段，集合相似度会误杀尾巴、丢字。
+// 「两条一样的语音」的真因在补发层（同 tick 双 pending 各发一次），由发送层闸口修。
+const segA = '甲乙丙丁戊己庚辛壬癸，子丑寅卯辰巳午未申酉，一二三四五六七八九十。';
+const segNear = '甲乙丙丁戊己庚辛壬癸，子丑寅卯辰巳午未申酉，一二三四五六七八九百。';
+check('切段回归：复读文本照常切段（不丢字）', splitVoiceChunks(segA + segA, 40).length === 2, JSON.stringify(splitVoiceChunks(segA + segA, 40)));
+check('切段回归：复读文本切完拼接还原', splitVoiceChunks(segA + segA, 40).join('') === segA + segA, JSON.stringify(splitVoiceChunks(segA + segA, 40)));
+check('切段回归：相似文本照常切段（不误杀尾巴）', splitVoiceChunks(segA + segNear, 40).length === 2, JSON.stringify(splitVoiceChunks(segA + segNear, 40)));
+const segDiff = '今天天气真的很好呀，我们出门去公园散步晒太阳，顺便买了杯咖啡。';
+const diffParts = splitVoiceChunks(segA + segDiff, 40);
+check('切段回归：内容不同 → 两段都保留', diffParts.length === 2, JSON.stringify(diffParts));
+check('切段回归：去重不丢不同内容（拼接还原）', diffParts.join('') === segA + segDiff, diffParts.join('｜'));
+check('切段回归：短回复（<=上限）不走去重（单段原样）', splitVoiceChunks('搬完了。一起验吧。辛苦啦。', 80).join('') === '搬完了。一起验吧。辛苦啦。', 'no-touch');
+
+// 发送层防重发闸：同一 text 连调两次 sendReply → 只有第一条真发语音。
+writeConfig(baseConfig({ voiceReplyEnabled: true, voiceReplyKeepText: false }));
+const callsDupe = [];
+const logsDupe = [];
+const rtDupe = createQqBridgeRuntime({ log: (s) => logsDupe.push(String(s)), fetchImpl: makeFetchImpl(callsDupe) });
+const dupeText = '看完了，那个视频演示的就是备份流程，讲得挺清楚的。';
+const dupeFirst = await rtDupe.sendReply('private', '10001', dupeText);
+const dupeRecordAfterFirst = callsOf(callsDupe, 'record').length;
+const dupeSecond = await rtDupe.sendReply('private', '10001', dupeText);
+check('防重发：第一次发送成功', dupeFirst === true, String(dupeFirst));
+check('防重发：第一次发出 1 条语音', dupeRecordAfterFirst === 1, `record=${dupeRecordAfterFirst}`);
+check('防重发：第二次调用返回 true（视为已送达，不报错）', dupeSecond === true, String(dupeSecond));
+check('防重发：同一 text 两次 sendReply 只发一条语音', callsOf(callsDupe, 'record').length === 1, `record=${callsOf(callsDupe, 'record').length}`);
+check('防重发：第二次不调 TTS（不白花钱）', callsOf(callsDupe, 'tts').length === 1, `tts=${callsOf(callsDupe, 'tts').length}`);
+check('防重发：第二次不发文字', callsOf(callsDupe, 'text').length === 0, `text=${callsOf(callsDupe, 'text').length}`);
+check('防重发：跳过时日志可见（含 跳过不重发）', logsDupe.some((s) => s.includes('跳过不重发')) === true, logsDupe.filter((s) => s.includes('跳过')).join('｜').slice(0, 120));
+check('防重发：每次语音发送都有留痕日志（第 i/j 段 + 长度）', logsDupe.some((s) => s.includes('语音已发')) === true, logsDupe.filter((s) => s.includes('语音已发')).join('｜').slice(0, 120));
+const dupeThird = await rtDupe.sendReply('private', '10001', '这句是新的内容，跟上一句完全不一样，正常发。');
+check('防重发回归：不同 text 正常再发一条语音', allTrue(dupeThird === true, callsOf(callsDupe, 'record').length === 2), `record=${callsOf(callsDupe, 'record').length}`);
+check('防重发回归：新内容也调了一次 TTS', callsOf(callsDupe, 'tts').length === 2, `tts=${callsOf(callsDupe, 'tts').length}`);
+rtDupe.stop();
 
 /* ── 收尾 ─────────────────────────────────────────────────────────────────── */
 
