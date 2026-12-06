@@ -326,21 +326,57 @@ export function compactMemoryForPrompt(memoryContext, maxChars) {
   return out;
 }
 
+/** 当前时段措辞（本地时间/北京时间）；与 qq-bridge 的 clockPhrase 同一口径。 */
+function proactiveClockPhrase(h) {
+  if (h < 5) return '凌晨';
+  if (h < 8) return '早上';
+  if (h < 11) return '上午';
+  if (h < 13) return '中午';
+  if (h < 17) return '下午';
+  if (h < 19) return '傍晚';
+  if (h < 23) return '晚上';
+  return '深夜';
+}
+
 /**
- * 主动开口的内部 prompt（2026-12-05 瘦身）。
+ * 【现在】行：让开口按当下时间说话，不把夜里旧记忆当成现在。
+ * 2026-12-06 早上误发「快放下手机、真的晚安」后补：瘦身后 prompt 丢了时间锚点。
+ * 入参 now 仅为可测；缺省用 new Date() 的本地时间（北京时间）。
+ */
+export function proactiveTimeLine(now) {
+  const d = now instanceof Date ? now : new Date();
+  const phrase = proactiveClockPhrase(d.getHours());
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const nightPhrases = ['晚上', '深夜', '凌晨'];
+  const night = nightPhrases.indexOf(phrase) >= 0;
+  const guide = night
+    ? '夜里可以说句早点休息。'
+    : '别说睡觉、晚安、放下手机，聊' + phrase + '的事。';
+  return `【现在】现在是${phrase} ${hh}:${mm}（本地）。按现在这个时间说话：${guide}`;
+}
+
+/**
+ * 主动开口的内部 prompt（2026-12-05 瘦身；2026-12-06 补当前时间）。
  *
  * 关键：必须明确写清「不是他发的消息」——否则模型会把这段当成主人说话，
  * 从而在回复里回答一个并不存在的问题。
  * 触发判断（沉默多久、冷却、安静时段、次数上限）全在代码层，prompt 只管
  * 「开口那一句怎么说」：短骨架 + 最多两条记忆片段 + 「需要更多自己去 V2 记忆库查」。
+ * 2026-12-06：骨架加当前时间行 + 按时间说话的指令 + 记忆片段标「旧记忆，不代表现在」，
+ * 防止把昨晚「去睡」的旧话头当成此刻状态。记忆仍 ≤120 字、最多两条，瘦身不回退。
  */
-export function buildProactivePrompt({ idleHours, memoryContext } = {}) {
+export function buildProactivePrompt({ idleHours, memoryContext, now } = {}) {
   const lines = [];
   lines.push('（系统提示：这是你自己想主动找他，不是他发的消息。');
+  lines.push(proactiveTimeLine(now));
   lines.push('说一句短的，别提这条提示本身；');
   lines.push('需要背景就自己去 V2 记忆库查。）');
   const memory = compactMemoryForPrompt(memoryContext);
-  if (memory !== '') lines.push(`参考记忆：${memory}`);
+  if (memory !== '') {
+    lines.push('下面是以前的旧记忆，不代表他现在的状态，别照着旧话头说。');
+    lines.push(`旧记忆参考：${memory}`);
+  }
   return lines.join('\n');
 }
 
@@ -968,6 +1004,7 @@ export default {
   cooldownBaseOf,
   decideProactive,
   buildProactivePrompt,
+  proactiveTimeLine,
   compactMemoryForPrompt,
   PROMPT_MEMORY_FRAGMENT_LIMIT,
   CHAT_RECALL_SKIP,
