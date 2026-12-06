@@ -120,7 +120,7 @@ fs.writeFileSync(SURF_CONFIG_TMP, `${JSON.stringify({
 /* ── 动态 import（env 已定型）────────────────────────────────────────────── */
 
 const modUrl = (rel) => pathToFileURL(path.join(PLUGIN_ROOT, rel)).href;
-const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, normalizeQuickReply, simplifyForQQ, detectDecisionReply, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS, DSH_HTTP_TIMEOUT_MS, QUICK_REPLY_MS, QUICK_REPLY_MIN_MS, QUICK_REPLY_MAX_MS, PENDING_REPLY_MAX, PENDING_REPLY_MAX_AGE_MS, PENDING_REPLY_MAX_SENDS, PENDING_REPLY_GIVEUP_NOTICE, SIMPLIFY_FALLBACK, INBOX_QUEUE_MAX, INBOX_QUEUE_TTL_MS, INBOX_QUEUE_NOTICE } = await import(modUrl('lib/qq-bridge.js'));
+const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, normalizeQuickReply, simplifyForQQ, detectDecisionReply, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS, DSH_HTTP_TIMEOUT_MS, QUICK_REPLY_MS, QUICK_REPLY_MIN_MS, QUICK_REPLY_MAX_MS, PENDING_REPLY_MAX, PENDING_REPLY_MAX_AGE_MS, PENDING_REPLY_MAX_SENDS, PENDING_REPLY_GIVEUP_NOTICE, SIMPLIFY_FALLBACK, INBOX_QUEUE_MAX, INBOX_QUEUE_TTL_MS, INBOX_QUEUE_NOTICE, DISPATCH_ACK } = await import(modUrl('lib/qq-bridge.js'));
 const { createChannelsApiHandler } = await import(modUrl('lib/client-api.js'));
 const { maskSecret } = await import(modUrl('lib/store.js'));
 
@@ -893,11 +893,21 @@ check('派发判定：纯陈述不派发', qState.dispatch === false, `reason=${
 const qEmpty = judgeDispatch('');
 check('派发判定：空文本不派发且有理由', qEmpty.dispatch === false ? qEmpty.reason !== '' : false, `reason=${qEmpty.reason}`);
 
-/* ── 派发即回话（2026-12-05 主人拍板）：先过一遍 → 派活是附带 → 必回一句 ─────
- *   ① 明确工作指令 → 派发 + 聊天里回一句「派下去了」（两条都要有）；
- *   ② 派了但聊天没拿到回复 → 回执已先行，仍登记待补发（不重复补）；
- *   ③ 抱怨/提问 → 不派发，但必须有聊天回复（任何输入都不能无回复）；
- *   ④ 静态断言：不存在「派发后跳过聊天回复」的分支。
+// 铁律收紧（2026-12-06 19:13）：工作类一律派发（宁可多派），问候情绪为什么类仍走聊天
+const qTt1 = judgeDispatch('帮我写一篇头条文章');
+check('派发判定 2026-12-06：头条写作派发', qTt1.dispatch === true, `hit=${qTt1.hit}`);
+const qTt2 = judgeDispatch('头条登录好了吗');
+check('派发判定 2026-12-06：工作进度问询派发', qTt2.dispatch === true, `hit=${qTt2.hit}`);
+const qTt3 = judgeDispatch('今天好累啊');
+check('派发判定 2026-12-06：情绪闲聊不派发', qTt3.dispatch === false, `reason=${qTt3.reason}`);
+const qTt4 = judgeDispatch('为什么星图不亮');
+check('派发判定 2026-12-06：为什么类疑问不派发', qTt4.dispatch === false, `reason=${qTt4.reason}`);
+
+/* ── 派发即回话（2026-12-06 主人铁律重写）：派了只回「在弄了」，本轮不投本体 ──
+ *   ① 明确工作指令 → 派发 + 只回一句短确认（在弄了），聊天会话本轮不投递；
+ *   ② 派发后不登记待补发（结果由派发回报链路直发 QQ）；
+ *   ③ 抱怨/提问 → 不派发，仍走本体聊天回复（任何输入都不能无回复）；
+ *   ④ 静态断言：派发确认走 DISPATCH_ACK 出口。
  * ------------------------------------------------------------------------- */
 
 /** 文本段抓取器：把 OneBot send 请求里的 text 段收进数组（回执/聊天回复共用形状）。 */
@@ -951,14 +961,13 @@ function makeTextCapture(sink) {
   const turn = await rt.dispatchTurn({ key: 'private:10001', kind: 'private', targetId: '10001', text: '帮我导出上个月的账单' });
   check('派发即回话：明确指令真的派出去', turn.dispatched === true ? turn.taskId === 'dt-smoke-ack' : false, JSON.stringify({ dispatched: turn.dispatched, taskId: turn.taskId }));
   check('派发即回话：tryDispatch 恰好一次且收原话', dispatchCalls.length === 1 ? (dispatchCalls[0].channel === 'qq' ? dispatchCalls[0].text.includes('帮我导出上个月的账单') : false) : false, `次数=${dispatchCalls.length}`);
-  check('派发即回话：先回「派下去了」回执', sent.length >= 1 ? sent[0].includes('派下去了') : false, JSON.stringify(sent));
-  check('派发即回话：聊天回复随后照常发出', sent.length >= 2 ? sent[1].includes('好嘞') : false, JSON.stringify(sent));
-  check('派发即回话：消息已进聊天上下文（prompt 投过）', waitCalls >= 2, `wait 调用=${waitCalls}`);
+  check('派发即回话：本体只回一句在弄了短确认', sent.length === 1 ? sent[0].includes('在弄了') : false, JSON.stringify(sent));
+  check('派发即回话：本轮不再投聊天会话（wait 0 次）', waitCalls === 0, `wait 调用=${waitCalls}`);
   rt.stop();
 }
 
 {
-  // ② 派了但快速窗口没拿到聊天回复：回执已先行，待补发照旧登记，不重复补。
+  // ② 派发后本轮不投聊天会话：确认只一条、待补发不登记（结果由回报链路直发 QQ）。
   const sent = [];
   const rt = createQqBridgeRuntime({
     log: () => {},
@@ -979,12 +988,11 @@ function makeTextCapture(sink) {
     }),
   });
   rt.__forceEnabled();
-  writeChannelsJson({ qqBridge: { ...readChannelsJson().qqBridge, quickReplyMs: 5000 } });
   const turn = await rt.dispatchTurn({ key: 'private:10001', kind: 'private', targetId: '10001', text: '帮我修一下语音桥的过期逻辑' });
-  check('派发即回话：聊天超时也算已派发', turn.dispatched === true, JSON.stringify({ dispatched: turn.dispatched, waitState: turn.waitState }));
-  const ackCount = sent.filter((t) => t.includes('派下去了')).length;
-  check('派发即回话：回执恰好一条（不重复轰炸）', ackCount === 1, `回执条数=${ackCount}`);
-  check('派发即回话：超窗待补发仍登记', turn.pending === true, `pending=${turn.pending}`);
+  check('派发即回话：派发轮次直接收口（waitState=dispatched）', turn.dispatched === true ? turn.waitState === 'dispatched' : false, JSON.stringify({ dispatched: turn.dispatched, waitState: turn.waitState }));
+  const ackCount = sent.filter((t) => t.includes('在弄了')).length;
+  check('派发即回话：确认恰好一条（不重复轰炸）', ackCount === 1, `确认条数=${ackCount}`);
+  check('派发即回话：派发不登记待补发', turn.pending === undefined, `pending=${turn.pending === undefined ? '未登记' : turn.pending}`);
   rt.stop();
 }
 
@@ -1028,10 +1036,10 @@ function makeTextCapture(sink) {
   rt.stop();
 }
 
-// ④ 静态断言：不存在「派发后跳过聊天回复」的分支。
-check('派发即回话：静态——不存在本轮不走聊天路径', qqBridgeSrc.includes('本轮不走聊天') === false, 'return 路径已删');
-check('派发即回话：静态——派发后仍走聊天并回一句', qqBridgeSrc.includes('仍走聊天并回一句') === true, '接线');
-check('派发即回话：静态——派发回执先行的 sendReply 接线', qqBridgeSrc.includes('await sendReply(kind, targetId, DISPATCH_ACK)') === true, 'DISPATCH_ACK');
+// ④ 静态断言：派发确认走 DISPATCH_ACK 出口，派发后不再投本体聊天。
+check('派发即回话：静态——派发后只回短确认不投本体', qqBridgeSrc.includes('本体只回短确认，本轮不投聊天会话') === true, '接线');
+check('派发即回话：静态——派发确认的 sendReply 接线', qqBridgeSrc.includes('await sendReply(kind, targetId, DISPATCH_ACK)') === true, 'DISPATCH_ACK');
+check('派发即回话：静态——确认文案不超过 20 字', DISPATCH_ACK.length <= 20, `长度=${DISPATCH_ACK.length} 文案=${DISPATCH_ACK}`);
 check('派发即回话：静态——派发判定失败不拦截聊天', qqBridgeSrc.includes('派发判定失败（忽略，继续聊天）') === true, '兜底');
 
 /* ── 忙时收件队列（2026-12-05 追加需求）：忙时排队、保序、不丢、落盘恢复 ────── */

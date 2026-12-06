@@ -22,6 +22,8 @@
  *   · 工作回报纯文字（2026-12-05 补）：sendReportReply 出口 —— 派发完成回报一律发文字，
  *     不进语音优先（回报里常带路径/字段名/命令，TTS 念出来像读代码）；
  *     复用 splitReply + sendTextChunks，聊天/主动开口的 sendReply 行为不变。
+ *   · 对话会话只当调度台（2026-12-06 主人铁律）：工作类消息一律派发到绑定的工作会话，
+ *     本体只回一句「在弄了」短确认、本轮不投聊天会话；完成后回报链路直发结果。
  *   · 情绪联动：回复后 recordEmotion（autoEmotionFromText）+ rememberChat（节流由 link 内部管）。
  *
  *   · 主动开口（2026-12-04 补）：最后聊天超时 → 记忆联想 → 主动发一句。判定与编排在
@@ -98,8 +100,11 @@ export const REPLY_TIMEOUT_MIN_MS = 60 * 1000;
 export const REPLY_TIMEOUT_MAX_MS = 60 * 60 * 1000;
 /** 等满上限仍没回复时给 QQ 的一句短提示。 */
 export const REPLY_TIMEOUT_NOTICE = '这个任务还在跑，我先忙完再回你';
-/** 派发回执（2026-12-05 主人拍板）：活派出去就先回这一句，聊天回复随后照常走。 */
-export const DISPATCH_ACK = '派下去了，我盯着，做完回报你。';
+/**
+ * 派发确认（2026-12-06 主人铁律）：工作类消息派出去后本体只回这一句短确认
+ * （紫轩口吻、不超过 20 字），本轮不再投聊天会话；结果由派发回报链路做完直发 QQ。
+ */
+export const DISPATCH_ACK = '在弄了，好了跟你说。';
 /**
  * 宿主 HTTP 单次调用超时（2026-12-04）：createDshClient 默认仅 10000 毫秒，
  * 长任务期间宿主忙，session/wait 这次 RPC 很容易超过 10 秒直接 abort，
@@ -2624,14 +2629,19 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
         config: cfg,
       });
       if (verdict === false) return { skipped: true, reason: 'filtered' };
-      // 派发只是附带动作（2026-12-05 主人纠正：「应该是她过一遍，然后派下去工作，她直接回复消息」）：
-      //   ① 消息**永远先过一遍**：派不派都要照常进聊天，原话必须留在聊天上下文里；
-      //   ② 该派的派：命中明确工作指令就交给派发引擎（额外动作，不替代聊天）；
-      //   ③ 无论派不派都必须回一句：派了由聊天回一句，聊天没拿到回复就用确定的一句兜底；
-      //   ④ 从忙碌积压里捞回来的消息一律 skipDispatch——那是他趁我干活时说的家常话；
-      //   ⑤ 已有任务在跑时不再派新任务：他这时候开口多半是问进度/插话；
-      //   ⑥ 只有主人私聊、且正文判为明确工作指令才派：抱怨/提问/陈述/反馈一律走聊天。
-      // 拿不准就不派（宁可自己回一句，也不要把对话吞掉）。派发后**禁止**跳过聊天。
+      // 对话会话只当调度台（2026-12-06 19:13 主人铁律，原话：
+      // 「qq对话的会话还是在对话的会话中处理工作（头条），不要在对话的会话中工作，
+      //  要让对话的会话把工作安排到绑定的工作会话中去，并告诉我已经在弄了，
+      //  等工作会话处理结束，把结果放回给对话的会话，对话的会话进行总结，再通过qq告诉我，
+      //  不必把处理过程告诉我，告诉我结果即可」）：
+      //   ① 工作类消息（工作对象 + 动作意图 / 请托 / 进度问询，judgeDispatch 判）一律派发，
+      //      不再受「已有任务在跑」限制——派发工作会话的 prompt 本来就是队列模式；
+      //   ② 派发后本轮**只回一句短确认**（DISPATCH_ACK），不再投本体聊天会话：本体不工作；
+      //   ③ 结果由派发回报链路（humanizeReport 口语化 → sendReportReply 纯文字）发回 QQ；
+      //   ④ 问候 / 情绪 / 闲聊 / 为什么怎么类疑问 / 抱怨反馈 → 照旧走本体聊天；
+      //   ⑤ 从忙碌积压里捞回来的消息一律 skipDispatch——那是他趁我干活时说的家常话；
+      //   ⑥ 同一句话只派一次：behavior-runtime 指纹去重（10 分钟 TTL）+ 派发引擎任务表。
+      // 拿不准偏向派：派错了工作会话也会把这句话接住，不会把对话吞掉。
       let dispatchInfo = null;
       try {
         if (skipDispatch === true) throw new Error('skip-dispatch-backlog');
@@ -2653,37 +2663,22 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
             note(`[QQ桥] ${key} 不派发（${why}），按聊天回应`);
           }
         } else {
+          note(`[QQ桥] ${key} 判为工作类（${verdict.reason}，命中 ${verdict.hit}），转派发`);
           const svc = await ensureDispatch();
-          let runningNow = 0;
-          try {
-            const snapshot = svc.dispatcher.list();
-            let running = [];
-            if (isPlainObject(snapshot)) {
-              if (Array.isArray(snapshot.running)) running = snapshot.running;
+          const attempt = await svc.tryDispatch('qq', incoming);
+          if (attempt.dispatched === true) {
+            // 2026-12-06 铁律：派发后本体本轮只回短确认，不再投聊天会话（本体不当工作台）。
+            dispatchInfo = { taskId: String(attempt.taskId === undefined ? '' : attempt.taskId) };
+            note(`[QQ桥] ${key} 已转派发任务 ${dispatchInfo.taskId}，本体只回短确认，本轮不投聊天会话`);
+            try {
+              await sendReply(kind, targetId, DISPATCH_ACK);
+              rememberTurn(key, { lastIncomingAt: Date.now(), lastReplyAt: Date.now(), lastText: incoming.slice(0, 200) });
+            } catch (ackError) {
+              note(`[QQ桥] 派发确认发送失败（不影响派发本身）：${shortError(ackError).slice(0, 120)}`);
             }
-            runningNow = running.length;
-          } catch (error) {
-            runningNow = 0;
+            return { dispatched: true, taskId: dispatchInfo.taskId, waitState: 'dispatched' };
           }
-          if (runningNow > 0) {
-            note(`[QQ桥] ${key} 已有 ${runningNow} 个任务在跑，本轮不派发，按聊天回应`);
-          } else {
-            note(`[QQ桥] ${key} 判为工作指令（${verdict.reason}，命中 ${verdict.hit}），转派发`);
-            const attempt = await svc.tryDispatch('qq', incoming);
-            if (attempt.dispatched === true) {
-              // 派发是额外动作：记下来，接着照常走聊天（不再 return 跳过）。
-              dispatchInfo = { taskId: String(attempt.taskId === undefined ? '' : attempt.taskId) };
-              note(`[QQ桥] ${key} 已转派发任务 ${dispatchInfo.taskId}，仍走聊天并回一句`);
-              // 主人拍板（2026-12-05）：派了就先回一句「派下去了」，聊天回复随后照常走。
-              try {
-                await sendReply(kind, targetId, DISPATCH_ACK);
-                rememberTurn(key, { lastReplyAt: Date.now() });
-              } catch (ackError) {
-                note(`[QQ桥] 派发回执发送失败（忽略，继续聊天）：${shortError(ackError).slice(0, 120)}`);
-              }
-            }
-            note(`[QQ桥] ${key} 派发未成（${attempt.reason === undefined ? '' : attempt.reason}），降级按聊天回应`);
-          }
+          note(`[QQ桥] ${key} 派发未成（${attempt.reason === undefined ? '' : attempt.reason}），降级按聊天回应`);
         }
       } catch (error) {
         note(`[QQ桥] 派发判定失败（忽略，继续聊天）：${shortError(error).slice(0, 120)}`);

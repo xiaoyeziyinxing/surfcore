@@ -1025,6 +1025,10 @@ function cjkCount(s) {
   return hits === null ? 0 : hits.length;
 }
 
+/** 回报总字数上限（2026-12-06 主人铁律：不必把处理过程告诉我，告诉我结果即可）：
+ *  清洗后正文超过 120 字，就在末条补一句细节在 DSH 里的提示。 */
+const REPORT_MAX_CHARS = 120;
+
 /** 检查一段文本是否还带技术残留（humanizeReport 的出门闸门；冒烟也直测它）。 */
 export function reportResidueHit(text) {
   const body = String(text === undefined ? '' : text);
@@ -1039,7 +1043,9 @@ export function reportResidueHit(text) {
  *   · 保留：做了什么、结果如何、有没有遗留问题（纯本地处理，不造事实）；
  *   · 抹掉：代码块/网址/盘符路径/文件名/驼峰与下划线标识符/命令与旗标/长混合编号/
  *     JSON 碎片/代码符号/emoji；
- *   · 产出：最多 3 句（取靠后的总结句），每句 ≤40 字，汉字 <3 的碎句丢弃；
+ *   · 产出：最多 3 句（取靠后的总结句，结论式回报），每句 ≤40 字，汉字 <3 的碎句丢弃；
+ *   · 结论式上限（2026-12-06）：清洗后正文超 120 字 → 末条补「，细节在 DSH 里」，
+ *     总量仍 ≤120 字（不必把过程告诉我，告诉我结果即可）；
  *   · 兜底：滤不出人话、或滤完仍带技术残留 → 只发 HUMANIZE_FALLBACK 一句。
  * 纯函数：只做字符串处理，不动配置、不碰网络、不发消息。
  */
@@ -1086,6 +1092,22 @@ export function humanizeReport(raw) {
   // ⑤ 滤不出人话 → 兜底；滤完仍带技术串 → 也兜底（宁可说少，不念代码）。
   if (kept.length === 0) return [HUMANIZE_FALLBACK];
   const chosen = kept.slice(-3);
+  // ⑥ 结论式上限（2026-12-06 主人铁律：不必把处理过程告诉我，告诉我结果即可）：
+  //    清洗后正文超过 120 字说明展示的只是截选 —— 末条补「，细节在 DSH 里」，
+  //    裁切预算让给标记（最后一句最多留 29 字），保证每条仍 ≤40 字、总量仍 ≤120 字。
+  if (body.length > REPORT_MAX_CHARS) {
+    const marker = '，细节在 DSH 里';
+    const budget = 40 - marker.length - 1;
+    const lastRaw = chosen[chosen.length - 1];
+    let tail = lastRaw;
+    if (lastRaw.length > budget) {
+      const head = lastRaw.slice(0, budget);
+      const lastPunct = Math.max(head.lastIndexOf('，'), head.lastIndexOf('。'), head.lastIndexOf('？'), head.lastIndexOf('！'), head.lastIndexOf('；'));
+      const cut = lastPunct >= 8 ? lastPunct + 1 : budget;
+      tail = lastRaw.slice(0, cut).replace(/[，,、…]+$/, '');
+    }
+    chosen[chosen.length - 1] = tail + marker;
+  }
   if (reportResidueHit(chosen.join(' ')) === true) return [HUMANIZE_FALLBACK];
   return chosen;
 }

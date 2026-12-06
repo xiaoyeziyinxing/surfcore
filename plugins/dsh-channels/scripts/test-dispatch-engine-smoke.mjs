@@ -123,6 +123,21 @@ const c6 = judgeDispatch('收到不到你的回复，QQ 回丢会话，你干活
 if (c6.dispatch !== false) throw new Error(`反馈类不应派发，实际 ${JSON.stringify(c6)}`);
 console.log('PASS 派发判定：抱怨/疑问/陈述不派，明确指令才派（长短无关）');
 
+// 1.2) 铁律收紧（2026-12-06）：工作对象 + 动作意图 → 宁可多派；问候情绪仍走聊天
+const w1 = judgeDispatch('帮我写一篇头条文章');
+if (w1.dispatch !== true) throw new Error(`头条写作应派发，实际 ${JSON.stringify(w1)}`);
+const w2 = judgeDispatch('头条登录好了吗');
+if (w2.dispatch !== true) throw new Error(`工作进度问询应派发，实际 ${JSON.stringify(w2)}`);
+const w3 = judgeDispatch('今天好累啊');
+if (w3.dispatch !== false) throw new Error(`情绪闲聊不应派发，实际 ${JSON.stringify(w3)}`);
+const w4 = judgeDispatch('为什么星图不亮');
+if (w4.dispatch !== false) throw new Error(`为什么类疑问不应派发（走聊天），实际 ${JSON.stringify(w4)}`);
+const w5 = judgeDispatch('写篇头条文章再发出去');
+if (w5.dispatch !== true) throw new Error(`工作对象+动作应派发（宁可多派），实际 ${JSON.stringify(w5)}`);
+const w6 = judgeDispatch('晚安，帮我导出上个月的账单');
+if (w6.dispatch !== true) throw new Error(`帮我+动词应压过情绪词，实际 ${JSON.stringify(w6)}`);
+console.log('PASS 派发判定 2026-12-06：工作类一律派发（宁可多派），问候情绪为什么类仍聊天');
+
 // 2) dispatch 立即返回 + 自动建会话 + 回写配置
 const r = await dispatcher.dispatch({ channel: 'qq', task: t2 });
 if (!r.ok || !r.taskId) throw new Error('dispatch 应返回 ok+taskId');

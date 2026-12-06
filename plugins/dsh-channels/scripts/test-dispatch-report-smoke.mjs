@@ -197,6 +197,31 @@ function check(name, cond) {
   check('残留判定：路径算残留', reportResidueHit('配置在 C:\\app\\x.json 里') === true);
   check('残留判定：兜底句不算残留', reportResidueHit(HUMANIZE_FALLBACK) === false);
   check('残留判定：正常中文不算残留', reportResidueHit('都弄好了，测试全部通过，没有遗留问题。') === false);
+
+  // 4h. 结论式上限（2026-12-06 主人铁律：不必把过程告诉我，告诉我结果即可）：
+  //     清洗后正文超 120 字 → 末条补「细节在 DSH 里」，每条仍 ≤40、总量仍 ≤120。
+  const longZh = '第一步把素材库重新整理了一遍，把过期的一批清理出去了。' +
+    '第二步把新的封面模板补齐了，尺寸都按最新规范调好了。' +
+    '第三步把标题库扩充了一倍，全部按热度重新排了顺序。' +
+    '第四步把数据报表重新生成了一遍，数字都对上了。' +
+    '第五步把待办清单收拢了一遍，剩下的都是要等你确认的。' +
+    '第六步把回访提醒排上了，时间都错开了不会扎堆。';
+  const h = humanizeReport(longZh);
+  let hLong = false;
+  let hTotal = 0;
+  for (const piece of h) {
+    if (piece.length > 40) hLong = true;
+    hTotal += piece.length;
+  }
+  check('结论式：仍 1~3 条', h.length >= 1 ? h.length <= 3 : false, `条数=${h.length}`);
+  check('结论式：每条 ≤40 字', hLong === false, JSON.stringify(h));
+  check('结论式：总量 ≤120 字', hTotal <= 120, `总量=${hTotal}`);
+  check('结论式：超长补了细节提示', h[h.length - 1].includes('细节在 DSH 里'), `末条=${h[h.length - 1]}`);
+
+  // 4i. 不超长的短总结不补提示（结论干净，不加尾巴）。
+  const shortZh = '都弄好了，全部测试通过，没有遗留问题。';
+  const i = humanizeReport(shortZh);
+  check('结论式：短总结不加尾巴', i[i.length - 1].includes('细节在 DSH 里') === false, JSON.stringify(i));
 }
 
 /* ── 5. 回报不发语音：有纯文字出口就绝不调 sendReply ────────────────────── */
