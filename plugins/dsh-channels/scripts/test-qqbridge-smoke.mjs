@@ -618,6 +618,16 @@ await rtPending.runPendingReplyTick();
 check('待补发：tick 检测到新回复并简化发出', pendingSent.includes('长任务做完啦，备份全部成功。') === true, pendingSent.join('｜'));
 check('待补发：发送成功后 pending 立即移除', readChannelsJson().bridgePendingReplies.length === 0, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
 
+// 2026-12-07 只报终态：工作会话边干边说的进行时旁白不进 QQ（记日志），pending 保留等终态收尾。
+pendingWaitValue = { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 35, data: { message: { content: [{ type: 'text', text: '校验已加上，语法通过。现在建立图片星座登记表，再冒烟验证拦截效果。' }] } } } }] } };
+writeChannelsJson({ bridgePendingReplies: [{ key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-work', baselineSeq: 30, queuedAt: Date.now() }] });
+const sentBeforeNarr = pendingSent.length;
+await rtPending.runPendingReplyTick();
+check('只报终态：进行时旁白不进 QQ', pendingSent.length === sentBeforeNarr, `前后差=${pendingSent.length - sentBeforeNarr}`);
+check('只报终态：旁白时 pending 保留等终态', readChannelsJson().bridgePendingReplies.length === 1, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
+check('只报终态：同一 seq 只记一次日志（narrationSeq 已登记）', numOrZero(readChannelsJson().bridgePendingReplies[0].narrationSeq) === 35, `narrSeq=${readChannelsJson().bridgePendingReplies[0].narrationSeq}`);
+writeChannelsJson({ bridgePendingReplies: [] });
+
 // 2026-12-06 修真因：补发成功后不再跨小时盯最终结果——新 seq 不该再被旧 pending 补发。
 pendingWaitValue = { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 45, data: { message: { content: [{ type: 'text', text: '最终结果：两阶段都搬完，核实全绿。' }] } } } }] } };
 const sentBeforeFinal = pendingSent.length;
@@ -903,33 +913,29 @@ check('拍板识别：收尾复用 trySendVoiceReply 通道', qqBridgeSrc.includ
 check('拍板识别：语音失败降级为文字', qqBridgeSrc.includes('已降级为文字') === true, '失败可见');
 check('拍板识别：新行无 &&/||/?? 增量', qqOps.length === 0, `operators=${qqOps.join(',')}`);
 
-/* ── 派发闸门收紧（2026-12-05）：主人私聊默认不派发 + 判定可观测 ───────────── */
+/* ── chatfilter 架构（2026-12-06 深夜）：词表撤出 QQ 入口，标记协议接管派发判定 ── */
 
-const { judgeDispatch } = await import(modUrl('lib/task-dispatch.js'));
-check('派发判定：qq-bridge 走 judgeDispatch（不再只按长度）', qqBridgeSrc.includes('const verdict = judgeDispatch(incoming);') === true, '接线');
-check('派发判定：主人私聊不派发时写日志理由', qqBridgeSrc.includes('主人私聊不派发（${why}）') === true, '日志可观测');
-check('派发判定：不派发时也写日志理由', qqBridgeSrc.includes('不派发（${why}），按聊天回应') === true, '日志可观测');
-check('派发判定：主人私聊靠 cfg.owner 判定', qqBridgeSrc.includes('if (ownerKey === ownerId) isOwnerPrivate = true;') === true, '身份判定');
-const qComplaint = judgeDispatch('紫轩QQ这边回丢会话，你刚刚在干活的时候，我发了条消息，我看到dsh上有回复，但是QQ这边只收到了你做任务的回应，没有我刚刚发出去的消息的回应');
-check('派发判定：抱怨类长消息不派发', qComplaint.dispatch === false, `reason=${qComplaint.reason}`);
-const qOrder = judgeDispatch('帮我修下备份');
-check('派发判定：短指令照样派发（长度不是条件）', qOrder.dispatch === true, `hit=${qOrder.hit}`);
-const qAsk = judgeDispatch('这个备份怎么弄？');
-check('派发判定：疑问句不派发', qAsk.dispatch === false, `reason=${qAsk.reason}`);
-const qState = judgeDispatch('我今天上午一直在弄那个迁移的事，弄了好久');
-check('派发判定：纯陈述不派发', qState.dispatch === false, `reason=${qState.reason}`);
-const qEmpty = judgeDispatch('');
-check('派发判定：空文本不派发且有理由', qEmpty.dispatch === false ? qEmpty.reason !== '' : false, `reason=${qEmpty.reason}`);
-
-// 铁律收紧（2026-12-06 19:13）：工作类一律派发（宁可多派），问候情绪为什么类仍走聊天
-const qTt1 = judgeDispatch('帮我写一篇头条文章');
-check('派发判定 2026-12-06：头条写作派发', qTt1.dispatch === true, `hit=${qTt1.hit}`);
-const qTt2 = judgeDispatch('头条登录好了吗');
-check('派发判定 2026-12-06：工作进度问询派发', qTt2.dispatch === true, `hit=${qTt2.hit}`);
-const qTt3 = judgeDispatch('今天好累啊');
-check('派发判定 2026-12-06：情绪闲聊不派发', qTt3.dispatch === false, `reason=${qTt3.reason}`);
-const qTt4 = judgeDispatch('为什么星图不亮');
-check('派发判定 2026-12-06：为什么类疑问不派发', qTt4.dispatch === false, `reason=${qTt4.reason}`);
+const { parseDispatchMarker, DISPATCH_MARKER_INSTRUCTION, DISPATCH_DEGRADE_NOTICE } = await import(modUrl('lib/qq-bridge.js'));
+check('chatfilter：qq-bridge 不再 import judgeDispatch', qqBridgeSrc.includes("from './task-dispatch.js'") === false, '词表撤出');
+check('chatfilter：composePrompt 挂筛选行', qqBridgeSrc.includes('personaLine: DISPATCH_MARKER_INSTRUCTION') === true, '筛选行接线');
+check('chatfilter：筛选行存在且含派发标记示例', DISPATCH_MARKER_INSTRUCTION.includes('"dispatch":true') === true, `长度=${DISPATCH_MARKER_INSTRUCTION.length}`);
+check('chatfilter：兜底短句存在且非空', DISPATCH_DEGRADE_NOTICE.length > 0, `长度=${DISPATCH_DEGRADE_NOTICE.length}`);
+const pmOk1 = parseDispatchMarker('{"dispatch":true,"text":"帮我写一篇头条文章"}');
+check('标记解析：标准标记命中', pmOk1 !== null ? pmOk1.text === '帮我写一篇头条文章' : false, JSON.stringify(pmOk1));
+const pmFence = parseDispatchMarker('```json\n{"dispatch":true,"text":"帮我导出账单"}\n```');
+check('标记解析：代码围栏也收', pmFence !== null ? pmFence.text === '帮我导出账单' : false, JSON.stringify(pmFence));
+check('标记解析：普通聊天不命中', parseDispatchMarker('是我没说清，才刚搬到我们自己的插件还有很多需要磨合的地方，我们一起加油吧！') === null, '纯聊天 null');
+check('标记解析：dispatch 非 true 不命中', parseDispatchMarker('{"dispatch":false,"text":"x"}') === null, 'false null');
+check('标记解析：text 空不命中', parseDispatchMarker('{"dispatch":true,"text":""}') === null, '空 null');
+check('标记解析：text 缺失不命中', parseDispatchMarker('{"dispatch":true}') === null, '缺字段 null');
+check('标记解析：多余文字不命中', parseDispatchMarker('好嘞 {"dispatch":true,"text":"x"}') === null, '夹带 null');
+check('标记解析：多行 JSON 不命中', parseDispatchMarker('{\n"dispatch":true,\n"text":"x"\n}') === null, '多行 null');
+check('标记解析：非 JSON 不命中', parseDispatchMarker('我这就去弄') === null, '口语 null');
+check('标记解析：非法 JSON 不命中', parseDispatchMarker('{"dispatch":true,"text":"x"') === null, '截断 null');
+check('标记解析：text 截到 400 字', parseDispatchMarker(`{"dispatch":true,"text":"${'长'.repeat(500)}"}`) !== null ? parseDispatchMarker(`{"dispatch":true,"text":"${'长'.repeat(500)}"}`).text.length === 400 : false, '400 截断');
+check('chatfilter：主回复出口先过标记解析', qqBridgeSrc.includes('const marker = parseDispatchMarker(reply.text);') === true, '出口接线');
+check('chatfilter：标记原文绝不发 QQ（出口只回 DISPATCH_ACK / 兜底句）', qqBridgeSrc.includes('DISPATCH_DEGRADE_NOTICE)') === true, '防循环');
+check('chatfilter：静态——词表闸行段已移除', qqBridgeSrc.includes("const verdict = judgeDispatch(incoming);") === false, 'judgeDispatch 调用已删');
 
 /* ── 派发即回话（2026-12-06 主人铁律重写）：派了只回「在弄了」，本轮不投本体 ──
  *   ① 明确工作指令 → 派发 + 只回一句短确认（在弄了），聊天会话本轮不投递；
@@ -958,7 +964,8 @@ function makeTextCapture(sink) {
   const sent = [];
   const dispatchCalls = [];
   const staleRecord = { event: { type: 'assistant/message', seq: 10, data: { message: { content: [{ type: 'text', text: '上一轮的旧回复' }] } } } };
-  const freshRecord = { event: { type: 'assistant/message', seq: 21, data: { message: { content: [{ type: 'text', text: '好嘞，先看了再回你。' }] } } } };
+  // chatfilter（2026-12-06 深夜）：每条消息先投对话会话；模型判为活儿时只回一行派发标记 JSON。
+  const markerRecord = { event: { type: 'assistant/message', seq: 21, data: { message: { content: [{ type: 'text', text: '{"dispatch":true,"text":"帮我导出上个月的账单"}' }] } } } };
   let waitCalls = 0;
   const rt = createQqBridgeRuntime({
     log: () => {},
@@ -966,7 +973,7 @@ function makeTextCapture(sink) {
     readWaitValueImpl: async () => {
       waitCalls += 1;
       if (waitCalls === 1) return { running: false, reason: 'idle', output: { records: [staleRecord] } };
-      return { running: false, reason: 'idle', output: { records: [freshRecord] } };
+      return { running: false, reason: 'idle', output: { records: [markerRecord] } };
     },
     pollStepMs: 1,
     dispatchImpl: () => ({
@@ -988,19 +995,27 @@ function makeTextCapture(sink) {
   rt.__forceEnabled();
   const turn = await rt.dispatchTurn({ key: 'private:10001', kind: 'private', targetId: '10001', text: '帮我导出上个月的账单' });
   check('派发即回话：明确指令真的派出去', turn.dispatched === true ? turn.taskId === 'dt-smoke-ack' : false, JSON.stringify({ dispatched: turn.dispatched, taskId: turn.taskId }));
-  check('派发即回话：tryDispatch 恰好一次且收原话', dispatchCalls.length === 1 ? (dispatchCalls[0].channel === 'qq' ? dispatchCalls[0].text.includes('帮我导出上个月的账单') : false) : false, `次数=${dispatchCalls.length}`);
+  check('派发即回话：tryDispatch 恰好一次且收标记 text', dispatchCalls.length === 1 ? (dispatchCalls[0].channel === 'qq' ? dispatchCalls[0].text.includes('帮我导出上个月的账单') : false) : false, `次数=${dispatchCalls.length}`);
   check('派发即回话：本体只回一句在弄了短确认', sent.length === 1 ? sent[0].includes('在弄了') : false, JSON.stringify(sent));
-  check('派发即回话：本轮不再投聊天会话（wait 0 次）', waitCalls === 0, `wait 调用=${waitCalls}`);
+  check('派发即回话：标记 JSON 绝不发 QQ', sent.every((t) => t.includes('dispatch') === false), JSON.stringify(sent));
+  check('派发即回话：消息先进对话会话（wait 2 次：基线 + 本轮）', waitCalls === 2, `wait 调用=${waitCalls}`);
   rt.stop();
 }
 
 {
-  // ② 派发后本轮不投聊天会话：确认只一条、待补发不登记（结果由回报链路直发 QQ）。
+  // ② chatfilter：模型回标记但本轮回复延迟超窗 → 派发成功只回确认，不登记待补发
+  //（结果由回报链路直发 QQ）。readWaitValueImpl 第一次基线返回 running:true 是基线读不到的回落路径。
   const sent = [];
+  const markerRecord = { event: { type: 'assistant/message', seq: 30, data: { message: { content: [{ type: 'text', text: '{"dispatch":true,"text":"帮我修一下语音桥的过期逻辑"}' }] } } } };
+  let waitCalls = 0;
   const rt = createQqBridgeRuntime({
     log: () => {},
     fetchImpl: makeTextCapture(sent),
-    readWaitValueImpl: async () => ({ running: true, reason: 'timeout', output: { records: [] } }),
+    readWaitValueImpl: async () => {
+      waitCalls += 1;
+      if (waitCalls === 1) return { running: true, reason: 'timeout', output: { records: [] } };
+      return { running: false, reason: 'idle', output: { records: [markerRecord] } };
+    },
     pollStepMs: 1,
     dispatchImpl: () => ({
       dispatcher: { list: () => ({ running: [] }) },
@@ -1021,6 +1036,78 @@ function makeTextCapture(sink) {
   const ackCount = sent.filter((t) => t.includes('在弄了')).length;
   check('派发即回话：确认恰好一条（不重复轰炸）', ackCount === 1, `确认条数=${ackCount}`);
   check('派发即回话：派发不登记待补发', turn.pending === undefined, `pending=${turn.pending === undefined ? '未登记' : turn.pending}`);
+  check('派发即回话：标记原文不进 QQ', sent.every((t) => t.includes('dispatch') === false), JSON.stringify(sent));
+  rt.stop();
+}
+
+{
+  // ②b chatfilter 防循环：标记已识别但派发没成（开关关）→ 只发兜底短句，绝不把 JSON 发 QQ。
+  const sent = [];
+  const markerRecord = { event: { type: 'assistant/message', seq: 31, data: { message: { content: [{ type: 'text', text: '{"dispatch":true,"text":"帮我写一篇头条文章"}' }] } } } };
+  let waitCalls = 0;
+  const rt = createQqBridgeRuntime({
+    log: () => {},
+    fetchImpl: makeTextCapture(sent),
+    readWaitValueImpl: async () => {
+      waitCalls += 1;
+      if (waitCalls === 1) return { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 5, data: { message: { content: [{ type: 'text', text: '旧' }] } } } }] } };
+      return { running: false, reason: 'idle', output: { records: [markerRecord] } };
+    },
+    pollStepMs: 1,
+    dispatchImpl: () => ({
+      dispatcher: { list: () => ({ running: [] }) },
+      tryDispatch: async () => ({ dispatched: false, reason: 'disabled' }),
+    }),
+    dshImpl: () => ({
+      callUnary: async (method) => {
+        if (method === 'session/list') throw new Error('冒烟：跳过清单，走新建');
+        if (method === 'session/create') return { rpcId: 'x', result: { ok: true, value: { sessionId: 'sess-smoke-degrade' } } };
+        if (method === 'session/prompt') return { rpcId: 'x', result: { ok: true, value: { accepted: true } } };
+        throw new Error(`冒烟未实现的 method：${method}`);
+      },
+    }),
+  });
+  rt.__forceEnabled();
+  const turn = await rt.dispatchTurn({ key: 'private:10001', kind: 'private', targetId: '10001', text: '帮我写一篇头条文章' });
+  check('标记降级：派发未成时发兜底短句', sent.length === 1 ? sent[0].includes('记下了') : false, JSON.stringify(sent));
+  check('标记降级：JSON 标记绝不发 QQ', sent.every((t) => t.includes('dispatch') === false), JSON.stringify(sent));
+  check('标记降级：不误报已派发', turn.dispatched === false, `dispatched=${turn.dispatched}`);
+  rt.stop();
+}
+
+{
+  // ②c chatfilter 不吞消息：模型回的是普通聊天（非标记）→ 原样发 QQ。
+  const sent = [];
+  const chatRecord = { event: { type: 'assistant/message', seq: 32, data: { message: { content: [{ type: 'text', text: '一起加油呀，磨合期都会有的。' }] } } } };
+  let waitCalls = 0;
+  const rt = createQqBridgeRuntime({
+    log: () => {},
+    fetchImpl: makeTextCapture(sent),
+    readWaitValueImpl: async () => {
+      waitCalls += 1;
+      if (waitCalls === 1) return { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 5, data: { message: { content: [{ type: 'text', text: '旧' }] } } } }] } };
+      return { running: false, reason: 'idle', output: { records: [chatRecord] } };
+    },
+    pollStepMs: 1,
+    dispatchImpl: () => ({
+      dispatcher: { list: () => ({ running: [] }) },
+      tryDispatch: async (channel, text) => {
+        sent.push(`误派：${text}`);
+        return { dispatched: true, taskId: 'dt-should-not-happen' };
+      },
+    }),
+    dshImpl: () => ({
+      callUnary: async (method) => {
+        if (method === 'session/list') throw new Error('冒烟：跳过清单，走新建');
+        if (method === 'session/create') return { rpcId: 'x', result: { ok: true, value: { sessionId: 'sess-smoke-chat' } } };
+        if (method === 'session/prompt') return { rpcId: 'x', result: { ok: true, value: { accepted: true } } };
+        throw new Error(`冒烟未实现的 method：${method}`);
+      },
+    }),
+  });
+  rt.__forceEnabled();
+  await rt.dispatchTurn({ key: 'private:10001', kind: 'private', targetId: '10001', text: '是我没说清，才刚搬到我们自己的插件还有很多需要磨合的地方，我们一起加油吧！' });
+  check('纯聊天回归：含插件磨合的聊天原样发 QQ 不误派', sent.length === 1 ? sent[0].includes('一起加油呀') : false, JSON.stringify(sent));
   rt.stop();
 }
 
@@ -1070,16 +1157,19 @@ function makeTextCapture(sink) {
   check('派发即回话：提问不误报已派发', askTurn.dispatched === false, `dispatched=${askTurn.dispatched}`);
   const chatPrompt = chatPrompts.length >= 1 ? chatPrompts[0] : '';
   check('真实聊天路径：注入一体人格锚定', chatPrompt.includes(ONENESS_ANCHOR) === true, `prompt 长度=${chatPrompt.length}`);
-  check('真实聊天路径：不含内部机制词', INTERNAL_TERMS.every((w) => chatPrompt.includes(w) === false), '聊天 prompt 干净');
+  // chatfilter（2026-12-06）：筛选行挂在 personaLine 段，其中含标记示例词 dispatch，
+  // 那是协议必须的词，不会让模型自称小工。内部机制词断言只查「一体锚定话术」那一段。
+  const anchorPart = chatPrompt.split(CONTEXT_SEPARATOR)[1] === undefined ? '' : chatPrompt.split(CONTEXT_SEPARATOR)[1];
+  const anchorOnly = anchorPart.split(DISPATCH_MARKER_INSTRUCTION)[0];
+  check('真实聊天路径：不含内部机制词（一体锚定段干净）', INTERNAL_TERMS.every((w) => anchorOnly.includes(w) === false), '锚定段 prompt 干净');
   check('真实聊天路径：原话仍在开头', chatPrompt.indexOf('这个备份到底怎么弄') === 0, '原话在前');
   rt.stop();
 }
 
-// ④ 静态断言：派发确认走 DISPATCH_ACK 出口，派发后不再投本体聊天。
-check('派发即回话：静态——派发后只回短确认不投本体', qqBridgeSrc.includes('本体只回短确认，本轮不投聊天会话') === true, '接线');
+// ④ 静态断言：chatfilter 出口——标记只回 DISPATCH_ACK，解析失败才发正文。
 check('派发即回话：静态——派发确认的 sendReply 接线', qqBridgeSrc.includes('await sendReply(kind, targetId, DISPATCH_ACK)') === true, 'DISPATCH_ACK');
 check('派发即回话：静态——确认文案不超过 20 字', DISPATCH_ACK.length <= 20, `长度=${DISPATCH_ACK.length} 文案=${DISPATCH_ACK}`);
-check('派发即回话：静态——派发判定失败不拦截聊天', qqBridgeSrc.includes('派发判定失败（忽略，继续聊天）') === true, '兜底');
+check('派发即回话：静态——标记识别但派发未成时发兜底短句不吞消息', qqBridgeSrc.includes('await sendReply(kind, targetId, DISPATCH_DEGRADE_NOTICE)') === true, '兜底短句');
 
 /* ── 忙时收件队列（2026-12-05 追加需求）：忙时排队、保序、不丢、落盘恢复 ────── */
 

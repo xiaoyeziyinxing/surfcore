@@ -16,7 +16,8 @@
  *      （滤掉路径/文件名/驼峰字段名/命令，只留大白话 1~3 句），且一律发文字不走语音
  *      （sendReportReply 纯文字出口）——TTS 念技术串像读代码，主人明确要求改。
  *      任务表 reported 标记 + 内存 Set 双重去重；启动时扫未完成回报补发。
- *   4. tryDispatch：给 surfcore 桥接的判定入口（开关 → isLongTask → dispatch 全链）。
+ *   4. tryDispatch：给 surfcore 桥接的判定入口（开关 → isLongTask → dispatch 全链；
+ *      2026-12-06 chatfilter 架构起，opts.judged=true 跳过词表——判定已由对话会话模型完成）。
  *
  * 失败口径（仓库铁律 1.7）：所有外部调用失败只记日志并返回安全值，
  * 绝不影响设置页与宿主；回报发送失败会留在日志里（不重发，避免重复打扰）。
@@ -862,8 +863,15 @@ export async function createDispatchService(log, opts) {
     startUnreportedFlush();
   }
 
-  /** surfcore 桥接的判定入口：开关 → isLongTask → dispatch 全链。 */
-  async function tryDispatch(channel, text) {
+  /** surfcore 桥接的判定入口：开关 →（judged 标记路径跳过词表）→ dispatch 全链。 */
+  async function tryDispatch(channel, text, opts) {
+    let o = {};
+    if (typeof opts === 'object') {
+      if (opts !== null) o = opts;
+    }
+    // 2026-12-06 chatfilter 架构：judged=true 表示判定已由对话会话模型完成（派发标记协议），
+    // 这里只做开关与绑定路由，不再用词表把模型已判定的活儿打回去。
+    const preJudged = o.judged === true;
     const body = String(text === undefined ? '' : text).trim();
     if (body === '') return { dispatched: false, reason: 'empty' };
     if (!DISPATCH_CHANNELS.includes(channel)) return { dispatched: false, reason: 'channel' };
@@ -875,15 +883,19 @@ export async function createDispatchService(log, opts) {
       return { dispatched: false, reason: 'binding-error' };
     }
     if (binding.dispatchEnabled !== true) return { dispatched: false, reason: 'disabled' };
-    const { judgeDispatch } = await import('./task-dispatch.js');
-    // 2026-12-05 从严重写：判定理由要能一眼看出「为什么没派」。
-    const verdict = judgeDispatch(body);
-    if (verdict.dispatch !== true) {
-      const why = verdict.hit === '' ? verdict.reason : `${verdict.reason}（命中：${verdict.hit}）`;
-      log(`[派发] ${channel} 不派发：${why} → 走正常聊天`);
-      return { dispatched: false, reason: 'short-task', detail: why };
+    if (preJudged === true) {
+      log(`[派发] ${channel} 标记路径：对话会话已判活儿，跳过词表直接派发`);
+    } else {
+      const { judgeDispatch } = await import('./task-dispatch.js');
+      // 2026-12-05 从严重写：判定理由要能一眼看出「为什么没派」。
+      const verdict = judgeDispatch(body);
+      if (verdict.dispatch !== true) {
+        const why = verdict.hit === '' ? verdict.reason : `${verdict.reason}（命中：${verdict.hit}）`;
+        log(`[派发] ${channel} 不派发：${why} → 走正常聊天`);
+        return { dispatched: false, reason: 'short-task', detail: why };
+      }
+      log(`[派发] ${channel} 判为工作指令：${verdict.reason}（命中：${verdict.hit}）`);
     }
-    log(`[派发] ${channel} 判为工作指令：${verdict.reason}（命中：${verdict.hit}）`);
     try {
       const result = await dispatcher.dispatch({ channel, task: body, meta: { source: 'channel' } });
       if (result.ok) {
@@ -1036,6 +1048,42 @@ export function reportResidueHit(text) {
     if (re.test(body) === true) return true;
   }
   return false;
+}
+
+/* ── 只报终态闸（2026-12-07 主人反馈：工作会话的过程旁白流进了 QQ）────────────
+ *  工作会话边干活边说的「校验已加上/现在建立…再冒烟验证」这类进行时旁白，
+ *  被回报链路当成终态结果发进了主人 QQ。此闸定死：只有终态收尾才发 QQ，
+ *  进行时旁白一律只记日志；拿不准是不是终态时静默不发（细节在 DSH 可查）。
+ */
+
+/** 进行时旁白标志：命中任一条就算「正在干活的叙述」，不是终态收尾。 */
+const WORK_NARRATION_RE = /现在(?:就|先|建|来|去|改|写|跑|加|试|查|弄|读|看|做|盯|等|在)|正在|马上|这就|接着|接下来|继续|再冒烟|再验证|再跑|再试|再测|再查|再发|再确认|再检查|再读|再看|再去|再建|先(?:去|建|来|改|写|跑|加|试|查|弄|看|读|做|这样)|我先|我直接|直接读|直接看|回头|稍后|待会|等(?:会|我|下)|一会儿|还差|还剩|快好了|还在弄|还没|下一步|已加上|已补上|刚加上|刚建好|刚写好|刚改好|刚跑完|刚测完/;
+
+/** 终态收尾标志：至少命中一条才认作「活干完了的结果汇报」。 */
+const FINAL_REPORT_RE = /搞定|弄好|做好|做完|完成|收工|修好|修完|改好|改完|写完|跑完|发完|传完|搬完|办妥|就绪|已发布|发布完成|已上线|上线了|已发出|已发送|发出去了|发好了|传好了|全绿|(?:冒烟|验证|测试|回归)通过|全部通过|全部成功|都好了|没有遗留问题|可以放心|交接完|归档完|备份完|好了/;
+
+/**
+ * 是否是进行时旁白（2026-12-07）：工作会话边干活边说的话不该进 QQ。
+ * 纯函数：只做正则匹配，不动配置、不发消息。冒烟直测。
+ */
+export function isWorkNarration(raw) {
+  const body = String(raw === undefined ? '' : raw);
+  return WORK_NARRATION_RE.test(body) === true;
+}
+
+/**
+ * 是否是任务终态收尾（2026-12-07 只报终态闸，回报链路专用）：
+ *   · 空摘要 → true（不是旁白，保持原有兜底句行为）；
+ *   · 命中进行时旁白标志 → false（进行时叙述，不发 QQ，只记日志）；
+ *   · 没有任何收尾标志 → false（拿不准是不是终态，静默不发）；
+ *   · 有收尾标志且没有旁白标志 → true（终态总结，照常回报）。
+ * 纯函数：只做正则匹配，不动配置、不发消息。冒烟直测。
+ */
+export function isFinalReportText(raw) {
+  const body = String(raw === undefined ? '' : raw).trim();
+  if (body === '') return true;
+  if (isWorkNarration(body) === true) return false;
+  return FINAL_REPORT_RE.test(body) === true;
 }
 
 /**
@@ -1212,6 +1260,16 @@ export function createDispatchReporter(deps) {
   }
 
   return async function reportToSurfcore(report) {
+    // 只报终态闸（2026-12-07）：成功回报里没有终态收尾（进行时旁白或看不准）一律静默不发，
+    // 只记日志；返回 ok 让引擎标记 reported，不重复补发。失败回报（ok=false）照发。
+    if (report.ok === true) {
+      const gateOk = isFinalReportText(report.summary);
+      if (gateOk === false) {
+        const gateTaskId = String(report.taskId === undefined ? '' : report.taskId);
+        note(`[派发] 回报是进行时旁白或看不准终态（${gateTaskId}），按只报终态闸静默不发（细节在 DSH 可查）`);
+        return { ok: true, via: 'final-gate-silent', chunks: [] };
+      }
+    }
     // 口语化先行：两条路径共用同一套大白话短句；探针带口语化 summary，自发按句分条。
     const chunks = humanizeReport(report.summary);
     const probeReport = Object.assign({}, report, { summary: chunks.join('') });

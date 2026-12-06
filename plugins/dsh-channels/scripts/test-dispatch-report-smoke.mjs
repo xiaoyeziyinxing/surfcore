@@ -21,7 +21,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createDispatchReporter, dispatchReportTarget, humanizeReport, reportResidueHit, HUMANIZE_FALLBACK } from '../lib/dispatch-service.js';
+import { createDispatchReporter, dispatchReportTarget, humanizeReport, reportResidueHit, isFinalReportText, isWorkNarration, HUMANIZE_FALLBACK } from '../lib/dispatch-service.js';
 import { createTaskDispatcher } from '../lib/task-dispatch.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -249,6 +249,33 @@ function check(name, cond) {
   check('回报纯文字：走 sendReportReply', calls.text === 1);
   check('回报纯文字：sendReply 零调用（不进语音优先）', calls.voicePathReply === 0);
   check('回报纯文字：内容口语化', textChunks.join(' ').includes('备份链路'));
+}
+
+/* ── 5.5 只报终态闸（2026-12-07）：进行时旁白不发 QQ，终态收尾照发 ───────── */
+{
+  check('终态闸：进行时旁白拦截', isFinalReportText('校验已加上，语法通过。现在建立图片星座登记表，再冒烟验证拦截效果。') === false);
+  check('终态闸：先这样式暂停句拦截', isFinalReportText('给发布脚本加一道硬校验…细节在 DSH 里，先这样啦') === false);
+  check('终态闸：终态收尾放行', isFinalReportText('头条发好了，配图用的今天的图，回归全绿。') === true);
+  check('终态闸：空摘要放行（保持兜底句行为）', isFinalReportText('') === true);
+  check('终态闸：兜底句放行', isFinalReportText(HUMANIZE_FALLBACK) === true);
+  check('终态闸：旁白直测', isWorkNarration('正在重发一下交接稿那条') === true);
+  let gateSent = 0;
+  let gateProbe = 0;
+  const gateReporter = createDispatchReporter({
+    readCfg: () => ({ owner: { qq: '1427162657' } }),
+    discover: async () => 'http://127.0.0.1:1',
+    fetchImpl: async () => { gateProbe += 1; return { ok: false, status: 405, body: { cancel: async () => {} } }; },
+    bridgeFactory: async () => () => ({
+      sendReply: async () => { gateSent += 1; return true; },
+      sendReportReply: async () => { gateSent += 1; return true; },
+    }),
+    log: () => {},
+  });
+  const gn = await gateReporter({ taskId: 't-narr', channel: 'qq', ok: true, summary: '校验已加上，语法通过。现在建立图片星座登记表，再冒烟验证拦截效果。' });
+  check('终态闸：旁白回报静默（探针与 QQ 都不发）', gateSent === 0 ? (gateProbe === 0) : false, `sent=${gateSent} probe=${gateProbe}`);
+  check('终态闸：静默回报标记 ok（引擎不再补发）', gn.ok === true ? (gn.via === 'final-gate-silent') : false);
+  const gf = await gateReporter({ taskId: 't-final', channel: 'qq', ok: true, summary: '弄好了，回归全绿，没有遗留问题。' });
+  check('终态闸：终态回报照常发 QQ', gateSent >= 1 ? (gf.via === 'qq-bridge') : false, `sent=${gateSent} via=${gf.via}`);
 }
 
 /* ── 6. 静态检查：回报链路先口语化；纯文字出口不进语音支线 ───────────────── */

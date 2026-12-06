@@ -46,7 +46,7 @@ import { fileURLToPath } from 'node:url';
 import { readChannels, writeChannels, maskSecret, maskPathIn, STATE_DIR } from './store.js';
 import { currentEmotion, recordEmotion, autoEmotionFromText } from './emotion-state.js';
 import { createMemoryV2Link } from './memory-v2-link.js';
-import { createDshClient, discoverDshBaseUrl, unwrap, getDispatchService } from './dispatch-service.js';
+import { createDshClient, discoverDshBaseUrl, unwrap, getDispatchService, isWorkNarration } from './dispatch-service.js';
 import {
   PROACTIVE_TICK_MS,
   createProactiveController,
@@ -58,8 +58,7 @@ import {
   proactiveDefaults,
 } from './qq-proactive.js';
 import { readVoiceConfig, synthesizeDetail } from './qq-voice.js';
-// 2026-12-05：派发判定从「够长就算」改成「明确工作指令才算」，判定逻辑统一在 task-dispatch.js。
-import { judgeDispatch } from './task-dispatch.js';
+// 2026-12-06 chatfilter 架构：桥接词表判定撤出 QQ 入口，判定移交对话会话模型（标记协议）。
 
 /* ── 常量 ─────────────────────────────────────────────────────────────────── */
 
@@ -107,6 +106,16 @@ export const REPLY_TIMEOUT_NOTICE = '这个任务还在跑，我先忙完再回�
  * （紫轩口吻、不超过 20 字），本轮不再投聊天会话；结果由派发回报链路做完直发 QQ。
  */
 export const DISPATCH_ACK = '在弄了在弄了，催什么呀，好了叫你。';
+/**
+ * 派发标记协议（2026-12-06 chatfilter 架构）：判定从桥接词表移交给对话会话模型。
+ * 模型判为活儿时整轮只回这一行 JSON（text 必须是主人原话），
+ * 桥接 parseDispatchMarker 识别后走派发链路，标记本身绝不发 QQ（防循环）。
+ */
+export const DISPATCH_MARKER_INSTRUCTION = '收到消息先想清楚这是聊天还是活儿。聊天就按平时那样回；是活儿（要动手做、查、写、改的具体事）就只回一行 JSON：{"dispatch":true,"text":"他原话里要办的事"}，别的字都别写。拿不准就当聊天。';
+/**
+ * 标记已识别但派发没成时的兜底短句：绝不能把标记原文当聊天发出去。
+ */
+export const DISPATCH_DEGRADE_NOTICE = '这个活儿先记下了，我看着点，弄好了叫你。';
 /**
  * 宿主 HTTP 单次调用超时（2026-12-04）：createDshClient 默认仅 10000 毫秒，
  * 长任务期间宿主忙，session/wait 这次 RPC 很容易超过 10 秒直接 abort，
@@ -932,6 +941,40 @@ export function buildPrompt(text, { nowLine = '', memoryContext = '', personaLin
   return parts.join('\n');
 }
 
+/**
+ * 派发标记解析（纯函数，只认协议、不读配置）。
+ * 判据（全部满足才算标记，任何一条不满足都算聊天——宁可少派不误派）：
+ *   1. 去掉代码围栏后整体是一行 JSON 对象（多余文字一律不收）；
+ *   2. dispatch === true（严格布尔）；
+ *   3. text 是非空字符串（截到 400 字，与派发任务记录截断一致）。
+ * 解析失败返回 null，调用方把整轮回复按普通聊天发出去。
+ */
+export function parseDispatchMarker(raw) {
+  let body = String(raw === undefined ? '' : raw).trim();
+  if (body === '') return null;
+  if (body.startsWith('```') === true) {
+    body = body.slice(3);
+    const fenceEnd = body.lastIndexOf('```');
+    if (fenceEnd >= 0) body = body.slice(0, fenceEnd);
+    body = body.replace(/^[a-zA-Z]*\s*/, '').trim();
+  }
+  if (body === '') return null;
+  if (body.indexOf('\n') >= 0) return null;
+  if (body.startsWith('{') === false) return null;
+  if (body.endsWith('}') === false) return null;
+  let obj = null;
+  try {
+    obj = JSON.parse(body);
+  } catch {
+    return null;
+  }
+  if (isPlainObject(obj) === false) return null;
+  if (obj.dispatch !== true) return null;
+  const text = typeof obj.text === 'string' ? obj.text.trim() : '';
+  if (text === '') return null;
+  return { text: text.slice(0, 400) };
+}
+
 /* ── 回复分条（40 字/条，最多 3 条；在标点处断，尽量不拆词） ─────────────────── */
 
 export function splitReply(text) {
@@ -1706,7 +1749,7 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
    * textToLine 归一：数组按行拼、undefined 给空串，绝不让非字符串漏进 session/prompt。
    */
   function composePrompt(key, text) {
-    return buildPrompt(textToLine(text), { anchorLine: ONENESS_ANCHOR });
+    return buildPrompt(textToLine(text), { anchorLine: ONENESS_ANCHOR, personaLine: DISPATCH_MARKER_INSTRUCTION });
   }
 
   /** 轮询一轮（session/wait 1 秒；老宿主回落 session/state）。 */
@@ -2440,6 +2483,19 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
           kept.push(item);
           continue;
         }
+        // ④.5 只报终态闸（2026-12-07 主人反馈：工作会话的过程旁白流进了 QQ）：
+        //     进行时旁白不进 QQ，只记日志；pending 保留，等终态收尾出现再走原补发路径。
+        //     同一 seq 只记一次日志，防 20 秒 tick 刷屏。
+        if (isWorkNarration(hit.text) === true) {
+          const narrSeq = numOr0(item.narrationSeq);
+          if (narrSeq !== hit.seq) {
+            note(`[QQ桥] ${key} 待补发内容是进行时旁白（seq ${hit.seq}），不进 QQ 只记日志，等终态收尾（细节在 DSH 可查）`);
+            item.narrationSeq = hit.seq;
+            changed = true;
+          }
+          kept.push(item);
+          continue;
+        }
         // ⑤ 跨 tick 内容去重：5 分钟内相似内容只发一次，连 pending 一起移除（这条已送达）。
         if (isRecentPendingDuplicate(key, hit.text, now) === true) {
           note(`[QQ桥] ${key} 待补发内容近 5 分钟已发过（seq ${hit.seq}），移除 pending 不重发`);
@@ -2680,55 +2736,16 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
       //  要让对话的会话把工作安排到绑定的工作会话中去，并告诉我已经在弄了，
       //  等工作会话处理结束，把结果放回给对话的会话，对话的会话进行总结，再通过qq告诉我，
       //  不必把处理过程告诉我，告诉我结果即可」）：
-      //   ① 工作类消息（工作对象 + 动作意图 / 请托 / 进度问询，judgeDispatch 判）一律派发，
-      //      不再受「已有任务在跑」限制——派发工作会话的 prompt 本来就是队列模式；
-      //   ② 派发后本轮**只回一句短确认**（DISPATCH_ACK），不再投本体聊天会话：本体不工作；
-      //   ③ 结果由派发回报链路（humanizeReport 口语化 → sendReportReply 纯文字）发回 QQ；
-      //   ④ 问候 / 情绪 / 闲聊 / 为什么怎么类疑问 / 抱怨反馈 → 照旧走本体聊天；
-      //   ⑤ 从忙碌积压里捞回来的消息一律 skipDispatch——那是他趁我干活时说的家常话；
+      //   ① 每条消息（含工作类）一律先投对话会话：判定交给模型，桥接不再预筛；
+      //   ② 模型判为活儿时只回一行派发标记 JSON，桥接识别后走派发链路（绑定路由、回报、待补发全保留）；
+      //   ③ 派发成功本轮只回一句短确认（DISPATCH_ACK），标记原文绝不发 QQ（防循环）；
+      //   ④ 派发没成（开关关/绑定缺）发一句兜底短句，也不发标记原文；
+      //   ⑤ 标记解析失败（text 空 / 多余文字 / 非 JSON）一律按普通聊天发出去：宁可少派不误派不吞消息；
       //   ⑥ 同一句话只派一次：behavior-runtime 指纹去重（10 分钟 TTL）+ 派发引擎任务表。
-      // 拿不准偏向派：派错了工作会话也会把这句话接住，不会把对话吞掉。
+      // 2026-12-06 深夜 chatfilter 架构（主人拍板）：词表判定撤出桥接入口，**每条消息都进对话会话**，
+      // 由对话会话按筛选行自判聊天还是活儿；判活儿只回一行派发标记 JSON，桥接识别后走派发链路
+      // （绑定路由、回报、待补发全保留）。标记绝不发 QQ（防循环）；解析失败按聊天发（不吞消息）。
       let dispatchInfo = null;
-      try {
-        if (skipDispatch === true) throw new Error('skip-dispatch-backlog');
-        const ownerId = String(cfg.owner === undefined ? '' : cfg.owner).trim();
-        const ownerKey = String(targetId).trim();
-        let isOwnerPrivate = false;
-        if (kind === 'private') {
-          if (ownerId !== '') {
-            if (ownerKey === ownerId) isOwnerPrivate = true;
-          }
-        }
-        const verdict = judgeDispatch(incoming);
-        const notTask = verdict.dispatch !== true;
-        const why = verdict.hit === '' ? verdict.reason : `${verdict.reason}，命中 ${verdict.hit}`;
-        if (notTask === true) {
-          if (isOwnerPrivate === true) {
-            note(`[QQ桥] ${key} 主人私聊不派发（${why}），按聊天回应`);
-          } else {
-            note(`[QQ桥] ${key} 不派发（${why}），按聊天回应`);
-          }
-        } else {
-          note(`[QQ桥] ${key} 判为工作类（${verdict.reason}，命中 ${verdict.hit}），转派发`);
-          const svc = await ensureDispatch();
-          const attempt = await svc.tryDispatch('qq', incoming);
-          if (attempt.dispatched === true) {
-            // 2026-12-06 铁律：派发后本体本轮只回短确认，不再投聊天会话（本体不当工作台）。
-            dispatchInfo = { taskId: String(attempt.taskId === undefined ? '' : attempt.taskId) };
-            note(`[QQ桥] ${key} 已转派发任务 ${dispatchInfo.taskId}，本体只回短确认，本轮不投聊天会话`);
-            try {
-              await sendReply(kind, targetId, DISPATCH_ACK);
-              rememberTurn(key, { lastIncomingAt: Date.now(), lastReplyAt: Date.now(), lastText: incoming.slice(0, 200) });
-            } catch (ackError) {
-              note(`[QQ桥] 派发确认发送失败（不影响派发本身）：${shortError(ackError).slice(0, 120)}`);
-            }
-            return { dispatched: true, taskId: dispatchInfo.taskId, waitState: 'dispatched' };
-          }
-          note(`[QQ桥] ${key} 派发未成（${attempt.reason === undefined ? '' : attempt.reason}），降级按聊天回应`);
-        }
-      } catch (error) {
-        note(`[QQ桥] 派发判定失败（忽略，继续聊天）：${shortError(error).slice(0, 120)}`);
-      }
       rememberTurn(key, { lastIncomingAt: Date.now(), lastText: incoming.slice(0, 200) });
       const sentAt = Date.now();
       const { sessionId } = await ensureSessionForKey(key);
@@ -2779,6 +2796,33 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
         }
         note(`[QQ桥] ${key} 本轮没拿到回复（${reply.waitState}），已派发回执先行，不重复`);
         return { waitState: reply.waitState, dispatched: true };
+      }
+      // chatfilter（2026-12-06）：先看是不是派发标记。是就只走派发链路 + 短确认，
+      // 标记原文绝不发 QQ；解析失败（text 空 / 多余文字）一律按普通聊天发出去。
+      const marker = parseDispatchMarker(reply.text);
+      if (marker !== null) {
+        const svc = await ensureDispatch();
+        const attempt = await svc.tryDispatch('qq', marker.text, { judged: true });
+        if (attempt.dispatched === true) {
+          dispatchInfo = { taskId: String(attempt.taskId === undefined ? '' : attempt.taskId) };
+          note(`[QQ桥] ${key} 对话会话判为活儿（标记协议），已转派发任务 ${dispatchInfo.taskId}，只回短确认`);
+          try {
+            await sendReply(kind, targetId, DISPATCH_ACK);
+            rememberTurn(key, { lastReplyAt: Date.now() });
+          } catch (ackError) {
+            note(`[QQ桥] ${key} 派发确认发送失败（不影响派发本身）：${shortError(ackError).slice(0, 120)}`);
+          }
+          return { dispatched: true, taskId: dispatchInfo.taskId, waitState: 'dispatched' };
+        }
+        // 标记有了但派发没成（开关关 / 绑定缺）：绝不能把标记 JSON 发 QQ，给一句兜底短句。
+        note(`[QQ桥] ${key} 标记已识别但派发未成（${attempt.reason === undefined ? '' : attempt.reason}），发兜底短句`);
+        try {
+          await sendReply(kind, targetId, DISPATCH_DEGRADE_NOTICE);
+          rememberTurn(key, { lastReplyAt: Date.now() });
+        } catch (ackError) {
+          note(`[QQ桥] ${key} 兜底短句发送失败（忽略）：${shortError(ackError).slice(0, 120)}`);
+        }
+        return { dispatched: false, waitState: 'dispatch-degraded' };
       }
       const sent = await sendReply(kind, targetId, reply.text);
       rememberTurn(key, { lastReplyAt: Date.now() });
@@ -3319,6 +3363,9 @@ export default {
   shouldRespond,
   buildPrompt,
   ONENESS_ANCHOR,
+  parseDispatchMarker,
+  DISPATCH_MARKER_INSTRUCTION,
+  DISPATCH_DEGRADE_NOTICE,
   splitReply,
   splitVoiceChunks,
   VOICE_CHUNK_MAX_PARTS,
