@@ -128,8 +128,12 @@ export const PENDING_REPLY_TICK_MS = 20000;
 export const PENDING_REPLY_MAX = 50;
 /** 待补发超期（60 分钟）后发一句收尾并移除。 */
 export const PENDING_REPLY_MAX_AGE_MS = 60 * 60 * 1000;
-/** 单条 pending 最多补发几次（2026-12-05）：首批中间态 + 最终结果通常 2 次够，留 1 次余量防刷屏。 */
-export const PENDING_REPLY_MAX_SENDS = 3;
+/** 补发成功即移除 pending（2026-12-06）：最终结果交给主轮次或新一轮，不让陈旧 pending 跨小时盯。 */
+export const PENDING_REPLY_MAX_SENDS = 1;
+/** 加载时丢弃陈旧 pending 的年龄（2026-12-06）：超过 2 小时的排队记录重启后不再作怪。 */
+export const PENDING_REPLY_STALE_LOAD_MS = 2 * 60 * 60 * 1000;
+/** 跨 tick 已发内容指纹窗（2026-12-06）：5 分钟内同一段话不再补发第二遍。 */
+export const PENDING_REPLY_FINGERPRINT_WINDOW_MS = 5 * 60 * 1000;
 export const PENDING_REPLY_GIVEUP_NOTICE = '这个任务太久了，我先忙完再找你';
 /** 简化后没内容的兜底句（紫轩口吻，不堆语气词）。 */
 export const SIMPLIFY_FALLBACK = '搞定啦，细节在 DSH 里';
@@ -1173,15 +1177,33 @@ function readConversations() {
   }
 }
 
-/** 待补发队列（channels.json 顶层 bridgePendingReplies，数组；读不到给空）。 */
+/**
+ * 待补发队列（channels.json 顶层 bridgePendingReplies，数组；读不到给空）。
+ * 2026-12-06：每次读取都顺手丢掉超过 2 小时的陈旧记录，并写回一次——
+ * 重启后旧 pending 不再跨小时把聊天会话的旧 assistant 消息补发进 QQ。
+ */
 function readPendingReplies() {
+  let raw = [];
   try {
     const cfg = readChannels();
-    if (Array.isArray(cfg.bridgePendingReplies)) return cfg.bridgePendingReplies;
-    return [];
+    if (Array.isArray(cfg.bridgePendingReplies)) raw = cfg.bridgePendingReplies;
   } catch {
     return [];
   }
+  const now = Date.now();
+  const kept = [];
+  for (const item of raw) {
+    if (!isPlainObject(item)) continue;
+    const queuedAt = Number(item.queuedAt);
+    if (Number.isFinite(queuedAt) === true) {
+      if (queuedAt > 0) {
+        if (now - queuedAt > PENDING_REPLY_STALE_LOAD_MS) continue;
+      }
+    }
+    kept.push(item);
+  }
+  if (kept.length !== raw.length) writePendingReplies(kept);
+  return kept;
 }
 
 /** 写回待补发队列（只改这一个顶层字段，其余配置原样保留；上限 PENDING_REPLY_MAX）。 */
@@ -2177,26 +2199,46 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
   /* ── 待补发队列（2026-12-04）：快速窗口没拿到 → 登记；后台 tick 做完简化发 QQ ── */
 
   /**
-   * 登记一条待补发。去重：同一 sessionId + baselineSeq 已存在就不重复登记
-   * （防快速窗口与上一条 pending 撞车时重复补发）。上限由 writePendingReplies 裁剪。
+   * 登记一条待补发。2026-12-06：同一 key 只留一条——已有的更新 baseline/queuedAt，
+   * 不再 push 第二条。旧实现按 sessionId+baseline 去重，同会话不同基线两条并存，
+   * 各自抓 seq 重发，是旧回复几小时后串进 QQ 的真因。
    */
   async function enqueuePendingReply({ key, kind, targetId, sessionId, baselineSeq }) {
     const list = readPendingReplies();
     const sid = String(sessionId === undefined ? '' : sessionId);
     const base = numOr0(baselineSeq);
+    const targetKey = String(key === undefined ? `${kind}:${targetId}` : key);
+    let found = null;
+    let rest = [];
     for (const item of list) {
       if (!isPlainObject(item)) continue;
-      if (String(item.sessionId === undefined ? '' : item.sessionId) !== sid) continue;
-      if (numOr0(item.baselineSeq) !== base) continue;
-      return false;
+      const itemKey = String(item.key === undefined ? `${item.kind}:${item.targetId}` : item.key);
+      if (itemKey === targetKey) {
+        if (found === null) found = item;
+        continue;
+      }
+      rest.push(item);
     }
-    list.push({ key, kind, targetId, sessionId: sid, baselineSeq: base, queuedAt: Date.now() });
-    const saved = writePendingReplies(list);
+    const now = Date.now();
+    if (found !== null) {
+      found.kind = kind;
+      found.targetId = String(targetId === undefined ? '' : targetId);
+      found.sessionId = sid;
+      found.baselineSeq = base;
+      found.queuedAt = now;
+      delete found.repliedSeq;
+      delete found.repliedAt;
+      delete found.sendCount;
+      rest.push(found);
+    } else {
+      rest.push({ key: targetKey, kind, targetId, sessionId: sid, baselineSeq: base, queuedAt: now });
+    }
+    const saved = writePendingReplies(rest);
     if (saved.ok !== true) {
       note(`[QQ桥] 待补发登记写盘失败：${String(saved.error === undefined ? '' : saved.error).slice(0, 120)}`);
       return false;
     }
-    return true;
+    return found === null;
   }
 
   /** 主轮次成功发过回复后，把该会话里 baseline 更旧的 pending 清掉（旧回复已被覆盖，留着只会重发）。 */
@@ -2283,13 +2325,54 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
     return result;
   }
 
+  /** 跨 tick 已发内容指纹：key → [{ bare, note, at }]，窗口 PENDING_REPLY_FINGERPRINT_WINDOW_MS。 */
+  const recentPendingFingerprints = new Map();
+
+  /**
+   * 内容级去重（跨 tick，2026-12-06）：去标点全文相同、或前 40 字相似度 > 0.7，
+   * 且距上次发送不到 5 分钟 → 视为同一句，不再补发。旧实现只在本 tick 去重，
+   * 几小时后的跨 tick 重发挡不住；现在指纹带时间戳，跨 tick 也拦。
+   */
+  function isRecentPendingDuplicate(key, text, now) {
+    const record = recentPendingFingerprints.get(key);
+    if (record === undefined) return false;
+    const bare = String(text === undefined ? '' : text).replace(/[^\p{L}\p{N}]+/gu, '');
+    const note = String(text === undefined ? '' : text).slice(0, 40);
+    const fresh = [];
+    let dup = false;
+    for (const seen of record) {
+      if (now - seen.at > PENDING_REPLY_FINGERPRINT_WINDOW_MS) continue;
+      fresh.push(seen);
+      if (dup === true) continue;
+      if (bare !== '') {
+        if (seen.bare === bare) dup = true;
+      }
+      if (dup === false) {
+        if (voiceSimilarity(seen.note, note) > VOICE_DUPE_SIMILARITY) dup = true;
+      }
+    }
+    if (fresh.length === 0) recentPendingFingerprints.delete(key);
+    else recentPendingFingerprints.set(key, fresh);
+    return dup;
+  }
+
+  /** 记一条已发内容的指纹（跨 tick 去重与发送成功同刻落账）。 */
+  function rememberPendingFingerprint(key, text, now) {
+    const bare = String(text === undefined ? '' : text).replace(/[^\p{L}\p{N}]+/gu, '');
+    const note = String(text === undefined ? '' : text).slice(0, 40);
+    const record = recentPendingFingerprints.get(key);
+    if (record === undefined) recentPendingFingerprints.set(key, [{ bare, note, at: now }]);
+    else record.push({ bare, note, at: now });
+  }
+
   /**
    * 后台补发 tick（默认 20 秒一轮；start() 起 setInterval，冒烟可直调）。
    * 遍历 pending：
-   *   · 超 60 分钟没结果 → 没回过就发收尾句，回过就静默移除（防无限堆积）；
+   *   · 超 60 分钟没结果 → 发收尾句并移除（防无限堆积）；
    *   · 该 key 正忙（新一轮正在处理）→ 跳过留到下轮；
    *   · session/wait 查询失败（网络抖动）→ 保留，节流记日志，下轮重试；
-   *   · running=false 且有 seq > 已补发 seq 的 assistant → 简化后主动发 QQ，pending 保留继续跟踪（2026-12-05 修补发过早）；
+   *   · running=false 且有 seq > 基线 的 assistant → 跨 tick 去重后简化发 QQ；
+   *   · 发送成功（语音或文字兜底）→ pending 立即移除，不再跨小时盯旧回复；
    *   · 发送失败 → 保留，下轮重试（节流日志防刷屏）。
    */
   let pendingReplyRunning = false;
@@ -2304,9 +2387,6 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
       const now = Date.now();
       const kept = [];
       let changed = false;
-      // 本轮 tick 里已发出的内容快照（2026-12-06 防同内容重复发）：
-      // key → { texts: Set(去标点全文), notes: Set(前 40 字指纹) }，供 ④ 的两道相似度闸复用。
-      const sentThisTick = new Map();
       for (const item of list) {
         if (!isPlainObject(item)) {
           changed = true;
@@ -2318,23 +2398,15 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
         const key = String(item.key === undefined ? `${kind}:${targetId}` : item.key);
         const queuedAt = numOr0(item.queuedAt);
         const baseline = numOr0(item.baselineSeq);
-        const repliedSeq = numOr0(item.repliedSeq);
-        const sendCount = numOr0(item.sendCount);
-        // 2026-12-05：补发过的 pending 不能被中间态 seq 骗走，后续只认比已补发 seq 更新的回复。
-        const floor = Math.max(baseline, repliedSeq);
-        // ① 超期：没回过发一句收尾；已回过就静默移除（别再发第二句打扰）。
+        // ① 超期：发一句收尾并移除（2026-12-06 起 pending 成功后即移除，走到这里说明一次都没发成）。
         if (queuedAt > 0) {
           if (now - queuedAt > PENDING_REPLY_MAX_AGE_MS) {
-            if (repliedSeq <= 0) {
-              try {
-                await sendReply(kind, targetId, PENDING_REPLY_GIVEUP_NOTICE);
-              } catch (error) {
-                note(`[QQ桥] 待补发超期收尾发送失败（${key}，忽略）：${shortError(error).slice(0, 120)}`);
-              }
-              note(`[QQ桥] ${key} 待补发超过 ${Math.round(PENDING_REPLY_MAX_AGE_MS / 60000)} 分钟没结果，发收尾提示并移除`);
-            } else {
-              note(`[QQ桥] ${key} 待补发超期（已补发 seq ${repliedSeq}），静默移除`);
+            try {
+              await sendReply(kind, targetId, PENDING_REPLY_GIVEUP_NOTICE);
+            } catch (error) {
+              note(`[QQ桥] 待补发超期收尾发送失败（${key}，忽略）：${shortError(error).slice(0, 120)}`);
             }
+            note(`[QQ桥] ${key} 待补发超过 ${Math.round(PENDING_REPLY_MAX_AGE_MS / 60000)} 分钟没结果，发收尾提示并移除`);
             changed = true;
             continue;
           }
@@ -2362,48 +2434,22 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
           kept.push(item);
           continue;
         }
-        // ④ 只认比已补发 seq 新的 assistant 回复（中间态不再冒充最终结果，同一 seq 不重复发）。
-        const hit = latestAssistantFromRecords(recordsOf(value), floor);
+        // ④ 只认比基线更新的 assistant 回复（旧 seq 不冒充本轮结果）。
+        const hit = latestAssistantFromRecords(recordsOf(value), baseline);
         if (hit.found !== true) {
           kept.push(item);
           continue;
         }
-        // ⑤ 拍板识别：命中 → 要点文字 + 收尾语音；未命中 → 原压缩逻辑。
+        // ⑤ 跨 tick 内容去重：5 分钟内相似内容只发一次，连 pending 一起移除（这条已送达）。
+        if (isRecentPendingDuplicate(key, hit.text, now) === true) {
+          note(`[QQ桥] ${key} 待补发内容近 5 分钟已发过（seq ${hit.seq}），移除 pending 不重发`);
+          changed = true;
+          continue;
+        }
+        // ⑥ 拍板识别：命中 → 要点文字 + 收尾语音；未命中 → 原压缩逻辑。
         const decision = detectDecisionReply(hit.text);
         let sentAny = false;
         let sentNote = '';
-        // 2026-12-06 内容级去重：同一 tick 内同一 key 已发过同样/几乎一样的内容 → 跳过不重发，
-        // 只把 repliedSeq 推进（这条已确认送达，留着等更新的回复）。修「两条一样的语音」。
-        // （key 复用循环开头已有的常量，不另声明。）
-        let gate = sentThisTick.get(key);
-        if (gate === undefined) {
-          gate = { texts: new Set(), notes: new Set() };
-          sentThisTick.set(key, gate);
-        }
-        const bareHit = String(hit.text === undefined ? '' : hit.text).replace(/[^\p{L}\p{N}]+/gu, '');
-        const noteHit = String(hit.text === undefined ? '' : hit.text).slice(0, 40);
-        let already = false;
-        if (bareHit !== '') {
-          if (gate.texts.has(bareHit) === true) already = true;
-        }
-        if (already === false) {
-          for (const seen of gate.notes) {
-            if (voiceSimilarity(seen, noteHit) > VOICE_DUPE_SIMILARITY) {
-              already = true;
-              break;
-            }
-          }
-        }
-        if (already === true) {
-          note(`[QQ桥] ${key} 待补发内容本轮已发过（seq ${hit.seq}），只推进 repliedSeq 不重发`);
-          changed = true;
-          item.repliedSeq = hit.seq;
-          item.repliedAt = Date.now();
-          kept.push(item);
-          continue;
-        }
-        gate.texts.add(bareHit);
-        gate.notes.add(noteHit);
         if (decision.hit === true) {
           const outcome = await sendDecisionReply(kind, targetId, decision);
           sentAny = outcome.sentAny;
@@ -2422,21 +2468,12 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
           continue;
         }
         rememberTurn(key, { lastReplyAt: Date.now() });
-        // 2026-12-05：补发成功不立即移除 pending，只记已补发 seq，继续盯后续回复。
-        // 中间态（如“小工已开工”）之后 14 分钟才来的最终结果，也能再补一次。
-        // 2026-12-06：预算在发送成功后回血（原实现开头一次性置 2，长列表前几条
-        // 失败就把日志额度耗光，后面发送失败的 pending 静默重试、日志永远缺行）。
+        // 2026-12-06：发送成功立即移除 pending——最终结果由主轮次或新一轮正常回复处理，
+        // 不让陈旧 pending 跨几小时把聊天会话的旧 assistant 消息再发一遍。
+        rememberPendingFingerprint(key, hit.text, now);
         if (pendingTickNoteBudget < 2) pendingTickNoteBudget = 2;
         changed = true;
-        item.repliedSeq = hit.seq;
-        item.repliedAt = Date.now();
-        item.sendCount = sendCount + 1;
-        if (item.sendCount >= PENDING_REPLY_MAX_SENDS) {
-          note(`[QQ桥] ${key} 长任务补发，${sentNote}（seq ${hit.seq} > floor ${floor}），已达 ${PENDING_REPLY_MAX_SENDS} 次上限，pending 移除`);
-        } else {
-          kept.push(item);
-          note(`[QQ桥] ${key} 长任务补发，${sentNote}（seq ${hit.seq} > floor ${floor}），pending 保留跟踪`);
-        }
+        note(`[QQ桥] ${key} 长任务补发，${sentNote}（seq ${hit.seq} > 基线 ${baseline}），pending 已移除`);
       }
       if (changed === true) {
         const saved = writePendingReplies(kept);
@@ -3315,6 +3352,8 @@ export default {
   PENDING_REPLY_MAX,
   PENDING_REPLY_MAX_AGE_MS,
   PENDING_REPLY_MAX_SENDS,
+  PENDING_REPLY_STALE_LOAD_MS,
+  PENDING_REPLY_FINGERPRINT_WINDOW_MS,
   PENDING_REPLY_GIVEUP_NOTICE,
   SIMPLIFY_FALLBACK,
   INBOX_QUEUE_MAX,

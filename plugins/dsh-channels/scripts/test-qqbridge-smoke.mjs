@@ -120,7 +120,7 @@ fs.writeFileSync(SURF_CONFIG_TMP, `${JSON.stringify({
 /* ── 动态 import（env 已定型）────────────────────────────────────────────── */
 
 const modUrl = (rel) => pathToFileURL(path.join(PLUGIN_ROOT, rel)).href;
-const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, ONENESS_ANCHOR, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, normalizeQuickReply, simplifyForQQ, detectDecisionReply, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS, DSH_HTTP_TIMEOUT_MS, QUICK_REPLY_MS, QUICK_REPLY_MIN_MS, QUICK_REPLY_MAX_MS, PENDING_REPLY_MAX, PENDING_REPLY_MAX_AGE_MS, PENDING_REPLY_MAX_SENDS, PENDING_REPLY_GIVEUP_NOTICE, SIMPLIFY_FALLBACK, INBOX_QUEUE_MAX, INBOX_QUEUE_TTL_MS, INBOX_QUEUE_NOTICE, DISPATCH_ACK } = await import(modUrl('lib/qq-bridge.js'));
+const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, ONENESS_ANCHOR, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, normalizeQuickReply, simplifyForQQ, detectDecisionReply, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS, DSH_HTTP_TIMEOUT_MS, QUICK_REPLY_MS, QUICK_REPLY_MIN_MS, QUICK_REPLY_MAX_MS, PENDING_REPLY_MAX, PENDING_REPLY_MAX_AGE_MS, PENDING_REPLY_MAX_SENDS, PENDING_REPLY_STALE_LOAD_MS, PENDING_REPLY_FINGERPRINT_WINDOW_MS, PENDING_REPLY_GIVEUP_NOTICE, SIMPLIFY_FALLBACK, INBOX_QUEUE_MAX, INBOX_QUEUE_TTL_MS, INBOX_QUEUE_NOTICE, DISPATCH_ACK } = await import(modUrl('lib/qq-bridge.js'));
 const { createChannelsApiHandler } = await import(modUrl('lib/client-api.js'));
 const { maskSecret } = await import(modUrl('lib/store.js'));
 
@@ -573,7 +573,7 @@ check('快速窗口：等满窗口返回 poll-timeout-empty', staleResult.waitSt
 check('快速窗口：超窗返回当前基线 seq（=5）', staleResult.baselineSeq === 5, `baseline=${staleResult.baselineSeq}`);
 rtStale.stop();
 
-// ④ 待补发队列：登记去重 / tick 补发 / 保留 / 超期 / 上限。
+// ④ 待补发队列（2026-12-06 清队列修真因）：同 key 一条 / 成功即移除 / 跨 tick 去重 / 陈旧加载丢弃 / 上限。
 const pendingSent = [];
 const pendingCapture = async (url, opts) => {
   try {
@@ -606,31 +606,50 @@ writeChannelsJson({ bridgePendingReplies: [] });
 const enqFirst = await rtPending.enqueuePendingReplyOnce({ key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-a', baselineSeq: 10 });
 const enqDup = await rtPending.enqueuePendingReplyOnce({ key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-a', baselineSeq: 10 });
 check('待补发：登记成功', enqFirst === true, `first=${enqFirst}`);
-check('待补发：同 session 同 baseline 去重', enqDup === false, `dup=${enqDup}`);
-check('待补发：队列里只有一条', readChannelsJson().bridgePendingReplies.length === 1, `条数=${readChannelsJson().bridgePendingReplies.length}`);
+check('待补发：同 key 重复登记返回 false（不新增）', enqDup === false, `dup=${enqDup}`);
+check('待补发：同会话只挂一条 pending', readChannelsJson().bridgePendingReplies.length === 1, `条数=${readChannelsJson().bridgePendingReplies.length}`);
+check('待补发：重复登记 baseline 被更新', numOrZero(readChannelsJson().bridgePendingReplies[0].baselineSeq) === 10, `baseline=${numOrZero(readChannelsJson().bridgePendingReplies[0].baselineSeq)}`);
+const enqOther = await rtPending.enqueuePendingReplyOnce({ key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-a', baselineSeq: 25 });
+check('待补发：同 key 换基线仍只一条（更新不 push）', enqOther === false ? (readChannelsJson().bridgePendingReplies.length === 1) : false, `条数=${readChannelsJson().bridgePendingReplies.length}`);
+check('待补发：换基线后 baseline 更新为 25', numOrZero(readChannelsJson().bridgePendingReplies[0].baselineSeq) === 25, `baseline=${numOrZero(readChannelsJson().bridgePendingReplies[0].baselineSeq)}`);
 
 pendingWaitValue = { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 30, data: { message: { content: [{ type: 'text', text: '长任务做完啦，备份全部成功。' }] } } } }] } };
 await rtPending.runPendingReplyTick();
 check('待补发：tick 检测到新回复并简化发出', pendingSent.includes('长任务做完啦，备份全部成功。') === true, pendingSent.join('｜'));
-check('待补发：发出后 pending 保留跟踪（不提前移除）', readChannelsJson().bridgePendingReplies.length === 1, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
-check('待补发：记下已补发 seq 30', numOrZero(readChannelsJson().bridgePendingReplies[0].repliedSeq) === 30, `repliedSeq=${readChannelsJson().bridgePendingReplies[0].repliedSeq}`);
+check('待补发：发送成功后 pending 立即移除', readChannelsJson().bridgePendingReplies.length === 0, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
 
-// 2026-12-05 修：中间态先到不移除 pending，最终结果后到再补发一次，同一 seq 不重复，达上限移除。
-pendingWaitValue = { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 30, data: { message: { content: [{ type: 'text', text: '长任务做完啦，备份全部成功。' }] } } } }] } };
-const sentBeforeDup = pendingSent.length;
-await rtPending.runPendingReplyTick();
-check('防重复：同一 seq 30 不重复补发', pendingSent.length === sentBeforeDup, `前后差=${pendingSent.length - sentBeforeDup}`);
+// 2026-12-06 修真因：补发成功后不再跨小时盯最终结果——新 seq 不该再被旧 pending 补发。
 pendingWaitValue = { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 45, data: { message: { content: [{ type: 'text', text: '最终结果：两阶段都搬完，核实全绿。' }] } } } }] } };
+const sentBeforeFinal = pendingSent.length;
 await rtPending.runPendingReplyTick();
-check('早补发修复：最终结果 seq 45 到后再补一次', pendingSent.includes('最终结果：两阶段都搬完，核实全绿。') === true, pendingSent.join('｜'));
-check('早补发修复：二补后 repliedSeq 更新为 45', numOrZero(readChannelsJson().bridgePendingReplies[0].repliedSeq) === 45, `repliedSeq=${readChannelsJson().bridgePendingReplies[0].repliedSeq}`);
-check('早补发修复：上限常量为 3', PENDING_REPLY_MAX_SENDS === 3, `上限=${PENDING_REPLY_MAX_SENDS}`);
-// 第 3 次补发（seq 46）达上限 → pending 移除，防刷屏。
-pendingWaitValue = { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 46, data: { message: { content: [{ type: 'text', text: '补充一句46。' }] } } } }] } };
+check('清队列：pending 移除后最终结果不再被旧记录补发', pendingSent.length === sentBeforeFinal, `前后差=${pendingSent.length - sentBeforeFinal}`);
+check('清队列：补发上限常量为 1（成功即移除）', PENDING_REPLY_MAX_SENDS === 1, `上限=${PENDING_REPLY_MAX_SENDS}`);
+
+// 跨 tick 内容去重：同一句隔几小时又被新 pending 抓到 → 5 分钟指纹窗拦住。
+const crossTickText = '跨 tick 去重测试句：任务完成啦。';
+pendingWaitValue = { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 50, data: { message: { content: [{ type: 'text', text: crossTickText }] } } } }] } };
+writeChannelsJson({ bridgePendingReplies: [{ key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-c', baselineSeq: 40, queuedAt: Date.now() }] });
 await rtPending.runPendingReplyTick();
-check('防刷屏：第 3 次补发达上限后 pending 移除', readChannelsJson().bridgePendingReplies.length === 0, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
-// 恢复后续用例依赖的状态：空队列 + wait 回到 seq 30（让 seq<=baseline 用例成立）。
-pendingWaitValue = { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 30, data: { message: { content: [{ type: 'text', text: '长任务做完啦，备份全部成功。' }] } } } }] } };
+check('跨 tick 去重：第一次照常发出', pendingSent.includes(crossTickText) === true, pendingSent.join('｜'));
+check('跨 tick 去重：指纹窗为 5 分钟', PENDING_REPLY_FINGERPRINT_WINDOW_MS === 300000, `窗口=${PENDING_REPLY_FINGERPRINT_WINDOW_MS}`);
+writeChannelsJson({ bridgePendingReplies: [{ key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-x', baselineSeq: 40, queuedAt: Date.now() }] });
+const sentBeforeCrossTick = pendingSent.length;
+await rtPending.runPendingReplyTick();
+check('跨 tick 去重：同一句再登记也不重发', pendingSent.length === sentBeforeCrossTick, `前后差=${pendingSent.length - sentBeforeCrossTick}`);
+check('跨 tick 去重：命中后 pending 也移除', readChannelsJson().bridgePendingReplies.length === 0, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
+
+// 加载时丢弃陈旧 pending（> 2 小时）：未读队列的 readPendingReplies 顺手清掉并写回。
+// running=true 让新鲜那条本轮不发送，专测「加载清理 + 保留」两件事。
+const staleQueued = { key: 'private:old', kind: 'private', targetId: 'old', sessionId: 'sess-old-queued', baselineSeq: 1, queuedAt: Date.now() - PENDING_REPLY_STALE_LOAD_MS - 60000 };
+const freshQueued = { key: 'private:fresh', kind: 'private', targetId: 'fresh', sessionId: 'sess-fresh', baselineSeq: 1, queuedAt: Date.now() };
+writeChannelsJson({ bridgePendingReplies: [staleQueued, freshQueued] });
+pendingWaitValue = { running: true, reason: 'timeout' };
+const loadResult = await rtPending.runPendingReplyTick();
+const afterLoad = readChannelsJson().bridgePendingReplies;
+check('陈旧清理：加载时丢弃超过 2 小时的 pending', afterLoad.some((p) => p.key === 'private:old') === false, `剩余 key=${afterLoad.map((p) => p.key).join(',')}`);
+check('陈旧清理：新鲜 pending 保留', afterLoad.some((p) => p.key === 'private:fresh') === true, `剩余 key=${afterLoad.map((p) => p.key).join(',')}`);
+check('陈旧清理：常量为 2 小时', PENDING_REPLY_STALE_LOAD_MS === 7200000, `常量=${PENDING_REPLY_STALE_LOAD_MS}`);
+check('陈旧清理：tick 已检查过保留的那条', loadResult !== null ? (loadResult.checked === 1) : false, `checked=${loadResult === null ? 'null' : loadResult.checked}`);
 writeChannelsJson({ bridgePendingReplies: [] });
 
 // seq <= baseline 不补发。
@@ -668,8 +687,8 @@ check('待补发：超期发收尾提示', pendingSent.includes(PENDING_REPLY_GI
 check('待补发：超期后从队列移除', readChannelsJson().bridgePendingReplies.length === 0, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
 check('待补发：收尾文案为中文短句', PENDING_REPLY_GIVEUP_NOTICE.includes('忙完') === true, PENDING_REPLY_GIVEUP_NOTICE);
 
-// 2026-12-06 修「两条一样的语音」：同一 tick 里两条 pending 各自命中回复、但内容一样 → 只发一条，
-// 第二条只推进 repliedSeq 不重发（16:48 事故：seq 1914 被两条 pending 在同一 tick 各发一遍）。
+// 2026-12-06 修「两条一样的语音」：同一 tick 两条 pending（手工写入模拟旧数据）命中同样内容，
+// 跨 tick 指纹闸 + 成功即移除 → 只发一条、两条都从队列清掉，不再各发一遍。
 writeChannelsJson({ bridgePendingReplies: [] });
 const dupeFlushText = '看完了，那个视频演示的就是备份流程，讲得挺清楚的。';
 pendingWaitValue = { running: false, reason: 'idle', output: { records: [
@@ -683,9 +702,7 @@ writeChannelsJson({ bridgePendingReplies: [
 const sentBeforeFlushDupe = pendingSent.length;
 await rtPending.runPendingReplyTick();
 check('防重复语音：同一 tick 两条 pending 命中同样内容只发一条', pendingSent.length - sentBeforeFlushDupe === 1, `本 tick 发出 ${pendingSent.length - sentBeforeFlushDupe} 条`);
-check('防重复语音：两条 pending 都保留跟踪', readChannelsJson().bridgePendingReplies.length === 2, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
-const flushDupeSeqs = readChannelsJson().bridgePendingReplies.map((p) => numOrZero(p.repliedSeq)).sort((a, b) => a - b);
-check('防重复语音：两条 repliedSeq 都推进到 51（已确认送达）', flushDupeSeqs.join(',') === '51,51', `repliedSeq=${flushDupeSeqs.join(',')}`);
+check('防重复语音：两条 pending 发完都移除', readChannelsJson().bridgePendingReplies.length === 0, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
 // 相似但不完全一样的内容（改两三个字）也拦：前 40 字指纹相似度 > 0.7。
 // 注意：同一 session 的两条 pending 在同一 tick 永远命中同一条最新回复（latest-wins），
 // 近重复闸只在「同 key 跨 session」时触发，所以用按 sid 分流的 readWaitValueImpl 注入。
@@ -727,8 +744,7 @@ writeChannelsJson({ bridgePendingReplies: [
 const sentBeforeDiffFlush = pendingSent.length;
 await rtFlushDupe.runPendingReplyTick();
 check('防重复语音回归：内容不同的两条照常各发一条', pendingSent.length - sentBeforeDiffFlush === 2, `本 tick 发出 ${pendingSent.length - sentBeforeDiffFlush} 条`);
-const diffFlushSeqs = readChannelsJson().bridgePendingReplies.map((p) => numOrZero(p.repliedSeq)).sort((a, b) => a - b);
-check('防重复语音回归：不同内容的 repliedSeq 各自推进', diffFlushSeqs.join(',') === '70,91', `repliedSeq=${diffFlushSeqs.join(',')}`);
+check('防重复语音回归：两条发完都移除不残留', readChannelsJson().bridgePendingReplies.length === 0, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
 // 恢复后续用例依赖的状态：空队列 + 注入复位。
 dupeWaitBySid = null;
 rtFlushDupe.stop();
@@ -866,7 +882,7 @@ tickWaitValue = { running: false, reason: 'idle', output: { records: [decisionRe
 await rtDecisionTick.runPendingReplyTick();
 check('拍板 tick：命中后要点走文字', tickTexts.length === 3, `文字条数=${tickTexts.length}，内容=${tickTexts.join('｜')}`);
 check('拍板 tick：收尾走语音一次', tickVoices.length === 1, `语音条数=${tickVoices.length}，内容=${tickVoices.join('｜')}`);
-check('拍板 tick：发出后 pending 保留跟踪', readChannelsJson().bridgePendingReplies.length === 1, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
+check('拍板 tick：发完后 pending 也移除', readChannelsJson().bridgePendingReplies.length === 0, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
 writeChannelsJson({ bridgePendingReplies: [] });
 
 // 未命中拍板：沿用原压缩逻辑（回归）。
