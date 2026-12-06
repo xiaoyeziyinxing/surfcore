@@ -141,6 +141,8 @@ export function createBiliScheduler({ apiFactory, aiRound, memory, getConfig, lo
   let timer = null;
   let running = false;
   let lastDmPollAt = 0;
+  let tickCount = 0;
+  let lastBeatAt = 0;
   const state = { lastRun: '', lastAwakenKind: '', lastError: '', todaySentKinds: [], lastDmReplyAt: '' };
 
   function cfgNow() {
@@ -305,14 +307,27 @@ export function createBiliScheduler({ apiFactory, aiRound, memory, getConfig, lo
     }
   }
 
-  /** 60 秒 tick：时段检查 + 私信轮询计时。 */
+  /** 60 秒 tick：时段检查 + 私信轮询计时。
+   *  2026-12-06：每轮都记一条心跳（tickCount / lastBeatAt），否则日志里只有启动那一行，
+   *  没法判断定时器到底有没有真的跑起来。 */
   async function tick() {
+    tickCount += 1;
+    lastBeatAt = clockNow();
     const cfg = cfgNow();
-    if (cfg.enabled !== true) return { skipped: true };
-    if (running) return { skipped: true, why: 'running' };
+    // 心跳日志不必每分钟一行（一天 1440 行太吵）：首轮 + 每 10 轮记一次，够证明定时器真在跑。
+    const beatLog = tickCount === 1 ? true : (tickCount % 10 === 0);
+    if (cfg.enabled !== true) {
+      if (beatLog) note(`[bili-scheduler] tick#${tickCount} 心跳：enabled=false，本轮跳过`);
+      return { skipped: true };
+    }
+    if (running) {
+      if (beatLog) note(`[bili-scheduler] tick#${tickCount} 心跳：上一轮未结束，本轮跳过`);
+      return { skipped: true, why: 'running' };
+    }
     running = true;
     try {
       const kinds = dueKinds(cfg, clockNow());
+      if (beatLog) note(`[bili-scheduler] tick#${tickCount} 心跳：到点 ${kinds.length} 类，私信轮询按 ${cfg.dmPollMinutes} 分钟计`);
       if (kinds.length > 0) {
         await runAwaken(kinds[0], cfg);
       }
@@ -337,6 +352,8 @@ export function createBiliScheduler({ apiFactory, aiRound, memory, getConfig, lo
     timer = setInterval(() => { void tick(); }, 60000);
     if (typeof timer.unref === 'function') timer.unref();
     note('[bili-scheduler] 已启动（60 秒 tick；enabled=false 时 tick 直接跳过）');
+    // 启动即跑一轮：不用干等 60 秒才看见第一条真实 tick（tick 内部自带 enabled 判断）。
+    void tick();
     return { ok: true, already: false };
   }
 
@@ -366,6 +383,8 @@ export function createBiliScheduler({ apiFactory, aiRound, memory, getConfig, lo
       lastError: state.lastError,
       running,
       started: timer !== null,
+      tickCount,
+      lastBeatAt,
     };
   }
 

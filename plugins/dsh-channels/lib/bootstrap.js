@@ -150,7 +150,11 @@ function defaultModules() {
       const scheduler = getBiliScheduler();
       scheduler.start();
       const status = typeof scheduler.status === 'function' ? scheduler.status() : {};
-      if (status.running !== true) return { ok: false, detail: 'B站 调度器定时器未启动' };
+      // 2026-12-06：这里以前判的是 status.running，但 running 表示「此刻有一轮 tick 正在执行」，
+      // 定时器空闲时恒为 false。于是 start() 明明成功、timer 也建好了，bootstrap 却永远报
+      // 「定时器未启动」。真正的启动标志是 status.started（timer !== null）。
+      const timerUp = status.started === true;
+      if (timerUp !== true) return { ok: false, detail: 'B站 调度器定时器未启动' };
       return { ok: true, detail: `B站 调度器已拉起（60 秒 tick；${wanted.detail}）` };
     },
     async douyinBehavior() {
