@@ -144,6 +144,8 @@ export function createBiliScheduler({ apiFactory, aiRound, memory, getConfig, lo
   let tickCount = 0;
   let lastBeatAt = 0;
   const state = { lastRun: '', lastAwakenKind: '', lastError: '', todaySentKinds: [], lastDmReplyAt: '' };
+  // 已跳过的官方/系统号（内存即可，重启清空）：同一 talkerId 每次运行只记一次日志（2026-12-06）。
+  const skippedOfficial = new Set();
 
   function cfgNow() {
     return normalizeSchedulerConfig(readCfg());
@@ -257,7 +259,46 @@ export function createBiliScheduler({ apiFactory, aiRound, memory, getConfig, lo
     }
   }
 
-  /** 私信轮询一轮：未读 → AI 回复 → 发送（硬间隔 60 秒）。 */
+  /** 官方/系统号名字名单（社区中心等：系统提醒不是真人私信，不进回复链路，2026-12-06）。 */
+  const OFFICIAL_DM_NAMES = ['社区中心', '哔哩哔哩', '哔哩哔哩活动', '直播姬', '会员购'];
+
+  /** 官方号判据（与 bili-send dm.mjs 同规则：数字 mid < 1000 视为系统/官方号；另加名字名单兜底）。 */
+  function officialReason(s) {
+    const tid = String(s.talkerId ? s.talkerId : '');
+    if (/^\d+$/.test(tid) === true) {
+      if (Number(tid) < 1000) return `数字 mid 小于 1000（mid=${tid}）`;
+    }
+    const nm = String(s.name ? s.name : '');
+    for (const official of OFFICIAL_DM_NAMES) {
+      if (nm === official) return `名字命中官方名单（${official}）`;
+    }
+    return '';
+  }
+
+  /** 选一封要回复的私信：官方/系统号直接跳过（同一 talkerId 只记一次日志），返回首个真人会话。 */
+  function pickDmTarget(sessions) {
+    let target = null;
+    for (const s of Array.isArray(sessions) ? sessions : []) {
+      if (Number(s.unread) <= 0) continue;
+      if (s.lastFromMe === true) continue;
+      const reason = officialReason(s);
+      if (reason === '') {
+        target = s;
+        break;
+      }
+      const key = String(s.talkerId ? s.talkerId : `name:${s.name ? s.name : 'unknown'}`);
+      if (skippedOfficial.has(key) !== true) {
+        skippedOfficial.add(key);
+        const who = s.name ? String(s.name) : `mid ${s.talkerId}`;
+        note(`[bili-scheduler] 跳过官方/系统号私信，不回复：${who}（判据：${reason}）`);
+      }
+    }
+    return target;
+  }
+
+  /** 私信轮询一轮：未读 → AI 回复 → 发送（硬间隔 60 秒）。
+   *  2026-12-06 修：官方/系统号（数字 mid < 1000 或名字在名单内）的会话不进回复链路，
+   *  否则「社区中心」的安全提醒会被当成真人私信，反复塞进视频会话要 AI 回复。 */
   async function pollDm(cfg) {
     const atMs = clockNow();
     const api = apiFactory();
@@ -267,11 +308,7 @@ export function createBiliScheduler({ apiFactory, aiRound, memory, getConfig, lo
       note(`[bili-scheduler] 私信轮询失败：${sess.error}`);
       return { ok: false, why: 'sessions-failed' };
     }
-    const target = sess.sessions.find((s) => {
-      if (Number(s.unread) <= 0) return false;
-      if (s.lastFromMe === true) return false;
-      return true;
-    });
+    const target = pickDmTarget(sess.sessions);
     if (!target) return { ok: true, why: 'no-unread', checked: sess.sessions.length };
     if (memory.dmGapOk(atMs, DM_GAP_HARD_MS) !== true) {
       note('[bili-scheduler] 私信回复间隔不足 60 秒，本轮跳过');

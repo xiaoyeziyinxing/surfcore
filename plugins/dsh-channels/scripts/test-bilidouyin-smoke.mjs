@@ -300,7 +300,8 @@ await check('私信回复间隔守卫：60 秒内 gap-guard 拦截（不发）',
   const mem = createBiliMemory({ stateDir: path.join(tmpRoot, 'state-dm'), log: () => {} });
   mem.markDm(nowMs);
   const api = fakeApiFactory(calls)();
-  api.dmSessions = async () => ({ ok: true, sessions: [{ talkerId: '123', name: '路人', unread: 1, lastFromMe: false, lastTs: 0, lastText: '你好' }] });
+  // talkerId 用 >=1000 的真人段：mid<1000 现在会被官方号护栏先拦走（那是组 4.5 的职责）
+  api.dmSessions = async () => ({ ok: true, sessions: [{ talkerId: '123000', name: '路人', unread: 1, lastFromMe: false, lastTs: 0, lastText: '你好' }] });
   const sched = createBiliScheduler({
     apiFactory: () => api,
     aiRound: async () => '回复内容',
@@ -313,6 +314,93 @@ await check('私信回复间隔守卫：60 秒内 gap-guard 拦截（不发）',
   assert.equal(r.ok, false);
   assert.equal(r.why, 'gap-guard');
   assert.equal(calls.dmSend === undefined ? 0 : calls.dmSend, 0);
+});
+
+/* ── 第 4.5 组：官方/系统号私信护栏（2026-12-06 社区中心反复触发修复） ──── */
+console.log('组 4.5：官方/系统号私信护栏（社区中心等不进回复链路）');
+
+function dmPollHarness(sessions, logFn) {
+  const calls = { dmSend: 0, aiPrompts: [] };
+  const mem = createBiliMemory({ stateDir: path.join(tmpRoot, 'state-dm-official-' + (dmHarnessSeq += 1)), log: () => {} });
+  const api = fakeApiFactory(calls)();
+  api.dmSessions = async () => ({ ok: true, sessions });
+  api.dmSend = async (toMid) => { calls.dmSend += 1; calls.lastDmTo = String(toMid); return { ok: true }; };
+  const sched = createBiliScheduler({
+    apiFactory: () => api,
+    aiRound: async (prompt) => { calls.aiPrompts.push(prompt); return '自然回一句'; },
+    memory: mem,
+    getConfig: () => ({ enabled: true }),
+    log: logFn,
+    now: () => nowMs,
+  });
+  return { sched, calls };
+}
+
+let dmHarnessSeq = 0;
+
+await check('社区中心（mid=42 <1000）：跳过，不进提示词、不发 dmSend，记一行日志', async () => {
+  const logs = [];
+  const h = dmPollHarness([{ talkerId: '42', name: '社区中心', unread: 1, lastFromMe: false, lastTs: 0, lastText: '你的账号在新设备登录成功' }], (m) => logs.push(m));
+  const r = await h.sched.pollDm(normalizeSchedulerConfig({ enabled: true }));
+  assert.equal(r.ok, true);
+  assert.equal(r.why, 'no-unread');
+  assert.equal(h.calls.aiPrompts.length, 0);
+  assert.equal(h.calls.dmSend === undefined ? 0 : h.calls.dmSend, 0);
+  const skipLogs = logs.filter((m) => m.indexOf('跳过官方/系统号私信') >= 0);
+  assert.equal(skipLogs.length, 1);
+  assert.equal(skipLogs[0].indexOf('社区中心') >= 0, true);
+  assert.equal(skipLogs[0].indexOf('mid=42') >= 0, true);
+});
+
+await check('官方号名字在名单内（mid 很大也拦）：跳过', async () => {
+  const logs = [];
+  const h = dmPollHarness([{ talkerId: '88888888', name: '社区中心', unread: 1, lastFromMe: false, lastTs: 0, lastText: '安全提醒' }], (m) => logs.push(m));
+  const r = await h.sched.pollDm(normalizeSchedulerConfig({ enabled: true }));
+  assert.equal(r.why, 'no-unread');
+  assert.equal(h.calls.aiPrompts.length, 0);
+  assert.equal(skipLogCount(logs), 1);
+});
+
+function skipLogCount(logs) {
+  return logs.filter((m) => m.indexOf('跳过官方/系统号私信') >= 0).length;
+}
+
+await check('同一官方号多次出现（两个 tick）：只记一次日志', async () => {
+  const logs = [];
+  const h = dmPollHarness([{ talkerId: '42', name: '社区中心', unread: 1, lastFromMe: false, lastTs: 0, lastText: '安全提醒' }], (m) => logs.push(m));
+  await h.sched.pollDm(normalizeSchedulerConfig({ enabled: true }));
+  await h.sched.pollDm(normalizeSchedulerConfig({ enabled: true }));
+  assert.equal(skipLogCount(logs), 1);
+  assert.equal(h.calls.aiPrompts.length, 0);
+  assert.equal(h.calls.dmSend === undefined ? 0 : h.calls.dmSend, 0);
+});
+
+await check('真人私信（mid >= 1000、非系统名）照常回复（回归）', async () => {
+  const logs = [];
+  const h = dmPollHarness([{ talkerId: '12345678', name: '朋友', unread: 1, lastFromMe: false, lastTs: 0, lastText: '在吗' }], (m) => logs.push(m));
+  const r = await h.sched.pollDm(normalizeSchedulerConfig({ enabled: true }));
+  assert.equal(r.ok, true);
+  assert.equal(r.talkerId, '12345678');
+  assert.equal(h.calls.aiPrompts.length, 1);
+  assert.equal(h.calls.aiPrompts[0].indexOf('【B站私信·回复】') >= 0, true);
+  assert.equal(h.calls.aiPrompts[0].indexOf('社区中心') >= 0, false);
+  assert.equal(h.calls.dmSend === undefined ? 0 : h.calls.dmSend, 1);
+  assert.equal(skipLogCount(logs), 0);
+});
+
+await check('官方号 + 真人同会话列表：跳过官方、只回真人', async () => {
+  const logs = [];
+  const h = dmPollHarness([
+    { talkerId: '42', name: '社区中心', unread: 1, lastFromMe: false, lastTs: 0, lastText: '安全提醒' },
+    { talkerId: '7654321', name: '真人', unread: 1, lastFromMe: false, lastTs: 0, lastText: '你好呀' },
+  ], (m) => logs.push(m));
+  const r = await h.sched.pollDm(normalizeSchedulerConfig({ enabled: true }));
+  assert.equal(r.ok, true);
+  assert.equal(r.talkerId, '7654321');
+  assert.equal(h.calls.aiPrompts.length, 1);
+  assert.equal(h.calls.aiPrompts[0].indexOf('真人') >= 0, true);
+  assert.equal(h.calls.dmSend === undefined ? 0 : h.calls.dmSend, 1);
+  assert.equal(skipLogCount(logs), 1);
 });
 
 /* ── 第 5 组：api 凭据掩码 ─────────────────────────────────────────────── */
