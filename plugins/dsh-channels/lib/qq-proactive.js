@@ -287,11 +287,16 @@ export function decideProactive({ key, conv, config, now, inFlight, force } = {}
 
 /* ── 内部 prompt（标注「这是你自己想开口」，不是主人发言） ─────────────────── */
 
-/** 记忆片段注入上限：1~2 条关键片段，绝不整段贴 V2 原文。 */
-export const PROMPT_MEMORY_FRAGMENT_LIMIT = 120;
+/**
+ * 记忆片段注入上限（2026-12-06 放宽）：1~4 条关键片段、≤200 字。
+ * 此前 2 条 / 120 字太瘦，主动开口场景下同样「记不清」；现在放宽，
+ * 但绝不整段贴 V2 原文，仍带时间锚（proactiveTimeLine）与「旧记忆不代表现在」标注。
+ */
+export const PROMPT_MEMORY_FRAGMENT_LIMIT = 200;
+export const PROMPT_MEMORY_FRAGMENT_PICKS = 4;
 
 /**
- * 把 V2 召回块挤成 1~2 条关键片段（≤120 字）。
+ * 把 V2 召回块挤成 1~4 条关键片段（≤200 字）。
  * 跳过标题/心情/提示行，优先取「- 」开头的记忆条目；没有条目时取首个非空行。
  */
 export function compactMemoryForPrompt(memoryContext, maxChars) {
@@ -313,12 +318,12 @@ export function compactMemoryForPrompt(memoryContext, maxChars) {
     }
     const body = t.startsWith('- ') ? t.slice(2).trim() : t;
     if (body !== '') picks.push(body);
-    if (picks.length === 2) break;
+    if (picks.length === PROMPT_MEMORY_FRAGMENT_PICKS) break;
   }
   if (picks.length === 0) {
     for (const one of fallback) {
       picks.push(one);
-      if (picks.length === 2) break;
+      if (picks.length === PROMPT_MEMORY_FRAGMENT_PICKS) break;
     }
   }
   let out = picks.join('；');
@@ -362,9 +367,10 @@ export function proactiveTimeLine(now) {
  * 关键：必须明确写清「不是他发的消息」——否则模型会把这段当成主人说话，
  * 从而在回复里回答一个并不存在的问题。
  * 触发判断（沉默多久、冷却、安静时段、次数上限）全在代码层，prompt 只管
- * 「开口那一句怎么说」：短骨架 + 最多两条记忆片段 + 「需要更多自己去 V2 记忆库查」。
+ * 「开口那一句怎么说」：短骨架 + 最多四条记忆片段 + 「需要更多自己去 V2 记忆库查」。
  * 2026-12-06：骨架加当前时间行 + 按时间说话的指令 + 记忆片段标「旧记忆，不代表现在」，
- * 防止把昨晚「去睡」的旧话头当成此刻状态。记忆仍 ≤120 字、最多两条，瘦身不回退。
+ * 防止把昨晚「去睡」的旧话头当成此刻状态。2026-12-06 晚放宽记忆到 ≤200 字、最多四条，
+ * 时间锚与旧记忆标注不回退。
  */
 export function buildProactivePrompt({ idleHours, memoryContext, now } = {}) {
   const lines = [];
@@ -540,7 +546,8 @@ export function decideChatRecall(input = {}) {
  * 发完单独取回复、单独发一条消息。composePrompt 仍然是纯原话（2026-12-03 修复不能被破坏）。
  *
  * 必须写清「这是给你自己看的，不是主人说的话」，否则模型会把它当主人发言回答。
- * 2026-12-05 瘦身：记忆同样只放 1~2 条关键片段（≤120 字），要更多自己查 V2 记忆库。
+ * 2026-12-05 瘦身：记忆同样只放关键片段，要更多自己查 V2 记忆库。
+ * 2026-12-06 晚放宽：片段上限 ≤200 字、最多四条（compactMemoryForPrompt 统一口径）。
  */
 export function buildChatRecallPrompt({ lastText, memoryContext } = {}) {
   const said = clip(String(lastText === undefined ? '' : (lastText === null ? '' : lastText)).replace(/\s+/g, ' ').trim(), 120);
@@ -1007,6 +1014,7 @@ export default {
   proactiveTimeLine,
   compactMemoryForPrompt,
   PROMPT_MEMORY_FRAGMENT_LIMIT,
+  PROMPT_MEMORY_FRAGMENT_PICKS,
   CHAT_RECALL_SKIP,
   CHAT_RECALL_SESSION_GAP_MS,
   chatRecallDayCountOf,

@@ -255,8 +255,8 @@ check('回归：早上带「去睡」旧记忆时仍有「别提睡觉/晚安」
 
 const longMemory = '相关记忆：' + '背单词背到第 300 个，背完就去睡觉了。'.repeat(60);
 const p3 = buildProactivePrompt({ idleHours: 12, memoryContext: longMemory, now: morning });
-check('prompt：长记忆片段被截到 ≤120 字（绝不整段贴 V2 原文）', compactMemoryForPrompt(longMemory).length <= 120, `片段=${compactMemoryForPrompt(longMemory).length}，原记忆=${longMemory.length}`);
-check('prompt：长记忆新增块仍受界（骨架 + 标注 + ≤120 片段，不回退）', (p3.length - p1.length) <= 160, `整条=${p3.length}，新增=${p3.length - p1.length}`);
+check('prompt：长记忆片段被截到 ≤200 字（绝不整段贴 V2 原文）', compactMemoryForPrompt(longMemory).length <= 200, `片段=${compactMemoryForPrompt(longMemory).length}，原记忆=${longMemory.length}`);
+check('prompt：长记忆新增块仍受界（骨架 + 标注 + ≤200 片段，不回退）', (p3.length - p1.length) <= 280, `整条=${p3.length}，新增=${p3.length - p1.length}`);
 check('prompt：长记忆仍带「…」截断标记', p3.includes('…'), '有截断');
 check('prompt：长记忆场景下仍保留关键标注与 V2 引导', ['不是他发的消息', 'V2 记忆库'].every((s) => p3.includes(s)), '身份标注不丢');
 

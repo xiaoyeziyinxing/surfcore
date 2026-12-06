@@ -31,6 +31,17 @@ const DSH_HOME = process.env.DSH_HOME ? process.env.DSH_HOME : path.join(HOME, '
 const DEFAULT_MODULE_PATH = path.join(DSH_HOME, 'profiles', 'desktop', 'node_modules', 'dsh-memory-v2', 'v2.mjs');
 const DEFAULT_DATA_DIR = path.join(DSH_HOME, 'memory-v2');
 
+/**
+ * 召回放宽（2026-12-06）：此前每层 2 条 / 总共 3 条 / 每条 80 字，
+ * 2000+ 条记忆每次只喂 3 条，模型侧表现为「记不清」。人格修复已单独完成，
+ * 这里放宽到每层 3 条 / 总共 10 条 / 每条 140 字，并设总量硬预算 1500 字，
+ * 不再挤掉人格提示词。防污染标注（非主人发言 / 当前心情 / 旧记忆不代表现在）全部保留。
+ */
+export const CONTEXT_TOP_N = 10;
+export const CONTEXT_PER_TIER = 3;
+export const CONTEXT_ITEM_CHARS = 140;
+export const CONTEXT_TOTAL_BUDGET = 1500;
+
 /** 默认 v2 模块路径（端点显示用；真实装载以 memoryV2.v2ModulePath 覆盖优先）。 */
 export function defaultV2ModulePath() {
   return DEFAULT_MODULE_PATH;
@@ -182,13 +193,13 @@ export function createMemoryV2Link(opts = {}) {
         currentMood: mood,
         keywords,
         domain: 'emotional',
-        perTier: 2,
-        topN: 3,
+        perTier: CONTEXT_PER_TIER,
+        topN: CONTEXT_TOP_N,
       }));
-      const candidates = Array.isArray(result?.candidates) ? result.candidates.slice(0, 3) : [];
+      const candidates = Array.isArray(result?.candidates) ? result.candidates.slice(0, CONTEXT_TOP_N) : [];
       if (candidates.length === 0) {
         if (result?.keyUsed === true) {
-          const hint = clip(result?.memory?.text, 80);
+          const hint = clip(result?.memory?.text, CONTEXT_ITEM_CHARS);
           return `――― 记忆关联（自动召回，非主人发言）―――\n当前心情：${mood}（${intensity}）\n相关记忆：\n（另有关键记忆命中：${hint}，如需明文请用 v2_key_get）`;
         }
         return '';
@@ -197,11 +208,17 @@ export function createMemoryV2Link(opts = {}) {
       lines.push('――― 记忆关联（自动召回，非主人发言）―――');
       lines.push(`当前心情：${mood}（${intensity}）`);
       lines.push('相关记忆：');
+      let used = 0;
+      for (const one of lines) used += one.length + 1;
       for (const one of candidates) {
-        lines.push(`- ${clip(one?.text, 80)}（${asText(one?.domain)}/${asText(one?.tier)}）`);
+        const line = `- ${clip(one?.text, CONTEXT_ITEM_CHARS)}（${asText(one?.domain)}/${asText(one?.tier)}）`;
+        if (used + line.length + 1 > CONTEXT_TOTAL_BUDGET) break;
+        lines.push(line);
+        used += line.length + 1;
       }
       if (result?.keyUsed === true) {
-        lines.push(`（另有关键记忆命中：${clip(result?.memory?.text, 80)}，如需明文请用 v2_key_get）`);
+        const keyLine = `（另有关键记忆命中：${clip(result?.memory?.text, CONTEXT_ITEM_CHARS)}，如需明文请用 v2_key_get）`;
+        if (used + keyLine.length + 1 <= CONTEXT_TOTAL_BUDGET) lines.push(keyLine);
       }
       return lines.join('\n');
     } catch (error) {

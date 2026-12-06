@@ -52,17 +52,20 @@ export function createV2Memory(){
   return {
     recall(query, opts){
       const s = read();
+      globalThis.__MEMV2_LAST_OPTS__ = opts;
       if (s.recallShouldThrow === true) throw new Error('fake recall exploded');
       if (globalThis.__MEMV2_MODE__ === 'key-only') {
         return { candidates: [], keyUsed: true, memory: { text: '（关键层有匹配项：键名「persona:zixuan」，请用 v2_key_get 取值；明文不随召回返回）' } };
       }
+      const many = [];
+      for (let i = 0; i < 12; i += 1) {
+        many.push({ text: '第' + i + '条关于小叶子的聊天记忆：喜欢短句和语音，关注仙人球。', domain: 'emotional', tier: i % 2 === 0 ? 'shallow' : 'surface' });
+      }
       return {
-        candidates: [
-          { text: '这是一条关于小叶子养仙人球的近期聊天记忆，很长'.repeat(6), domain: 'emotional', tier: 'shallow' },
-          { text: '小叶子喜欢短句和语音', domain: 'emotional', tier: 'surface' },
-        ],
+        candidates: many,
         keyUsed: false,
         currentMood: opts.currentMood,
+        seenOpts: opts,
       };
     },
     write(a){ return { ok: true, written: a } },
@@ -104,8 +107,16 @@ const ctx = await link.buildContext({ text: '小叶子养仙人球的事', key: 
 check('enabled → buildContext 返回字符串', typeof ctx === 'string' ? ctx.length > 0 : false, `长度 ${ctx.length}`);
 check('召回块带非主人发言标记', ctx.includes('――― 记忆关联（自动召回，非主人发言）―――'), '上下文头');
 check('召回块带当前心情（傲娇/0.7）', ctx.includes('当前心情：傲娇（0.7）'), '来自本插件 emotion-state');
-check('召回块含候选记忆（截断 80 字）', ctx.includes('- 这是一条关于小叶子养仙人球的近期聊天记忆'), 'candidate.text');
+check('召回块含候选记忆（放宽到 140 字）', ctx.includes('- 第0条关于小叶子的聊天记忆'), 'candidate.text');
 check('候选标注 domain/tier', ctx.includes('（emotional/shallow）'), 'domain/tier');
+const seenOpts = globalThis.__MEMV2_LAST_OPTS__ ? globalThis.__MEMV2_LAST_OPTS__ : {};
+check('recall 入参 topN 放宽到 10', seenOpts.topN === 10, `topN=${seenOpts.topN}`);
+check('recall 入参 perTier 放宽到 3', seenOpts.perTier === 3, `perTier=${seenOpts.perTier}`);
+const memLines = ctx.split('\n').filter((x) => x.startsWith('- '));
+check('多条候选时 buildContext 输出条数 > 3', memLines.length > 3, `条数=${memLines.length}`);
+check('输出条数不超过 topN=10', memLines.length <= 10, `条数=${memLines.length}`);
+check('总字数在预算内（≤1500）', ctx.length <= 1500, `长度=${ctx.length}`);
+check('每条候选 ≤140 字 + 标注', memLines.every((x) => x.length <= 140 + 30), `最长=${Math.max.apply(null, memLines.map((x) => x.length))}`);
 if (ctx.length > 0) process.stdout.write('  召回块预览：\n' + ctx.split('\n').map((x) => '    ' + x).join('\n') + '\n');
 
 // ── 4. keyUsed 只回键名 ──────────────────────────────────────────────────
