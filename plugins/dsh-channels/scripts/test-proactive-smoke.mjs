@@ -538,8 +538,8 @@ check('qq-bridge.js：引入了主动开口模块', bridgeSrc.includes("from './
 check('qq-bridge.js：start() 挂 proactive 定时器', bridgeSrc.includes('proactiveTimerRef.timer = setInterval'), 'setInterval 已挂');
 check('qq-bridge.js：stop() 清 proactive 定时器', bridgeSrc.includes('clearInterval(proactiveTimerRef.timer)'), 'clearInterval 已清');
 check('qq-bridge.js：暴露 triggerProactiveNow', bridgeSrc.includes('triggerProactiveNow'), '手动触发入口');
-check('qq-bridge.js：composePrompt 仍是纯原话（textToLine 收口：字符串原样透传、数组按行拼）',
-  ['function composePrompt(key, text) {', 'return textToLine(text);'].every((needle) => bridgeSrc.includes(needle)), '纯原话行为未变');
+check('qq-bridge.js：composePrompt 原话经 textToLine 收口 + 一体锚定',
+  ['function composePrompt(key, text) {', 'return buildPrompt(textToLine(text), { anchorLine: ONENESS_ANCHOR });'].every((needle) => bridgeSrc.includes(needle)), '原话归一 + 锚定');
 check('qq-bridge.js：summarizeRecords 仍按 max seq 取最新', bridgeSrc.includes('seq > bestSeq'), 'max-seq 逻辑未变');
 
 const apiSrc = read(path.join(PLUGIN_ROOT, 'lib', 'client-api.js'));

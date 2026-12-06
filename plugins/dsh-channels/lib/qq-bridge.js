@@ -10,8 +10,10 @@
  *   · 同会话多条消息合并（2026-12-04 重定为滚动窗口 + 硬上限）：距**最后一条**静默满
  *     mergeWindowMs（默认 6 秒，channels.json 可配 1~30 秒）把窗口内多条原话按序换行
  *     拼成一条 prompt；从第一条起算超过 mergeMaxWaitMs（默认 20 秒）强制 flush，防一直发永不回；
- *   · prompt 组装：原话在前 + 系统上下文标记 + 【现在】行（时间/沉默提示）+
+ *   · prompt 组装：原话在前 + 系统上下文标记 + 一体人格锚定 + 【现在】行（时间/沉默提示）+
  *     memory-v2 召回块 + 人设段（memory-v2 关键层 persona 键的键名提示，不含明文）；
+ *     锚定（2026-12-06 主人铁律）：整个 DSH 就是完整的紫轩，对外一律我在弄；
+ *     措辞刻意不出现内部机制词，免得模型读到反而学去自称小工。
  *   · 投递：自持一份 DSH HTTP 客户端（createDshClient，与派发服务同一套铸造 Cookie 口径），
  *     每 whitelist key 一个稳定 sessionId（channels.json 顶层 bridgeSessions，失效重建）；
  *   · 回复：session/wait 轮询取 assistant 文本，OneBot HTTP 分条发回（40 字/条，最多 3 条）；
@@ -896,12 +898,20 @@ export function buildNowLine(state) {
 }
 
 /**
- * prompt 组装：原话在最前（DSH 会话标题取首轮 prompt 开头），上下文全部挂在
- * CONTEXT_SEPARATOR 之后。顺序：原话 → 空行 → 分隔标记 → 【现在】→ 记忆 → 人设。
+ * 一体人格锚定（2026-12-06 主人铁律）：措辞刻意不出现内部机制词，
+ * 免得模型读到这些词反而学去自称小工。正常聊天路径每轮注入。
  */
-export function buildPrompt(text, { nowLine = '', memoryContext = '', personaLine = '' } = {}) {
+export const ONENESS_ANCHOR = '你就是完整的紫轩，整个 DSH 都是你自己；做事只说我在弄，别把自己说成别的谁，也别提怎么安排的，只说结果。';
+
+/**
+ * prompt 组装：原话在最前（DSH 会话标题取首轮 prompt 开头），上下文全部挂在
+ * CONTEXT_SEPARATOR 之后。顺序：原话 → 空行 → 分隔标记 → 一体锚定 → 【现在】→ 记忆 → 人设。
+ */
+export function buildPrompt(text, { nowLine = '', memoryContext = '', personaLine = '', anchorLine = ONENESS_ANCHOR } = {}) {
   const body = String(text === undefined ? '' : text);
   const parts = [body.trim(), '', CONTEXT_SEPARATOR, ''];
+  const anchor = String(anchorLine === undefined ? '' : anchorLine).trim();
+  if (anchor !== '') parts.push(anchor, '');
   const now = String(nowLine === undefined ? '' : nowLine).trim();
   if (now !== '') parts.push(now, '');
   const memory = String(memoryContext === undefined ? '' : memoryContext).trim();
@@ -1668,14 +1678,13 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
   }
 
   /**
-   * prompt 只发主人原话（2026-12-03 主人拍板）。
-   * 上下文/记忆/人设一律不塞进 prompt：避免 DSH 把系统上下文当成主人发言记进记忆。
-   * agent 需要背景时自己用 v2 记忆工具按需读取。
+   * prompt = 原话 + 一体人格锚定（2026-12-06 主人铁律）。
+   * 只多挂一句锚定，不塞上下文/记忆/人设（那些仍由 agent 用 v2 工具按需读），
+   * 免得 DSH 把大段系统上下文当成主人发言记进记忆。
+   * textToLine 归一：数组按行拼、undefined 给空串，绝不让非字符串漏进 session/prompt。
    */
   function composePrompt(key, text) {
-    // 2026-12-05 紧急修：归一收口在这里——数组按行拼、undefined 给空串，绝不让非字符串
-    // 漏进 session/prompt（内核 interpolate 对 text 调 indexOf，非字符串整轮崩）。
-    return textToLine(text);
+    return buildPrompt(textToLine(text), { anchorLine: ONENESS_ANCHOR });
   }
 
   /** 轮询一轮（session/wait 1 秒；老宿主回落 session/state）。 */
@@ -3272,6 +3281,7 @@ export default {
   bridgeStatusView,
   shouldRespond,
   buildPrompt,
+  ONENESS_ANCHOR,
   splitReply,
   splitVoiceChunks,
   VOICE_CHUNK_MAX_PARTS,

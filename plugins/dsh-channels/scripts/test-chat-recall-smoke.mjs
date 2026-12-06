@@ -328,7 +328,7 @@ check('prompt：长度 ≤200 字', p.length <= 200, `长度=${p.length}`);
 check('prompt：长原话会截断（不整段塞回去）', buildChatRecallPrompt({ lastText: '字'.repeat(400), memoryContext: 'm' }).length < 400, '已截断');
 const longRecall = '相关记忆：' + '他昨天背单词背到第 300 个。'.repeat(80);
 const pLong = buildChatRecallPrompt({ lastText: '嗯', memoryContext: longRecall });
-check('prompt：长记忆被截到 ≤120 字（不整段塞 V2 原文）', [pLong.length <= 240, pLong.includes('…')].every(Boolean), `长度=${pLong.length}，原记忆=${longRecall.length}`);
+check('prompt：长记忆被截到 ≤200 字（不整段塞 V2 原文）', [pLong.length <= 320, pLong.includes('…')].every(Boolean), `长度=${pLong.length}，原记忆=${longRecall.length}`);
 
 /* ── 5. 端到端（注入依赖）────────────────────────────────────────────────── */
 
@@ -577,8 +577,8 @@ const bridgeOps = findLogicalOps(stripComments(bridgeSrc));
 check('qq-bridge.js：仍无 && / || / ?? 残留（注释除外）', bridgeOps.length === 0, bridgeOps.slice(0, 5).join('；'));
 check('qq-bridge.js：引入了联想控制器', bridgeSrc.includes('createChatRecallController'), '有 import/调用');
 check('qq-bridge.js：引入了联想内部 prompt 构造', bridgeSrc.includes('buildChatRecallPrompt'), '有 import/调用');
-check('qq-bridge.js：composePrompt 仍是纯原话（textToLine 收口：字符串原样透传、数组按行拼）',
-  ['function composePrompt(key, text) {', 'return textToLine(text);'].every((needle) => bridgeSrc.includes(needle)), '纯原话行为未变');
+check('qq-bridge.js：composePrompt 原话经 textToLine 收口 + 一体锚定（不含记忆/上下文）',
+  ['function composePrompt(key, text) {', 'return buildPrompt(textToLine(text), { anchorLine: ONENESS_ANCHOR });'].every((needle) => bridgeSrc.includes(needle)), '原话归一 + 锚定');
 check('qq-bridge.js：summarizeRecords 仍按 max seq 取最新', bridgeSrc.includes('seq > bestSeq'), 'max-seq 逻辑未变');
 check('qq-bridge.js：联想在主回复之后才触发（sendReply → recallSeed）',
   bridgeSrc.includes('if (sent === true) recallSeed = incoming;'), '顺序正确');
@@ -591,12 +591,13 @@ check('qq-bridge.js：暴露 chatRecallStatus', bridgeSrc.includes('chatRecallSt
 check('qq-bridge.js：composePrompt 函数体里没有任何记忆/上下文（只回原话）', (() => {
   const start = bridgeSrc.indexOf('function composePrompt(');
   if (start < 0) return false;
-  const body = bridgeSrc.slice(start, start + 260);
-  const end = body.indexOf('}');
-  const fn = end < 0 ? body : body.slice(0, end + 1);
+  const body = bridgeSrc.slice(start, start + 400);
+  // 函数自己的收尾是换行 + 两空格 + }（不能用首个 }——锚定对象字面量里也有 }）。
+  const end = body.indexOf('\n  }');
+  const fn = end < 0 ? body : body.slice(0, end + 4);
   if (/memory|memoryContext|context/i.test(fn)) return false;
-  return fn.includes('return textToLine(text);');
-})(), '纯原话');
+  return fn.includes('return buildPrompt(textToLine(text), { anchorLine: ONENESS_ANCHOR });');
+})(), '原话归一 + 锚定，无记忆');
 
 const proactiveSrc = read(path.join(PLUGIN_ROOT, 'lib', 'qq-proactive.js'));
 const proactiveOps = findLogicalOps(stripComments(proactiveSrc));

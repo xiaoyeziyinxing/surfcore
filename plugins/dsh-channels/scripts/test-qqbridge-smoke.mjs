@@ -120,7 +120,7 @@ fs.writeFileSync(SURF_CONFIG_TMP, `${JSON.stringify({
 /* ── 动态 import（env 已定型）────────────────────────────────────────────── */
 
 const modUrl = (rel) => pathToFileURL(path.join(PLUGIN_ROOT, rel)).href;
-const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, normalizeQuickReply, simplifyForQQ, detectDecisionReply, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS, DSH_HTTP_TIMEOUT_MS, QUICK_REPLY_MS, QUICK_REPLY_MIN_MS, QUICK_REPLY_MAX_MS, PENDING_REPLY_MAX, PENDING_REPLY_MAX_AGE_MS, PENDING_REPLY_MAX_SENDS, PENDING_REPLY_GIVEUP_NOTICE, SIMPLIFY_FALLBACK, INBOX_QUEUE_MAX, INBOX_QUEUE_TTL_MS, INBOX_QUEUE_NOTICE, DISPATCH_ACK } = await import(modUrl('lib/qq-bridge.js'));
+const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, ONENESS_ANCHOR, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, normalizeQuickReply, simplifyForQQ, detectDecisionReply, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS, DSH_HTTP_TIMEOUT_MS, QUICK_REPLY_MS, QUICK_REPLY_MIN_MS, QUICK_REPLY_MAX_MS, PENDING_REPLY_MAX, PENDING_REPLY_MAX_AGE_MS, PENDING_REPLY_MAX_SENDS, PENDING_REPLY_GIVEUP_NOTICE, SIMPLIFY_FALLBACK, INBOX_QUEUE_MAX, INBOX_QUEUE_TTL_MS, INBOX_QUEUE_NOTICE, DISPATCH_ACK } = await import(modUrl('lib/qq-bridge.js'));
 const { createChannelsApiHandler } = await import(modUrl('lib/client-api.js'));
 const { maskSecret } = await import(modUrl('lib/store.js'));
 
@@ -235,6 +235,18 @@ check('prompt：人设段在记忆之后（最后一段）', idxPersona > idxMem
 const noMemoryPrompt = buildPrompt('只有原话', { nowLine: '【现在】x' });
 check('prompt：没有记忆/人设时只到【现在】为止', noMemoryPrompt.indexOf('记忆关联块') < 0 && noMemoryPrompt.indexOf('人设提示') < 0, '无空段落注入');
 check('prompt：分隔标记全文唯一', prompt.split(CONTEXT_SEPARATOR).length === 2, '只出现一次');
+
+/* ── 4b. 一体人格锚定（2026-12-06 主人铁律）─────────────────────────────────
+ * 聊天路径的 prompt 必须含锚定、不含内部机制词；
+ * 角色分裂话术不能写进锚定本身——模型读到禁词反而会学去自称（这正是根因）。 */
+const INTERNAL_TERMS = ['小工', '后台', '派发', '工作会话', '子agent', 'dispatch', '分身', '子会话'];
+check('一体锚定：常量已导出且非空', typeof ONENESS_ANCHOR === 'string' ? ONENESS_ANCHOR.length > 0 : false, `长度=${ONENESS_ANCHOR.length}`);
+check('一体锚定：锚定话术自身不含内部机制词', INTERNAL_TERMS.every((w) => ONENESS_ANCHOR.includes(w) === false), '无小工/后台/派发等词');
+const defaultPrompt = buildPrompt('你在干嘛');
+check('一体锚定：默认 buildPrompt 产物含锚定', defaultPrompt.includes(ONENESS_ANCHOR) === true, '含锚定');
+check('一体锚定：默认 buildPrompt 产物不含内部机制词', INTERNAL_TERMS.every((w) => defaultPrompt.includes(w) === false), '聊天路径干净');
+check('一体锚定：原话仍在第 0 位', defaultPrompt.indexOf('你在干嘛') === 0, '原话在前');
+check('一体锚定：锚定挂在系统上下文标记之后', defaultPrompt.indexOf(ONENESS_ANCHOR) > defaultPrompt.indexOf(CONTEXT_SEPARATOR), '锚定在标记后');
 
 /* ── 5. 白名单过滤 ────────────────────────────────────────────────────────── */
 
@@ -998,7 +1010,9 @@ function makeTextCapture(sink) {
 
 {
   // ③ 抱怨/提问 → 不派发，但必须有聊天回复。
+  // 同时抓真实聊天路径投进 session/prompt 的文本（验证一体锚定真的注入了）。
   const sent = [];
+  const chatPrompts = [];
   const dispatchCalls = [];
   const staleRecord = { event: { type: 'assistant/message', seq: 5, data: { message: { content: [{ type: 'text', text: '旧' }] } } } };
   const freshRecord = { event: { type: 'assistant/message', seq: 31, data: { message: { content: [{ type: 'text', text: '没丢啦，我看了下都在。' }] } } } };
@@ -1020,10 +1034,15 @@ function makeTextCapture(sink) {
       },
     }),
     dshImpl: () => ({
-      callUnary: async (method) => {
+      callUnary: async (method, body) => {
         if (method === 'session/list') throw new Error('冒烟：跳过清单，走新建');
         if (method === 'session/create') return { rpcId: 'x', result: { ok: true, value: { sessionId: 'sess-smoke-ask' } } };
-        if (method === 'session/prompt') return { rpcId: 'x', result: { ok: true, value: { accepted: true } } };
+        if (method === 'session/prompt') {
+          const content = isPlainBody(body) === true ? body.content : null;
+          const first = Array.isArray(content) ? content[0] : null;
+          chatPrompts.push(first !== null ? String(first.text === undefined ? '' : first.text) : '');
+          return { rpcId: 'x', result: { ok: true, value: { accepted: true } } };
+        }
         throw new Error(`冒烟未实现的 method：${method}`);
       },
     }),
@@ -1033,6 +1052,10 @@ function makeTextCapture(sink) {
   check('派发即回话：抱怨提问不派发', dispatchCalls.length === 0, `tryDispatch 调用=${dispatchCalls.length}`);
   check('派发即回话：抱怨提问仍有聊天回复', sent.length >= 1 ? sent[0].includes('没丢啦') : false, JSON.stringify(sent));
   check('派发即回话：提问不误报已派发', askTurn.dispatched === false, `dispatched=${askTurn.dispatched}`);
+  const chatPrompt = chatPrompts.length >= 1 ? chatPrompts[0] : '';
+  check('真实聊天路径：注入一体人格锚定', chatPrompt.includes(ONENESS_ANCHOR) === true, `prompt 长度=${chatPrompt.length}`);
+  check('真实聊天路径：不含内部机制词', INTERNAL_TERMS.every((w) => chatPrompt.includes(w) === false), '聊天 prompt 干净');
+  check('真实聊天路径：原话仍在开头', chatPrompt.indexOf('这个备份到底怎么弄') === 0, '原话在前');
   rt.stop();
 }
 
@@ -1090,7 +1113,9 @@ check('派发即回话：静态——派发判定失败不拦截聊天', qqBridg
     fetchImpl: makeTextCapture(sent),
     readWaitValueImpl: async () => {
       if (lastPromptText !== '') {
-        const text = promptReplies[lastPromptText] === undefined ? '默认回复' : promptReplies[lastPromptText];
+        // 一体锚定接入后 prompt = 原话 + 分隔标记 + 锚定；回复表按原话（标记之前）查。
+        const rawText = lastPromptText.split(CONTEXT_SEPARATOR)[0].trim();
+        const text = promptReplies[rawText] === undefined ? '默认回复' : promptReplies[rawText];
         lastPromptText = '';
         pollSeqCounter += 1;
         return { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: pollSeqCounter, data: { message: { content: [{ type: 'text', text }] } } } }] } };
