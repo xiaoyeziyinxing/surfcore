@@ -542,7 +542,17 @@ check('简化：无代码内容残留', simplifiedJoined.includes('const x') ===
 const noMarkdown = simplifiedJoined.includes('**') === false ? (simplifiedJoined.includes('##') === false) : false;
 check('简化：无 Markdown 加粗/标题残留', noMarkdown === true, simplifiedJoined.slice(0, 80));
 check('简化：保留末尾结论', simplifiedJoined.includes('最终结论') === true, simplifiedJoined);
-check('简化：丢弃开头过程句', simplifiedJoined.includes('第一句话') === false ? (simplifiedJoined.includes('第二句话') === false) : false, simplifiedJoined);
+// 2026-12-07 主人反馈「QQ 丢了一句话」：这段清洗后 72 字，在 3×40=120 字预算内，
+// 契约从「只发末尾 3 句」改成「一句不丢」——所以开头过程句也必须还在。
+check('简化：预算内一句不丢（2026-12-07 修丢句）', simplifiedJoined.includes('第一句话') === true ? (simplifiedJoined.includes('第二句话') === true) : false, simplifiedJoined);
+const cleanedSource = '任务记录第一句话：开始扫描目录。第二句话：收集文件清单。第三句话：打包压缩中。第四句话：上传到远端。最终结论：备份全部成功，文件都在。';
+check('简化：预算内实发字数=原文清洗后字数（一字不丢）', simplifiedJoined.replace(/\s+/g, '') === cleanedSource, `实发=${simplifiedJoined.replace(/\s+/g, '')}`);
+// 真超预算（>120 字）的长任务报告才退化成「只发末尾结论」，且实发确实被裁剪。
+const overBudget = simplifyForQQ(`${'过程记录一条。'.repeat(16)}最终结论：备份全部成功。`);
+const overJoined = overBudget.join('');
+check('简化：超预算仍压到 ≤3 条', overBudget.length <= 3, `条数=${overBudget.length}`);
+check('简化：超预算时保留末尾结论', overJoined.includes('最终结论') === true, overJoined.slice(0, 80));
+check('简化：超预算时确实裁剪（实发 < 原文，配差异告警）', overJoined.replace(/\s+/g, '').length < 124, `实发=${overJoined.replace(/\s+/g, '').length} 原文=124`);
 const emptyOut = simplifyForQQ('   ');
 check('简化：空输入给兜底句', emptyOut.length === 1 ? (emptyOut[0] === SIMPLIFY_FALLBACK) : false, emptyOut.join('｜'));
 const trashOut = simplifyForQQ('```\nconst only = code;\n```');
@@ -915,10 +925,13 @@ check('拍板识别：新行无 &&/||/?? 增量', qqOps.length === 0, `operators
 
 /* ── chatfilter 架构（2026-12-06 深夜）：词表撤出 QQ 入口，标记协议接管派发判定 ── */
 
-const { parseDispatchMarker, DISPATCH_MARKER_INSTRUCTION, DISPATCH_DEGRADE_NOTICE } = await import(modUrl('lib/qq-bridge.js'));
+const { parseDispatchMarker, DISPATCH_MARKER_INSTRUCTION, DISPATCH_REF_LINE, DISPATCH_FALLBACK_LINE, DISPATCH_DEGRADE_NOTICE } = await import(modUrl('lib/qq-bridge.js'));
 check('chatfilter：qq-bridge 不再 import judgeDispatch', qqBridgeSrc.includes("from './task-dispatch.js'") === false, '词表撤出');
-check('chatfilter：composePrompt 挂筛选行', qqBridgeSrc.includes('personaLine: DISPATCH_MARKER_INSTRUCTION') === true, '筛选行接线');
-check('chatfilter：筛选行存在且含派发标记示例', DISPATCH_MARKER_INSTRUCTION.includes('"dispatch":true') === true, `长度=${DISPATCH_MARKER_INSTRUCTION.length}`);
+check('chatfilter：composePrompt 挂派发口径短引用（2026-12-07 规则正文移入关键层）', qqBridgeSrc.includes('const personaLine = dispatchRuleAvailable === false ? DISPATCH_FALLBACK_LINE : DISPATCH_REF_LINE;') === true, '短引用接线 + 兜底分支');
+check('chatfilter：composePrompt 不再整段贴规则正文', qqBridgeSrc.includes('personaLine: DISPATCH_MARKER_INSTRUCTION') === false, '正文已移出 prompt');
+check('chatfilter：启动时探一次关键层（取不到切兜底）', qqBridgeSrc.includes('void probeDispatchRule();') === true, '回退保护接线');
+check('chatfilter：规则正文常量存在且含派发标记示例', DISPATCH_MARKER_INSTRUCTION.includes('"dispatch":true') === true, `长度=${DISPATCH_MARKER_INSTRUCTION.length}`);
+check('chatfilter：兜底句存在且不提 dispatch 协议', DISPATCH_FALLBACK_LINE.length > 0 ? (DISPATCH_FALLBACK_LINE.includes('dispatch') === false ? true : false) : false, DISPATCH_FALLBACK_LINE);
 check('chatfilter：兜底短句存在且非空', DISPATCH_DEGRADE_NOTICE.length > 0, `长度=${DISPATCH_DEGRADE_NOTICE.length}`);
 const pmOk1 = parseDispatchMarker('{"dispatch":true,"text":"帮我写一篇头条文章"}');
 check('标记解析：标准标记命中', pmOk1 !== null ? pmOk1.text === '帮我写一篇头条文章' : false, JSON.stringify(pmOk1));
@@ -1200,7 +1213,7 @@ function makeTextCapture(sink) {
   // chatfilter（2026-12-06）：筛选行挂在 personaLine 段，其中含标记示例词 dispatch，
   // 那是协议必须的词，不会让模型自称小工。内部机制词断言只查「一体锚定话术」那一段。
   const anchorPart = chatPrompt.split(CONTEXT_SEPARATOR)[1] === undefined ? '' : chatPrompt.split(CONTEXT_SEPARATOR)[1];
-  const anchorOnly = anchorPart.split(DISPATCH_MARKER_INSTRUCTION)[0];
+  const anchorOnly = anchorPart.split(DISPATCH_REF_LINE)[0];
   check('真实聊天路径：不含内部机制词（一体锚定段干净）', INTERNAL_TERMS.every((w) => anchorOnly.includes(w) === false), '锚定段 prompt 干净');
   check('真实聊天路径：原话仍在开头', chatPrompt.indexOf('这个备份到底怎么弄') === 0, '原话在前');
   rt.stop();

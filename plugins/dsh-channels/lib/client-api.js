@@ -67,7 +67,7 @@ import { createMemoryV2Link, defaultV2ModulePath } from './memory-v2-link.js';
 import { getDispatchService, normalizeBindings } from './dispatch-service.js';
 // 独立 QQ 桥（2026-12-03 架构独立化 Phase D）：bridge-lite 运行时在 lib/qq-bridge.js，
 // 开关/端点/白名单存 channels.json 顶层 qqBridge 段；本文件只做读写 + 探活的薄壳。
-import { getQqBridge, bridgeStatusView, readBridgeConfig, readProactiveConfig, normalizeWhitelist } from './qq-bridge.js';
+import { getQqBridge, bridgeStatusView, readBridgeConfig, readProactiveConfig, normalizeWhitelist, DISPATCH_MARKER_INSTRUCTION } from './qq-bridge.js';
 import { normalizeProactive } from './qq-proactive.js';
 // B站 行为调度器 + 抖音行为（2026-12-03 架构独立化 Phase E）：运行时单例在
 // lib/behavior-runtime.js；本文件只做配置读写 + run-once 的薄壳（凭据永不回显）。
@@ -1083,9 +1083,10 @@ export function createChannelsApiHandler(guards) {
         return;
       }
       // 开启时补跑人格关键层写入（keyGet 判重；失败只进日志，不拦开关保存）。
+      // 2026-12-07：同时把派发口径规则正文写进 persona:dispatch-rule（prompt 只挂短引用）。
       let persona = null;
       if (bodyObj.enabled === true) {
-        try { persona = await memV2().ensurePersonaKeysOnce({}); } catch { persona = null; }
+        try { persona = await memV2().ensurePersonaKeysOnce({ dispatchRuleText: DISPATCH_MARKER_INSTRUCTION }); } catch { persona = null; }
       }
       json(res, 200, {
         ok: true,
@@ -1129,7 +1130,8 @@ export function createChannelsApiHandler(guards) {
     }
     try {
       // 人格关键层：宿主进程内只补跑一次（keyGet 判重）；失败不影响本次上下文。
-      try { await inst.ensurePersonaKeysOnce({}); } catch { /* 降级不拦上下文 */ }
+      // 2026-12-07：派发口径规则正文一并写入 persona:dispatch-rule（谁先跑到谁写）。
+      try { await inst.ensurePersonaKeysOnce({ dispatchRuleText: DISPATCH_MARKER_INSTRUCTION }); } catch { /* 降级不拦上下文 */ }
       const context = await inst.buildContext({ text, key: typeof body.key === 'string' ? body.key : '', sessionId: typeof body.sessionId === 'string' ? body.sessionId : '' });
       json(res, 200, { ok: true, context, enabled: true });
       return;

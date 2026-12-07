@@ -127,8 +127,20 @@ function defaultModules() {
       if (typeof stat !== 'object') {
         return { ok: false, detail: `memory-v2 模块读不到（${defaultV2ModulePath()}）` };
       }
-      try { await link.ensurePersonaKeysOnce({}); } catch { /* 关键层失败不阻断 */ }
-      return { ok: true, detail: 'memory-v2 已加载（persona 关键层已尝试写入）' };
+      try {
+        const { ONENESS_ANCHOR, DISPATCH_MARKER_INSTRUCTION } = await import('./qq-bridge.js');
+        const wrote = await link.ensurePersonaKeysOnce({ anchorText: ONENESS_ANCHOR, dispatchRuleText: DISPATCH_MARKER_INSTRUCTION });
+        // 2026-12-07：派发口径规则正文进关键层 persona:dispatch-rule；写不进去要可见（AGENTS 1.7），
+        // 但不阻断 bootstrap——prompt 里的短引用自带「取不到就当聊天回」兜底。
+        if (typeof wrote === 'object') {
+          if (wrote !== null) {
+            if (wrote.dispatchRuleFailed === true) {
+              return { ok: true, detail: 'memory-v2 已加载（persona:anchor 已尝试写入；persona:dispatch-rule 写入失败，派发降级为当聊天回）' };
+            }
+          }
+        }
+      } catch { /* 关键层失败不阻断 */ }
+      return { ok: true, detail: 'memory-v2 已加载（persona:anchor / persona:dispatch-rule 关键层已尝试写入）' };
     },
     async dispatch() {
       const { getDispatchService } = await import('./dispatch-service.js');

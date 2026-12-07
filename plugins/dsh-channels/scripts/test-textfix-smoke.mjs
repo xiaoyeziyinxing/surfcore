@@ -123,7 +123,7 @@ function makeQueue() {
 
 const bridgeCode = read(path.join(LIB, 'qq-bridge.js'));
 check('qq-bridge 定义 textToLine 助手', /function textToLine\(value\)/.test(bridgeCode));
-check('composePrompt 收口 textToLine（数组按行拼、undefined 空串）', /function composePrompt\(key, text\) \{[\s\S]*?return textToLine\(text\);/.test(bridgeCode));
+check('composePrompt 收口 textToLine（数组按行拼、undefined 空串）', /function composePrompt\(key, text\) \{[\s\S]*?buildPrompt\(textToLine\(text\)/.test(bridgeCode));
 check('合并队列 push 两处收口 textToLine', (bridgeCode.match(/textToLine\(item\.text\)/g) === null ? 0 : bridgeCode.match(/textToLine\(item\.text\)/g).length) >= 2);
 check('enqueueInbox 收口 textToLine', /textToLine\(entry\.text\)\.trim\(\)/.test(bridgeCode));
 

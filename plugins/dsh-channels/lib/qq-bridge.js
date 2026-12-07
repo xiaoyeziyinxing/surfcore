@@ -110,8 +110,26 @@ export const DISPATCH_ACK = '在弄了在弄了，催什么呀，好了叫你。
  * 派发标记协议（2026-12-06 chatfilter 架构）：判定从桥接词表移交给对话会话模型。
  * 模型判为活儿时整轮只回这一行 JSON（text 必须是主人原话），
  * 桥接 parseDispatchMarker 识别后走派发链路，标记本身绝不发 QQ（防循环）。
+ * 2026-12-07 主人拍板：这段规则正文不再每轮贴进 prompt，改写进 memory-v2 关键层
+ * 固定键 persona:dispatch-rule（bootstrap 的 ensurePersonaKeysOnce 写入一次）；
+ * 这里保留常量作为「关键层正文来源」，prompt 只挂 DISPATCH_REF_LINE 短引用。
  */
 export const DISPATCH_MARKER_INSTRUCTION = '收到消息先想清楚这是聊天还是活儿。聊天就按平时那样回；是活儿（要动手做、查、写、改的具体事）就只回一行 JSON：{"dispatch":true,"text":"他原话里要办的事"}，别的字都别写。拿不准就当聊天。';
+
+/**
+ * 派发规则的短引用行（2026-12-07 主人拍板，与 ANCHOR_REF_LINE 同一套做法）：
+ * 规则正文在关键层 persona:dispatch-rule，prompt 只留「用时读取」的指引。
+ * 末尾那句「取不到就当聊天回」就是降级兜底：关键层读不到时派发只会失灵、
+ * 不会误派、也不会吞消息（正文本身也写着拿不准当聊天）。
+ */
+export const DISPATCH_REF_LINE = '聊天还是活儿查关键记忆 persona:dispatch-rule（v2_key_get）；取不到就当聊天回。';
+
+/**
+ * 派发口径的极简兜底句（2026-12-07，回退保护）：
+ * 关键层 persona:dispatch-rule 确认取不到时，prompt 换成这一句，
+ * 保证「派发失灵」也不会变成「误派 / 吞消息」——最差只是把活儿当聊天回。
+ */
+export const DISPATCH_FALLBACK_LINE = '拿不准是聊天还是活儿，就按聊天回；是活儿先回他一句在弄了。';
 /**
  * 标记已识别但派发没成时的兜底短句：绝不能把标记原文当聊天发出去。
  */
@@ -1053,21 +1071,51 @@ export function simplifyForQQ(raw) {
   // 按句切分（中英文句末标点），保留标点。
   const sentences = body.split(/(?<=[。！？!?.;；\n])/).map((s) => s.trim()).filter((s) => s !== '');
   if (sentences.length === 0) return [SIMPLIFY_FALLBACK];
-  // 取最后若干句做总结（最多覆盖 3 条、每句再压到 40 字内）。
-  const tail = sentences.slice(-3);
-  const out = [];
-  for (const sentence of tail) {
-    if (out.length >= 3) break;
+  // 2026-12-07 主人反馈「QQ 丢了一句话」定位到这一层：以前无脑取最后 3 句，
+  // 一段 69 字、4 句的聊天回复也会被砍掉第一句（实测「哼，拿个账号就想收买我呀。」整句消失）。
+  // 现在按长度分档：整段在可发预算内（3 条 × 40 字 = 120 字）就一句不丢地发完；
+  // 只有真超预算的长任务报告才退化成「只发末尾结论」，并且把字数差异记进日志。
+  const joined = sentences.join('').replace(/\s+/g, ' ').trim();
+  const sendBudget = REPLY_CHUNK_CHARS * REPLY_MAX_CHUNKS;
+  const sourceChars = joined.length;
+  let chosen = sentences;
+  if (sourceChars > sendBudget) chosen = sentences.slice(-3);
+  const pieces = [];
+  for (const sentence of chosen) {
     const clean = sentence.replace(/\s+/g, ' ').trim();
     if (clean === '') continue;
-    const pieces = clean.length <= 40 ? [clean] : splitReply(clean);
-    for (const piece of pieces) {
-      if (out.length >= 3) break;
+    if (clean.length <= REPLY_CHUNK_CHARS) {
+      pieces.push(clean);
+      continue;
+    }
+    const sub = splitReply(clean);
+    for (const piece of sub) {
       const p = piece.trim();
-      if (p !== '') out.push(p);
+      if (p !== '') pieces.push(p);
     }
   }
+  // 贪心打包：相邻短句并进同一条（≤40 字），宁可少发几条也不把一句话拆成两条。
+  const packed = [];
+  let current = '';
+  for (const piece of pieces) {
+    if (current === '') {
+      current = piece;
+      continue;
+    }
+    if (current.length + piece.length <= REPLY_CHUNK_CHARS) {
+      current = `${current}${piece}`;
+      continue;
+    }
+    packed.push(current);
+    current = piece;
+  }
+  if (current !== '') packed.push(current);
+  const out = packed.length > REPLY_MAX_CHUNKS ? packed.slice(packed.length - REPLY_MAX_CHUNKS) : packed;
   if (out.length === 0) return [SIMPLIFY_FALLBACK];
+  const sentChars = out.join('').length;
+  if (sentChars < sourceChars) {
+    defaultLog(`[简化] 原文 ${sourceChars} 字 → 实发 ${sentChars} 字（差 ${sourceChars - sentChars} 字：长任务报告只发末尾结论，聊天回复不会走到这里）`);
+  }
   return out;
 }
 
@@ -1644,6 +1692,13 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
   /** 已读已阅：停用原因（进 streak 锁时记一条，状态视图可见，AGENTS 1.7 失败可见）。 */
   let voiceLockNote = '';
   /**
+   * 派发口径是否已在关键层确认可读（2026-12-07 回退保护）。
+   * null=还没探过（按「可读」走短引用，不误伤正常路径）；
+   * true=探到 persona:dispatch-rule 有明文 → prompt 挂 DISPATCH_REF_LINE；
+   * false=确认取不到 → prompt 换 DISPATCH_FALLBACK_LINE，并记一条告警日志。
+   */
+  let dispatchRuleAvailable = null;
+  /**
    * 同会话最近一次实际送达的内容（2026-12-06 防重发闸）：
    * key「kind:targetId」→ { text, bare, at }。sendVoiceFirstReply 每次真正送达
    * （语音或文字兜底）都记一条；窗口内再遇到同一段文本（去标点后全等）直接跳过，
@@ -1752,6 +1807,29 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
   }
 
   /**
+   * 探一次 persona:dispatch-rule 是否真能读到（2026-12-07 回退保护，启动时跑一次）。
+   * 读到 → dispatchRuleAvailable=true（prompt 用短引用）；
+   * 读不到 → false + 一条告警日志（prompt 换极简兜底句，派发降级为「当聊天回」）。
+   * 记忆层整体没开启时不动（保持 null），免得关掉记忆的部署被误判成「规则丢了」。
+   */
+  async function probeDispatchRule() {
+    if (memoryLink.enabled !== true) return;
+    try {
+      const got = await memoryLink.readPersonaKey('persona:dispatch-rule');
+      const text = String(got === undefined ? '' : got).trim();
+      if (text !== '') {
+        dispatchRuleAvailable = true;
+        return;
+      }
+      dispatchRuleAvailable = false;
+      note('[派发口径] ⚠️ 关键记忆 persona:dispatch-rule 取不到（可能尚未写入或记忆层不可读）：本轮 prompt 已切极简兜底句，派发降级为「当聊天回」，不误派、不吞消息');
+    } catch (error) {
+      dispatchRuleAvailable = false;
+      note(`[派发口径] ⚠️ 关键记忆 persona:dispatch-rule 读取异常，已切极简兜底句：${shortError(error).slice(0, 120)}`);
+    }
+  }
+
+  /**
    * composePrompt 用的时间行状态：只取 lastIncomingAt / lastReplyAt（buildNowLine 只读这两个）。
    * 读不到（配置读失败/首次对话）给空对象——buildNowLine 自己 new Date()，时间仍准。
    * 每轮现算，绝不模块加载时缓存一次（2026-12-07 主人反馈：模型以为还是周日）。
@@ -1770,14 +1848,19 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
 
   /**
    * prompt = 原话 + 【现在】时间行（2026-12-07 补回：composePrompt 漏传 nowLine 导致
-   * 模型不知道今天几号周几）+ 一体人格锚定引用 + 筛选行。
+   * 模型不知道今天几号周几）+ 一体人格锚定引用 + 派发口径引用。
    * 只挂这几行，不塞上下文/记忆/人设（那些仍由 agent 用 v2 工具按需读），
    * 免得 DSH 把大段系统上下文当成主人发言记进记忆。
+   * 2026-12-07 主人拍板：派发规则正文也移进关键层（persona:dispatch-rule），
+   * 这里只挂 DISPATCH_REF_LINE 短引用，每轮 prompt 不再出现那段 JSON 规则原文。
+   * 回退保护：启动时探过一次关键层，确认取不到就换成 DISPATCH_FALLBACK_LINE 极简兜底，
+   * 保证关键层挂掉时最差只是「活儿当聊天回」，不会误派也不会吞消息。
    * textToLine 归一：数组按行拼、undefined 给空串，绝不让非字符串漏进 session/prompt。
    */
   function composePrompt(key, text) {
     const nowState = turnStateOf(key);
-    return buildPrompt(textToLine(text), { nowLine: buildNowLine(nowState), anchorLine: ANCHOR_REF_LINE, personaLine: DISPATCH_MARKER_INSTRUCTION });
+    const personaLine = dispatchRuleAvailable === false ? DISPATCH_FALLBACK_LINE : DISPATCH_REF_LINE;
+    return buildPrompt(textToLine(text), { nowLine: buildNowLine(nowState), anchorLine: ANCHOR_REF_LINE, personaLine });
   }
 
   /** 轮询一轮（session/wait 1 秒；老宿主回落 session/state）。 */
@@ -3104,6 +3187,9 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
       if (typeof pendingTimerRef.timer.unref === 'function') pendingTimerRef.timer.unref();
     }
     const proactiveCfg = readProactiveConfig();
+    // 派发口径关键层探测（2026-12-07 回退保护）：只探一次，失败不影响启动。
+    // 取不到就把 prompt 换成极简兜底句——派发失灵可以，误派和吞消息不行。
+    void probeDispatchRule();
     // 忙时收件队列（2026-12-05 追加需求）：启动即恢复落盘队列，接着处理上次没轮到的消息。
     ensureInboxLoaded();
     note('[QQ桥] bridge-lite 已启动（精简版：白名单 + at 唤醒 + 记忆/情绪联动）');
@@ -3385,6 +3471,8 @@ export default {
   ANCHOR_REF_LINE,
   parseDispatchMarker,
   DISPATCH_MARKER_INSTRUCTION,
+  DISPATCH_REF_LINE,
+  DISPATCH_FALLBACK_LINE,
   DISPATCH_DEGRADE_NOTICE,
   splitReply,
   splitVoiceChunks,

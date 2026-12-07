@@ -300,6 +300,36 @@ export function createMemoryV2Link(opts = {}) {
         await Promise.resolve(loaded.instance.keyPut(key, one, 'emotional'));
         result.written += 1;
       }
+      // 2026-12-07 主人拍板：一体锚定正文进关键层固定键 persona:anchor，
+      // 聊天 prompt 只留「用时读取调用」的短指引（见 qq-bridge 的 ANCHOR_REF_LINE）。
+      const anchorText = asText(input.anchorText).trim();
+      if (anchorText !== '') {
+        const anchorExisting = await Promise.resolve(loaded.instance.keyGet('persona:anchor', 'emotional'));
+        if (anchorExisting) {
+          result.skipped += 1;
+        } else {
+          await Promise.resolve(loaded.instance.keyPut('persona:anchor', anchorText, 'emotional'));
+          result.written += 1;
+        }
+      }
+      // 2026-12-07 主人拍板（同一套做法）：派发口径规则正文也进关键层固定键
+      // persona:dispatch-rule，每轮 prompt 只留 DISPATCH_REF_LINE 短引用。
+      // 写入失败只告警不抛错——prompt 里的短引用自带「取不到就当聊天回」兜底。
+      const dispatchRuleText = asText(input.dispatchRuleText).trim();
+      if (dispatchRuleText !== '') {
+        try {
+          const ruleExisting = await Promise.resolve(loaded.instance.keyGet('persona:dispatch-rule', 'emotional'));
+          if (ruleExisting) {
+            result.skipped += 1;
+          } else {
+            await Promise.resolve(loaded.instance.keyPut('persona:dispatch-rule', dispatchRuleText, 'emotional'));
+            result.written += 1;
+          }
+        } catch (error) {
+          result.dispatchRuleFailed = true;
+          log(`⚠️ persona:dispatch-rule 写入失败（派发口径降级为「当聊天回」）：${asText(error?.message ? error.message : error).slice(0, 160)}`);
+        }
+      }
       return result;
     } catch (error) {
       log(`⚠️ memory-v2 人格关键层写入失败，已降级：${asText(error?.message ? error.message : error).slice(0, 160)}`);
@@ -312,6 +342,22 @@ export function createMemoryV2Link(opts = {}) {
     if (personaEnsured) return { written: 0, skipped: 0, once: true };
     personaEnsured = true;
     return ensurePersonaKeys(input ? input : {});
+  }
+
+  /** 读一个关键层固定键的明文（2026-12-07：给 qq-bridge 校验 persona:dispatch-rule 用）。
+   *  读不到 / 未开启 / 抛错一律返回空串，调用方按「取不到」降级。 */
+  async function readPersonaKey(name) {
+    if (!enabled) return '';
+    try {
+      const loaded = await loadV2();
+      if (!loaded) return '';
+      const hit = await Promise.resolve(loaded.instance.keyGet(String(name === undefined ? '' : name), 'emotional'));
+      if (hit === null) return '';
+      if (typeof hit === 'string') return hit;
+      return asText(hit.text);
+    } catch {
+      return '';
+    }
   }
 
   /** v2 统计（若模块加载成功且实现导出 stats）；失败返回 null（端点按「不可读」处理）。 */
@@ -328,7 +374,7 @@ export function createMemoryV2Link(opts = {}) {
     }
   }
 
-  return { enabled, buildContext, rememberChat, ensurePersonaKeys, ensurePersonaKeysOnce, v2Stats };
+  return { enabled, buildContext, rememberChat, ensurePersonaKeys, ensurePersonaKeysOnce, readPersonaKey, v2Stats };
 }
 
 export default createMemoryV2Link;
