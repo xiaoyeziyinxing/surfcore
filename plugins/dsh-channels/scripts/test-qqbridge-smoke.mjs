@@ -960,6 +960,9 @@ check('标记解析：text 截到 400 字', parseDispatchMarker(`{"dispatch":tru
 check('chatfilter：主回复出口先过标记解析', qqBridgeSrc.includes('const marker = parseDispatchMarker(reply.text);') === true, '出口接线');
 check('chatfilter：标记原文绝不发 QQ（出口只回 DISPATCH_ACK / 兜底句）', qqBridgeSrc.includes('DISPATCH_DEGRADE_NOTICE)') === true, '防循环');
 check('chatfilter：静态——词表闸行段已移除', qqBridgeSrc.includes("const verdict = judgeDispatch(incoming);") === false, 'judgeDispatch 调用已删');
+check('chatfilter：每轮标记识别日志可见（失效可见）', qqBridgeSrc.includes('本轮标记识别：') === true, '失败可见');
+check('chatfilter：规则正文含硬边界（碰工具/头条/写稿/发布/配图一律派发）', DISPATCH_MARKER_INSTRUCTION.includes('不许自己动手') === true && DISPATCH_MARKER_INSTRUCTION.includes('头条') === true && DISPATCH_MARKER_INSTRUCTION.includes('不许碰工具') === true && DISPATCH_MARKER_INSTRUCTION.includes('写稿') === true && DISPATCH_MARKER_INSTRUCTION.includes('配图') === true, '硬边界');
+check('chatfilter：短引用自带规则（MINI 档不必查关键记忆）', DISPATCH_REF_LINE.includes('不必查记忆') === true && DISPATCH_REF_LINE.includes('头条') === true && DISPATCH_REF_LINE.includes('只回一行 JSON') === true, `长度=${DISPATCH_REF_LINE.length}`);
 
 /* ── nowline 回归（2026-12-07 主人反馈：模型以为还是周日）──
  * composePrompt 昨天撤词表时漏传 nowLine，聊天 prompt 里没有【现在】行，

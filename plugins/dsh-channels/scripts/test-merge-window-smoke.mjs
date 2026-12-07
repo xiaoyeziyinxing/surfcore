@@ -378,7 +378,7 @@ T = 0;
   check('静态：handleIncoming 走 mergeQueue.push', bridge.includes('mergeQueue.push('), '缺 push 接线');
   check('静态：tick 走 mergeQueue.tick', bridge.includes('mergeQueue.tick()'), '缺 tick 接线');
   check('静态：inFlight 走 mergeQueue.has', bridge.includes('mergeQueue.has(key)'), '缺 has 接线');
-  check('静态：composePrompt 原话经 textToLine 收口 + 时间行 + 锚定走关键层 + 派发口径短引用', bridge.includes('return buildPrompt(textToLine(text), { nowLine: buildNowLine(nowState), anchorLine: ANCHOR_REF_LINE, personaLine });') && bridge.includes('const personaLine = dispatchRuleAvailable === false ? DISPATCH_FALLBACK_LINE : DISPATCH_REF_LINE;'), 'composePrompt 语义被改动');
+  check('静态：composePrompt 原话经 textToLine 收口 + 时间行 + 锚定走关键层 + 派发口径短引用', bridge.includes('anchorLine: ANCHOR_REF_LINE, personaLine: personaMerged });') && bridge.includes('const personaLine = dispatchRuleAvailable === false ? DISPATCH_FALLBACK_LINE : DISPATCH_REF_LINE;'), 'composePrompt 语义被改动');
   const client = read(path.join(PLUGIN_ROOT, 'lib', 'client.js'));
   check('静态：设置页有合并等待输入框', client.includes('多条消息合并等待（秒）'), '缺文案');
   check('静态：设置页有最长等待输入框', client.includes('最长等待（秒）'), '缺文案');

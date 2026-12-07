@@ -114,7 +114,7 @@ export const DISPATCH_ACK = '在弄了在弄了，催什么呀，好了叫你。
  * 固定键 persona:dispatch-rule（bootstrap 的 ensurePersonaKeysOnce 写入一次）；
  * 这里保留常量作为「关键层正文来源」，prompt 只挂 DISPATCH_REF_LINE 短引用。
  */
-export const DISPATCH_MARKER_INSTRUCTION = '收到消息先想清楚这是聊天还是活儿。聊天就按平时那样回；是活儿（要动手做、查、写、改的具体事）就只回一行 JSON：{"dispatch":true,"text":"他原话里要办的事"}，别的字都别写。拿不准就当聊天。';
+export const DISPATCH_MARKER_INSTRUCTION = '收到消息先判断这是聊天还是活儿。聊天就按平时那样回；是活儿就只回一行 JSON：{"dispatch":true,"text":"任务原文"}，别的字都别写，不许自己动手、不许碰工具、不许写文件、不许发内容，交给工作会话去做。涉及头条、写稿、发布、配图、查数据、改代码的一律算活儿，一律派发，不许自己上手。拿不准就当聊天。任务原文要完整保留主人的原话，不要改写。';
 
 /**
  * 派发规则的短引用行（2026-12-07 主人拍板，与 ANCHOR_REF_LINE 同一套做法）：
@@ -122,7 +122,7 @@ export const DISPATCH_MARKER_INSTRUCTION = '收到消息先想清楚这是聊天
  * 末尾那句「取不到就当聊天回」就是降级兜底：关键层读不到时派发只会失灵、
  * 不会误派、也不会吞消息（正文本身也写着拿不准当聊天）。
  */
-export const DISPATCH_REF_LINE = '聊天还是活儿查关键记忆 persona:dispatch-rule（v2_key_get）；取不到就当聊天回。';
+export const DISPATCH_REF_LINE = '聊天还是活儿自己定，不必查记忆：聊天就回；是活儿（头条、写稿、发布、配图、查数据、改代码等要动手的）只回一行 JSON：{"dispatch":true,"text":"任务原文"}，绝不自己碰工具、写文件、发内容，交给工作会话去做，别的字都别写；拿不准当聊天。';
 
 /**
  * 派发口径的极简兜底句（2026-12-07，回退保护）：
@@ -1860,7 +1860,14 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
   function composePrompt(key, text) {
     const nowState = turnStateOf(key);
     const personaLine = dispatchRuleAvailable === false ? DISPATCH_FALLBACK_LINE : DISPATCH_REF_LINE;
-    return buildPrompt(textToLine(text), { nowLine: buildNowLine(nowState), anchorLine: ANCHOR_REF_LINE, personaLine });
+    // 抖音分享作者识别（2026-12-07）：消息带抖音分享特征时，追加一行引用
+    // persona:douyin-share-rule——处理前先做作者比对，别人的视频严禁说成「我的」。
+    const rawText = String(text === undefined ? '' : text);
+    const douyinHint = /douyin\.com|抖音|v\.douyin/i.test(rawText) === true
+      ? '处理抖音分享的视频/图文前，查关键记忆 persona:douyin-share-rule（v2_key_get）做作者识别；作者不是本账号（四叶草）就严禁说成「我的视频/我发的」。'
+      : '';
+    const personaMerged = douyinHint === '' ? personaLine : (personaLine + ' ' + douyinHint);
+    return buildPrompt(textToLine(text), { nowLine: buildNowLine(nowState), anchorLine: ANCHOR_REF_LINE, personaLine: personaMerged });
   }
 
   /** 轮询一轮（session/wait 1 秒；老宿主回落 session/state）。 */
@@ -2889,6 +2896,7 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
       // chatfilter（2026-12-06）：先看是不是派发标记。是就只走派发链路 + 短确认，
       // 标记原文绝不发 QQ；解析失败（text 空 / 多余文字）一律按普通聊天发出去。
       const marker = parseDispatchMarker(reply.text);
+      note(`[派发口径] ${key} 本轮标记识别：${marker === null ? '未识别（按聊天发）' : '识别到派发标记'}`);
       if (marker !== null) {
         const svc = await ensureDispatch();
         const attempt = await svc.tryDispatch('qq', marker.text, { judged: true });

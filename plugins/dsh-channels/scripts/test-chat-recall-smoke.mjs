@@ -578,7 +578,7 @@ check('qq-bridge.js：仍无 && / || / ?? 残留（注释除外）', bridgeOps.l
 check('qq-bridge.js：引入了联想控制器', bridgeSrc.includes('createChatRecallController'), '有 import/调用');
 check('qq-bridge.js：引入了联想内部 prompt 构造', bridgeSrc.includes('buildChatRecallPrompt'), '有 import/调用');
 check('qq-bridge.js：composePrompt 原话经 textToLine 收口 + 时间行 + 锚定走关键层 + 筛选行（不含记忆/上下文）',
-  ['function composePrompt(key, text) {', 'return buildPrompt(textToLine(text), { nowLine: buildNowLine(nowState), anchorLine: ANCHOR_REF_LINE, personaLine });'].every((needle) => bridgeSrc.includes(needle)), '原话归一 + 时间行 + 关键层锚定 + 派发口径短引用');
+  ['function composePrompt(key, text) {', 'anchorLine: ANCHOR_REF_LINE, personaLine: personaMerged });'].every((needle) => bridgeSrc.includes(needle)), '原话归一 + 时间行 + 关键层锚定 + 派发口径短引用');
 check('qq-bridge.js：summarizeRecords 仍按 max seq 取最新', bridgeSrc.includes('seq > bestSeq'), 'max-seq 逻辑未变');
 check('qq-bridge.js：联想在主回复之后才触发（sendReply → recallSeed）',
   bridgeSrc.includes('if (sent === true) recallSeed = incoming;'), '顺序正确');
@@ -591,12 +591,12 @@ check('qq-bridge.js：暴露 chatRecallStatus', bridgeSrc.includes('chatRecallSt
 check('qq-bridge.js：composePrompt 函数体里没有任何记忆/上下文（只回原话+时间行）', (() => {
   const start = bridgeSrc.indexOf('function composePrompt(');
   if (start < 0) return false;
-  const body = bridgeSrc.slice(start, start + 500);
+  const body = bridgeSrc.slice(start, start + 1200);
   // 函数自己的收尾是换行 + 两空格 + }（不能用首个 }——锚定对象字面量里也有 }）。
   const end = body.indexOf('\n  }');
   const fn = end < 0 ? body : body.slice(0, end + 4);
   if (/memory|memoryContext|context/i.test(fn)) return false;
-  return fn.includes('return buildPrompt(textToLine(text), { nowLine: buildNowLine(nowState), anchorLine: ANCHOR_REF_LINE, personaLine });');
+  return fn.includes('anchorLine: ANCHOR_REF_LINE, personaLine: personaMerged });');
 })(), '原话归一 + 时间行 + 关键层锚定，无记忆');
 
 const proactiveSrc = read(path.join(PLUGIN_ROOT, 'lib', 'qq-proactive.js'));
