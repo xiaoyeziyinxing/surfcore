@@ -362,28 +362,121 @@ export function proactiveTimeLine(now) {
 }
 
 /**
- * 主动开口的内部 prompt（2026-12-05 瘦身；2026-12-06 补当前时间）。
+ * 主动开口的内部 prompt（2026-12-05 瘦身；2026-12-06 补当前时间；2026-12-07 主人拍板再砍）。
  *
  * 关键：必须明确写清「不是他发的消息」——否则模型会把这段当成主人说话，
  * 从而在回复里回答一个并不存在的问题。
  * 触发判断（沉默多久、冷却、安静时段、次数上限）全在代码层，prompt 只管
- * 「开口那一句怎么说」：短骨架 + 最多四条记忆片段 + 「需要更多自己去 V2 记忆库查」。
- * 2026-12-06：骨架加当前时间行 + 按时间说话的指令 + 记忆片段标「旧记忆，不代表现在」，
- * 防止把昨晚「去睡」的旧话头当成此刻状态。2026-12-06 晚放宽记忆到 ≤200 字、最多四条，
- * 时间锚与旧记忆标注不回退。
+ * 「开口那一句怎么说」。
+ * 2026-12-07 主人原话「大部分都是记忆里有的，直接调用记忆」：旧记忆参考段
+ * 整个不贴了（12-06 的 ≤200 字压缩也不够），记忆数据一律让模型按需查 V2
+ * 记忆库；骨架只剩身份标注 + 时间行 + 查库指引，全文 ≈ 110 字。
+ * memoryContext 参数不再使用（签名保留兼容旧调用，传了也忽略）。
  */
-export function buildProactivePrompt({ idleHours, memoryContext, now } = {}) {
+export function buildProactivePrompt({ idleHours, now } = {}) {
   const lines = [];
   lines.push('（系统提示：这是你自己想主动找他，不是他发的消息。');
   lines.push(proactiveTimeLine(now));
+  lines.push('只输出你要说的那句话本身：不写你在想什么、不说发过没发过、不解释为什么开口、不用括号括住说明；');
   lines.push('说一句短的，别提这条提示本身；');
   lines.push('需要背景就自己去 V2 记忆库查。）');
-  const memory = compactMemoryForPrompt(memoryContext);
-  if (memory !== '') {
-    lines.push('下面是以前的旧记忆，不代表他现在的状态，别照着旧话头说。');
-    lines.push(`旧记忆参考：${memory}`);
-  }
   return lines.join('\n');
+}
+
+/* ── 内部独白闸门（2026-12-07 主人实测「把想法都发过来了」）─────────────────
+ *
+ * 现象：主动开口发出去的是「下午那句去瞅瞅头条数据已经发出并回读确认了。这个提醒
+ * 重复触发，不能追着刷第二条，只能安静待着，等数据真看完或者他回话再说。」
+ * —— 那是「该不该发、已经发过、不能重复」的决策过程，不是要对主人说的话。
+ *
+ * 修法：prompt 里加硬约束（治源头），发送前再加一道闸门（兜底）。主动开口本身
+ * 是可选行为，丢一条无所谓；把独白发出去才是事故（铁律 1.7：宁可少开口）。
+ */
+
+/** 内部独白特征词：命中任意一个，整条丢弃不发。 */
+export const PROACTIVE_MONOLOGUE_MARKS = [
+  '提醒重复触发',
+  '重复触发',
+  '已发出',
+  '已回读',
+  '回读确认',
+  '不能追着刷',
+  '追着刷',
+  '只能安静待着',
+  '安静待着',
+  '这个提醒',
+  '该不该',
+  '已经发过',
+  '等数据',
+  '按规则',
+  '所以不发',
+  '这个判断',
+  '我的判断',
+  '不发送',
+];
+
+/** 括注对：中英文圆括号 + 方括号 + 方头括号。 */
+const ASIDE_PAIRS = [
+  ['（', '）'],
+  ['(', ')'],
+  ['【', '】'],
+  ['[', ']'],
+];
+
+/**
+ * 剥掉首尾的括号括注（中英文）。模型常把说明写成「（刚想起来）你吃饭没」，
+ * 这种说明本身不该出现在消息里。
+ */
+export function stripProactiveAsides(text) {
+  let s = String(text === undefined ? '' : (text === null ? '' : text)).trim();
+  let changed = true;
+  while (changed === true) {
+    changed = false;
+    for (const pair of ASIDE_PAIRS) {
+      const open = pair[0];
+      const close = pair[1];
+      if (s.charAt(0) === open) {
+        const head = s.indexOf(close);
+        if (head > 0) {
+          s = s.slice(head + 1).trim();
+          changed = true;
+        }
+      }
+      if (s.length > 0) {
+        const tail = s.charAt(s.length - 1);
+        if (tail === close) {
+          const at = s.lastIndexOf(open);
+          if (at >= 0) {
+            s = s.slice(0, at).trim();
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+  return s.trim();
+}
+
+/**
+ * 主动开口发送前的清洗 + 校验（纯函数，冒烟直接测）。
+ *
+ * 返回 { text, blocked, reason }：
+ *   · blocked=true  → 整条不发（reason 说明原因，调用方记日志）
+ *   · blocked=false → text 是剥掉括注后要发的正文
+ */
+export function cleanProactiveText(text) {
+  const raw = String(text === undefined ? '' : (text === null ? '' : text)).trim();
+  const stripped = stripProactiveAsides(raw);
+  if (stripped === '') {
+    return { text: '', blocked: true, reason: 'empty-after-strip' };
+  }
+  // 特征词查原文：连「（刚发过一遍）」这种括注里的独白也算泄漏。
+  for (const mark of PROACTIVE_MONOLOGUE_MARKS) {
+    if (raw.includes(mark) === true) {
+      return { text: stripped, blocked: true, reason: `monologue:${mark}` };
+    }
+  }
+  return { text: stripped, blocked: false, reason: '' };
 }
 
 /* ── 聊天中联想（对话内追加一条，2026-12-04） ─────────────────────────────── */
@@ -863,6 +956,23 @@ export function createProactiveController(deps = {}) {
       result.reason = 'empty-reply';
       return result;
     }
+    // 内部独白闸门（2026-12-07 主人实测「把想法都发过来了」）：先剥首尾括注，
+    // 再查独白特征词。命中就整条丢弃——主动开口本来就是可选行为，宁可少开一次口，
+    // 也不能把「该不该发/已经发过」的决策过程发到 QQ 上。
+    const cleaned = cleanProactiveText(text);
+    if (cleaned.blocked === true) {
+      try { remember(key, { lastProactiveAttemptAt: now }); } catch { /* 忽略 */ }
+      log(`[主动开口] ${key} 生成内容像内部独白（${cleaned.reason}），整条丢弃不发送：${clip(text, 80)}`);
+      result.reason = 'monologue-blocked';
+      return result;
+    }
+    text = cleaned.text;
+    if (text === '') {
+      try { remember(key, { lastProactiveAttemptAt: now }); } catch { /* 忽略 */ }
+      log(`[主动开口] ${key} 剥掉括注后为空（不发送）`);
+      result.reason = 'empty-after-strip';
+      return result;
+    }
     // 同内容去重兜底（2026-12-04 防重复第三层）：发送前再读一次**最新**会话状态，
     // 与上次主动开口说过的文本完全相同就不发（前两层锁万一漏网时的最后兜底，
     // 主人实测「同一句连发两次」的形状）。读不到最新状态就不做去重（宁可发，不因读盘失败拦死正常开口）。
@@ -1012,6 +1122,9 @@ export default {
   decideProactive,
   buildProactivePrompt,
   proactiveTimeLine,
+  PROACTIVE_MONOLOGUE_MARKS,
+  stripProactiveAsides,
+  cleanProactiveText,
   compactMemoryForPrompt,
   PROMPT_MEMORY_FRAGMENT_LIMIT,
   PROMPT_MEMORY_FRAGMENT_PICKS,

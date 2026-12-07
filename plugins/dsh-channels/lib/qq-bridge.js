@@ -46,7 +46,7 @@ import { fileURLToPath } from 'node:url';
 import { readChannels, writeChannels, maskSecret, maskPathIn, STATE_DIR } from './store.js';
 import { currentEmotion, recordEmotion, autoEmotionFromText } from './emotion-state.js';
 import { createMemoryV2Link } from './memory-v2-link.js';
-import { createDshClient, discoverDshBaseUrl, unwrap, getDispatchService, isWorkNarration } from './dispatch-service.js';
+import { createDshClient, discoverDshBaseUrl, unwrap, getDispatchService } from './dispatch-service.js';
 import {
   PROACTIVE_TICK_MS,
   createProactiveController,
@@ -2591,19 +2591,6 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
         // ④ 只认比基线更新的 assistant 回复（旧 seq 不冒充本轮结果）。
         const hit = latestAssistantFromRecords(recordsOf(value), baseline);
         if (hit.found !== true) {
-          kept.push(item);
-          continue;
-        }
-        // ④.5 只报终态闸（2026-12-07 主人反馈：工作会话的过程旁白流进了 QQ）：
-        //     进行时旁白不进 QQ，只记日志；pending 保留，等终态收尾出现再走原补发路径。
-        //     同一 seq 只记一次日志，防 20 秒 tick 刷屏。
-        if (isWorkNarration(hit.text) === true) {
-          const narrSeq = numOr0(item.narrationSeq);
-          if (narrSeq !== hit.seq) {
-            note(`[QQ桥] ${key} 待补发内容是进行时旁白（seq ${hit.seq}），不进 QQ 只记日志，等终态收尾（细节在 DSH 可查）`);
-            item.narrationSeq = hit.seq;
-            changed = true;
-          }
           kept.push(item);
           continue;
         }

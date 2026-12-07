@@ -628,15 +628,26 @@ await rtPending.runPendingReplyTick();
 check('待补发：tick 检测到新回复并简化发出', pendingSent.includes('长任务做完啦，备份全部成功。') === true, pendingSent.join('｜'));
 check('待补发：发送成功后 pending 立即移除', readChannelsJson().bridgePendingReplies.length === 0, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
 
-// 2026-12-07 只报终态：工作会话边干边说的进行时旁白不进 QQ（记日志），pending 保留等终态收尾。
-pendingWaitValue = { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 35, data: { message: { content: [{ type: 'text', text: '校验已加上，语法通过。现在建立图片星座登记表，再冒烟验证拦截效果。' }] } } } }] } };
-writeChannelsJson({ bridgePendingReplies: [{ key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-work', baselineSeq: 30, queuedAt: Date.now() }] });
+// 2026-12-07 紧急修（旁白闸误伤聊天）：待补发 tick 移除旁白闸——聊天 pending 该发就发。
+// 铁律：拿不准就发出去，宁漏旁白不吞聊天；工作会话旁白仍被 dispatch 链路终态闸拦（见 test-dispatch-report-smoke）。
+pendingWaitValue = { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 35, data: { message: { content: [{ type: 'text', text: '正在洗头呢，等会儿回你，你说的那家店已加上收藏了。' }] } } } }] } };
+writeChannelsJson({ bridgePendingReplies: [{ key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-a', baselineSeq: 30, queuedAt: Date.now() }] });
+const sentBeforeChat = pendingSent.length;
+await rtPending.runPendingReplyTick();
+const chatJoined = pendingSent.slice(sentBeforeChat).join('');
+check('旁白闸不吞聊天：含正在/已加上 的正常聊天回复真实发出', pendingSent.length > sentBeforeChat, `前后差=${pendingSent.length - sentBeforeChat}`);
+check('旁白闸不吞聊天：内容真实到达 OneBot（含关键词）', chatJoined.includes('收藏') === true, chatJoined.slice(0, 80));
+check('旁白闸不吞聊天：发送成功后 pending 移除', readChannelsJson().bridgePendingReplies.length === 0, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
+
+// 聊天 pending 里带工作旁白文案也照发（宁漏旁白不吞聊天）。
+pendingWaitValue = { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 36, data: { message: { content: [{ type: 'text', text: '校验已加上，语法通过。现在建立图片星座登记表，再冒烟验证拦截效果。' }] } } } }] } };
+writeChannelsJson({ bridgePendingReplies: [{ key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-b', baselineSeq: 35, queuedAt: Date.now() }] });
 const sentBeforeNarr = pendingSent.length;
 await rtPending.runPendingReplyTick();
-check('只报终态：进行时旁白不进 QQ', pendingSent.length === sentBeforeNarr, `前后差=${pendingSent.length - sentBeforeNarr}`);
-check('只报终态：旁白时 pending 保留等终态', readChannelsJson().bridgePendingReplies.length === 1, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
-check('只报终态：同一 seq 只记一次日志（narrationSeq 已登记）', numOrZero(readChannelsJson().bridgePendingReplies[0].narrationSeq) === 35, `narrSeq=${readChannelsJson().bridgePendingReplies[0].narrationSeq}`);
-writeChannelsJson({ bridgePendingReplies: [] });
+const narrJoined = pendingSent.slice(sentBeforeNarr).join('');
+check('宁漏不吞：聊天 pending 的旁白文案也发出（pending tick 不再拦）', pendingSent.length > sentBeforeNarr, `前后差=${pendingSent.length - sentBeforeNarr}`);
+check('宁漏不吞：旁白文案真实到达（含星座登记表）', narrJoined.includes('星座登记表') === true, narrJoined.slice(0, 80));
+check('宁漏不吞：旁白文案 pending 也移除', readChannelsJson().bridgePendingReplies.length === 0, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
 
 // 2026-12-06 修真因：补发成功后不再跨小时盯最终结果——新 seq 不该再被旧 pending 补发。
 pendingWaitValue = { running: false, reason: 'idle', output: { records: [{ event: { type: 'assistant/message', seq: 45, data: { message: { content: [{ type: 'text', text: '最终结果：两阶段都搬完，核实全绿。' }] } } } }] } };

@@ -70,6 +70,9 @@ const {
   decideProactive,
   buildProactivePrompt,
   proactiveTimeLine,
+  cleanProactiveText,
+  stripProactiveAsides,
+  PROACTIVE_MONOLOGUE_MARKS,
   compactMemoryForPrompt,
   splitConversationKey,
   createProactiveController,
@@ -229,6 +232,57 @@ check('prompt：写明「系统提示」', p1.includes('系统提示'), '含系�
 check('prompt：要求别提提示本身', p1.includes('别提这条提示本身'), '含约束');
 check('prompt：保留「自己去 V2 记忆库查」引导句', p1.includes('V2 记忆库'), '按需取，不被动塞满');
 check('prompt：全文 ≤160 字（骨架即全文，无记忆段）', p1.length <= 160, `长度=${p1.length}`);
+
+// 2026-12-07 主人实测「把想法都发过来了」：prompt 必须含「只发一句话本身」的硬约束。
+check('prompt：要求只输出要说的那句话本身', p1.includes('只输出你要说的那句话本身'), '硬约束在场');
+check('prompt：禁止写内心判断/发没发过/括号说明', ['不写你在想什么', '不说发过没发过', '不用括号括住说明'].every((s) => p1.includes(s)), '四禁齐全');
+
+/* ── 7b. 内部独白闸门（2026-12-07 主人实测泄漏回归）────────────────────────── */
+
+// 当天真实泄漏的那句：整条必须拦下。
+const leaked = '下午那句去瞅瞅头条数据已经发出并回读确认了。这个提醒重复触发，不能追着刷第二条，只能安静待着，等数据真看完或者他回话再说。';
+const cLeak = cleanProactiveText(leaked);
+check('闸门：当天真实泄漏的独白整条拦下', cLeak.blocked === true, `reason=${cLeak.reason}`);
+check('闸门：泄漏句不可能是放行文本', cLeak.text === '' || cLeak.blocked === true, 'blocked=true');
+
+// 各特征词逐个钉住（改特征词表时不至于悄悄漏一个）。
+check('闸门：特征词表非空且含当天泄漏词', PROACTIVE_MONOLOGUE_MARKS.length >= 10 && PROACTIVE_MONOLOGUE_MARKS.includes('这个提醒'), `共 ${PROACTIVE_MONOLOGUE_MARKS.length} 词`);
+const markCases = [
+  ['这个提醒重复触发，先不动', '提醒重复触发'],
+  ['那条已经发过了', '已经发过'],
+  ['等数据看完再说', '等数据'],
+  ['该不该发我再想想', '该不该'],
+  ['按规则今天不能再发了', '按规则'],
+  ['所以不发了', '所以不发'],
+  ['这个判断下来，先不说话', '这个判断'],
+];
+for (const one of markCases) {
+  const got = cleanProactiveText(one[0]);
+  check(`闸门：含「${one[1]}」→ 拦`, got.blocked === true && got.reason.indexOf('monologue:') === 0, `reason=${got.reason}`);
+}
+
+// 纯括号说明 → 剥掉后照发。
+const s1 = stripProactiveAsides('（刚想起来）今天降温了，多穿点');
+check('剥离：首部括注剥掉', s1 === '今天降温了，多穿点', s1);
+const s2 = stripProactiveAsides('晚上一起打游戏？(随手记)');
+check('剥离：尾部英文括注剥掉', s2 === '晚上一起打游戏？', s2);
+const cStrip = cleanProactiveText('（想了想）在忙什么呢');
+check('剥离：cleanProactiveText 返回剥后的正文且放行', cStrip.blocked === false && cStrip.text === '在忙什么呢', JSON.stringify(cStrip));
+
+// 括注里藏着独白 → 也拦（查原文）。
+const cAside = cleanProactiveText('在忙什么呢（刚才那条已经发过一遍了）');
+check('闸门：括注里的独白也拦', cAside.blocked === true && cAside.reason.indexOf('monologue:') === 0, `reason=${cAside.reason}`);
+
+// 剥完为空 → 不发。
+const cEmpty = cleanProactiveText('（自言自语）');
+check('闸门：剥完为空 → 拦', cEmpty.blocked === true && cEmpty.reason === 'empty-after-strip', `reason=${cEmpty.reason}`);
+
+// 正常开口句照常放行（不误伤）。
+const okCases = ['哼，谁等你了…不过你倒是说句话啊。', '今天降温了，多穿点。', '在忙什么呢？'];
+for (const one of okCases) {
+  const got = cleanProactiveText(one);
+  check(`放行：正常句「${one.slice(0, 12)}…」不受影响`, got.blocked === false && got.text === one, `reason=${got.reason}`);
+}
 
 // 2026-12-06 早上误发「快放下手机、真的晚安」回归：必须带当前时间 + 按时间说话。
 check('时间线：早上 8 点写明「现在是上午 08:00」', proactiveTimeLine(morning).includes('上午 08:00'), proactiveTimeLine(morning));
@@ -471,6 +525,31 @@ check('防重1：生成结束后锁已释放（不锁死会话）', lockSet.has(
 check('防重1：全程只生成了一次', hLock.generated.length === 1, `generate calls=${hLock.generated.length}`);
 
 /* ── 22. 防重复第三层：同内容不重发（dup-text）───────────────────────────── */
+
+// 2026-12-07 主人实测「把想法都发过来了」：生成出独白 → 控制器层整条拦截，
+// 记一次尝试时间（防下一 tick 重试轰炸），不占当日额度。
+const hMono = makeHarness({
+  config: baseCfg,
+  conversations: { 'private:10001': { lastIncomingAt: now - 5 * HOUR, lastReplyAt: now - 5 * HOUR } },
+  generate: () => '下午那句去瞅瞅头条数据已经发出并回读确认了。这个提醒重复触发，不能追着刷第二条。',
+});
+const rMono = await hMono.controller.tick();
+check('独白闸门：控制器层拦下独白不发送', hMono.sent.length === 0 && rMono.sent === 0, `sent=${rMono.sent}`);
+check('独白闸门：报告原因 monologue-blocked', rMono.triggered.length === 1 && rMono.triggered[0].reason === 'monologue-blocked', JSON.stringify(rMono.triggered));
+const afterMono = hMono.store.conversations['private:10001'];
+check('独白闸门：不增当日计数', afterMono.proactiveCount === undefined, `proactiveCount=${afterMono.proactiveCount}`);
+check('独白闸门：记了一次尝试时间（防重试轰炸）', Number(afterMono.lastProactiveAttemptAt) === now, `lastProactiveAttemptAt=${afterMono.lastProactiveAttemptAt}`);
+check('独白闸门：日志里留了一行拦截原因', hMono.logs.some((m) => m.includes('内部独白')), '1.7 失败可见');
+
+// 控制器层：剥掉括注后照常发（不误伤正常开口）。
+const hAside = makeHarness({
+  config: baseCfg,
+  conversations: { 'private:10001': { lastIncomingAt: now - 5 * HOUR, lastReplyAt: now - 5 * HOUR } },
+  generate: () => '（刚想起来）晚上吃什么呀',
+});
+const rAside = await hAside.controller.tick();
+check('独白闸门：括号括注被剥离后照常发', rAside.sent === 1 && hAside.sent.length === 1, `sent=${rAside.sent}`);
+check('独白闸门：发出去的是剥后的正文', hAside.sent.length === 1 && hAside.sent[0].text === '晚上吃什么呀', JSON.stringify(hAside.sent.length === 1 ? hAside.sent[0].text : ''));
 
 // 场景甲：channels.json 里已有上次说过的话（lastProactiveText），这次又生成出一模一样的一句
 // ——主人实测（2026-12-04 12:49）「同一句连发两次」的形状。
