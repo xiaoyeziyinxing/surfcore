@@ -120,9 +120,10 @@ fs.writeFileSync(SURF_CONFIG_TMP, `${JSON.stringify({
 /* ── 动态 import（env 已定型）────────────────────────────────────────────── */
 
 const modUrl = (rel) => pathToFileURL(path.join(PLUGIN_ROOT, rel)).href;
-const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, ONENESS_ANCHOR, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, normalizeQuickReply, simplifyForQQ, detectDecisionReply, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS, DSH_HTTP_TIMEOUT_MS, QUICK_REPLY_MS, QUICK_REPLY_MIN_MS, QUICK_REPLY_MAX_MS, PENDING_REPLY_MAX, PENDING_REPLY_MAX_AGE_MS, PENDING_REPLY_MAX_SENDS, PENDING_REPLY_STALE_LOAD_MS, PENDING_REPLY_FINGERPRINT_WINDOW_MS, PENDING_REPLY_GIVEUP_NOTICE, SIMPLIFY_FALLBACK, INBOX_QUEUE_MAX, INBOX_QUEUE_TTL_MS, INBOX_QUEUE_NOTICE, DISPATCH_ACK, ANCHOR_REF_LINE } = await import(modUrl('lib/qq-bridge.js'));
+const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, ONENESS_ANCHOR, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, normalizeQuickReply, simplifyForQQ, looksLikeEnglishThinking, detectDecisionReply, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS, DSH_HTTP_TIMEOUT_MS, QUICK_REPLY_MS, QUICK_REPLY_MIN_MS, QUICK_REPLY_MAX_MS, PENDING_REPLY_MAX, PENDING_REPLY_MAX_AGE_MS, PENDING_REPLY_MAX_SENDS, PENDING_REPLY_STALE_LOAD_MS, PENDING_REPLY_FINGERPRINT_WINDOW_MS, PENDING_REPLY_GIVEUP_NOTICE, SIMPLIFY_FALLBACK, INBOX_QUEUE_MAX, INBOX_QUEUE_TTL_MS, INBOX_QUEUE_NOTICE, DISPATCH_ACK, ANCHOR_REF_LINE } = await import(modUrl('lib/qq-bridge.js'));
 const { createChannelsApiHandler } = await import(modUrl('lib/client-api.js'));
 const { maskSecret } = await import(modUrl('lib/store.js'));
+const { decodeHistoryMessages, pickFreshMessages, readReplaySeen, replaySeenPatch, historyUrl, replayId } = await import(modUrl('lib/qq-replay.js'));
 
 /* ── 1. disabled 时不建立连接 ─────────────────────────────────────────────── */
 
@@ -582,6 +583,79 @@ check('快速窗口：旧 seq 不冒充本轮回复（text 空）', staleResult.
 check('快速窗口：等满窗口返回 poll-timeout-empty', staleResult.waitState === 'poll-timeout-empty', `waitState=${staleResult.waitState}`);
 check('快速窗口：超窗返回当前基线 seq（=5）', staleResult.baselineSeq === 5, `baseline=${staleResult.baselineSeq}`);
 rtStale.stop();
+
+// ③b 正文护栏（2026-12-07 主人反馈）：英文思考当正文输出时不发 QQ，能回退就回退，不能回退就不发。
+const enguardRaw = 'User gave a task - referencing dsh-toutiao-finance plugin to learn from';
+const enguardNormal = '我在这个传图坑里已经烧了太多轮，先歇一下，等会儿再试。';
+const enguardRecord = (seq, text) => ({ event: { type: 'assistant/message', seq, data: { message: { content: [{ type: 'text', text }] } } } });
+check('正文护栏：真实英文思考碎片被识别', looksLikeEnglishThinking(enguardRaw) === true, enguardRaw);
+check('正文护栏：三条碎片形状全部识别', looksLikeEnglishThinking('User gave a task - referencing dsh-toutiao') === true ? (looksLikeEnglishThinking('ao-finance plugin to learn from') === true ? looksLikeEnglishThinking('ng the image publishing. This is clearly') === true : false) : false, '三条碎片');
+check('正文护栏：正常中文回复不拦', looksLikeEnglishThinking(enguardNormal) === false, enguardNormal);
+check('正文护栏：带英文词的正常短句不拦', looksLikeEnglishThinking('OK，今晚我发给你') === false, 'OK，今晚我发给你');
+check('正文护栏：带链接的正常英文不拦', looksLikeEnglishThinking('Open https://example.com/abc then click the button') === false, '带链接');
+const enguardLogs = [];
+const rtGuard = createQqBridgeRuntime({
+  log: (m) => enguardLogs.push(String(m)),
+  readWaitValueImpl: async () => ({ running: false, reason: 'idle', output: { records: [enguardRecord(781, enguardRaw), enguardRecord(779, enguardNormal), staleRecord] } }),
+  pollStepMs: 1,
+});
+const guardFallback = await rtGuard.pollReplyOnce('private:10001', Date.now(), 5000, 700);
+check('正文护栏：快速窗口命中护栏回退到上一条正常回复', guardFallback.text === enguardNormal, `text=${guardFallback.text}`);
+check('正文护栏：回退回复的 seq 是正确的上一条', guardFallback.baselineSeq === 779, `seq=${guardFallback.baselineSeq}`);
+check('正文护栏：命中时日志可见（失败可见）', enguardLogs.some((m) => m.includes('正文护栏拦下英文思考碎片')) === true, enguardLogs.join('｜'));
+rtGuard.stop();
+const rtGuardEmptyLogs = [];
+const rtGuardEmpty = createQqBridgeRuntime({
+  log: (m) => rtGuardEmptyLogs.push(String(m)),
+  readWaitValueImpl: async () => ({ running: false, reason: 'idle', output: { records: [enguardRecord(783, enguardRaw)] } }),
+  pollStepMs: 1,
+});
+const guardEmpty = await rtGuardEmpty.pollReplyOnce('private:10001', Date.now(), 200, 700);
+check('正文护栏：无正常回复可回退时不发英文碎片', guardEmpty.text === '', `text=${guardEmpty.text}`);
+check('正文护栏：无回退时 waitState=guard-empty（不吞消息，本轮不回）', guardEmpty.waitState === 'guard-empty', `waitState=${guardEmpty.waitState}`);
+rtGuardEmpty.stop();
+const enguardSent = [];
+const enguardFetch = async (url, opts) => {
+  try {
+    const body = JSON.parse(String(opts.body === undefined ? '' : opts.body));
+    const segments = Array.isArray(body.message) ? body.message : [];
+    for (const seg of segments) {
+      if (seg.type === 'text') enguardSent.push(String(seg.data.text));
+    }
+  } catch (error) {
+    enguardSent.push('PARSE_ERROR');
+  }
+  return { ok: true, status: 200, json: async () => ({ status: 'ok', retcode: 0 }) };
+};
+const rtGuardDispatch = createQqBridgeRuntime({
+  log: () => {},
+  fetchImpl: enguardFetch,
+  readWaitValueImpl: (() => {
+    let reads = 0;
+    const old = { event: { type: 'assistant/message', seq: 5, data: { message: { content: [{ type: 'text', text: '上一轮旧回复' }] } } } };
+    return async () => {
+      reads += 1;
+      const records = reads === 1 ? [old] : [enguardRecord(785, enguardRaw), old];
+      return { running: false, reason: 'idle', output: { records } };
+    };
+  })(),
+  pollStepMs: 1,
+  readReplyTimeoutMs: () => 200,
+  dshImpl: () => ({
+    callUnary: async (method) => {
+      if (method === 'session/list') throw new Error('冒烟：跳过清单');
+      if (method === 'session/create') return { rpcId: 'x', result: { ok: true, value: { sessionId: 'sess-guard' } } };
+      if (method === 'session/prompt') return { rpcId: 'x', result: { ok: true, value: { accepted: true } } };
+      throw new Error(`冒烟未实现：${method}`);
+    },
+  }),
+});
+rtGuardDispatch.__forceEnabled();
+const guardTurn = await rtGuardDispatch.dispatchTurn({ key: 'private:10001', kind: 'private', targetId: '10001', text: '在吗' });
+check('正文护栏：命中护栏不吞消息（本轮返回 guarded，下一轮照常）', guardTurn.waitState === 'guard-empty' ? guardTurn.guarded === true : false, JSON.stringify(guardTurn));
+check('正文护栏：命中护栏 QQ 一条都没收到', enguardSent.length === 0, `发出=${JSON.stringify(enguardSent)}`);
+rtGuardDispatch.stop();
+writeChannelsJson({ bridgePendingReplies: [] });
 
 // ④ 待补发队列（2026-12-06 清队列修真因）：同 key 一条 / 成功即移除 / 跨 tick 去重 / 陈旧加载丢弃 / 上限。
 const pendingSent = [];
@@ -1431,6 +1505,76 @@ check('忙时队列：本轮结束自动拉下一条（finally 接线）', qqBri
 check('忙时队列：超限丢最旧并记日志', qqBridgeSrc.includes('丢弃最旧的一条（保新不保旧）') === true, '超限策略');
 check('忙时队列：落盘字段 bridgeInboxQueue', qqBridgeSrc.includes('bridgeInboxQueue') === true, 'channels.json 顶层字段');
 check('忙时队列：即时回执文案中文短句', INBOX_QUEUE_NOTICE.includes('记下了') === true, INBOX_QUEUE_NOTICE);
+
+/* ── 13. 重启空窗补捞（2026-12-07）────────────────────────────────────────
+ * 断言：① 启动接线调 scheduleReplay；② 已处理 id 不重复投递；③ 拉取失败有日志+水位不动；
+ *       ④ 空窗消息按序回灌；⑤ 自己的消息不回灌；⑥ 水位落盘字段 bridgeReplaySeen。
+ */
+writeChannelsJson({
+  bridgeReplaySeen: {},
+  bridgeConversations: { 'private:10001': { lastIncomingAt: 0 } },
+});
+{
+  // 静态接线：start() 调 scheduleReplay、tick() 有重试、stop() 清 timer。
+  check('补捞：启动时调用 scheduleReplay（补捞接线）', qqBridgeSrc.includes('scheduleReplay();') === true, 'start 接线');
+  check('补捞：tick 有失败重试', qqBridgeSrc.includes('runReplayOnce().catch') === true, 'retry 接线');
+  check('补捞：stop 清补捞定时器', qqBridgeSrc.includes('clearTimeout(replayTimer)') === true, 'stop 接线');
+  check('补捞：status 透出 replay', qqBridgeSrc.includes('replay: { ...replayLastResult }') === true, 'status 接线');
+  // 纯函数：解码历史。
+  const now = Math.floor(Date.now() / 1000);
+  const history = { retcode: 0, data: { messages: [
+    { time: now - 10, message_id: 9001, user_id: '10001', message: [{ type: 'text', data: { text: '空窗第一条' } }] },
+    { time: now - 5, message_id: 9002, user_id: '10001', message: [{ type: 'text', data: { text: '空窗第二条' } }] },
+    { time: now - 4, message_id: 9003, user_id: '999', message: [{ type: 'text', data: { text: '我自己发的' } }] },
+  ] } };
+  const decoded = decodeHistoryMessages(history, { selfId: '999', maxAgeMs: 3600000 });
+  check('补捞：解码出两条别人的消息', decoded.ok === true ? (decoded.list.length === 2) : false, `count=${decoded.list.length}`);
+  check('补捞：自己的消息不回灌', decoded.list.some((x) => x.id === '9003') === false, decoded.list.map((x) => x.id).join(','));
+  check('补捞：按时间升序', decoded.list[0].id === '9001' ? (decoded.list[1].id === '9002') : false, decoded.list.map((x) => x.id).join(','));
+  // 去重：已见 id 不再投。
+  const picked = pickFreshMessages(decoded.list, ['9001']);
+  check('补捞：已处理 seq 不重复投递', picked.fresh.length === 1 ? (picked.fresh[0].id === '9002') : false, picked.fresh.map((x) => x.id).join(','));
+  check('补捞：去重后水位含新旧 id', picked.seen.includes('9001') === true ? (picked.seen.includes('9002') === true) : false, picked.seen.join(','));
+  // 水位之前的旧消息静默跳过。
+  const picked2 = pickFreshMessages(decoded.list, [], { skipBefore: (now - 6) * 1000 });
+  check('补捞：水位前的旧话不回灌', picked2.fresh.length === 1 ? (picked2.fresh[0].id === '9002') : false, picked2.fresh.map((x) => x.id).join(','));
+  // retcode 非 0：失败不做。
+  const bad = decodeHistoryMessages({ retcode: 1400, data: null }, { selfId: '999' });
+  check('补捞：retcode 非 0 判失败', bad.ok === false, bad.reason);
+  // URL 构造 token 不进 URL。
+  const url = historyUrl('http://127.0.0.1:3000', 'private', '10001', 20);
+  check('补捞：历史 URL 走 get_friend_msg_history', url.includes('/get_friend_msg_history') === true, url);
+  check('补捞：群历史 URL 走 get_group_msg_history', historyUrl('http://127.0.0.1:3000', 'group', '20002', 20).includes('/get_group_msg_history') === true, '群 URL');
+  // 水位读写。
+  writeChannelsJson({ bridgeReplaySeen: { 'private:10001': ['9001', '9002'] } });
+  const seenMap = readReplaySeen(JSON.parse(fs.readFileSync(CHANNELS_FILE_TMP, 'utf8')));
+  check('补捞：水位从 channels.json 读取', seenMap['private:10001'].length === 2, JSON.stringify(seenMap));
+  check('补捞：落盘字段 bridgeReplaySeen', replaySeenPatch(seenMap).bridgeReplaySeen !== undefined, '字段');
+  check('补捞：id 归一化 number→string', replayId(9001) === '9001', replayId(9001));
+  // 运行态：注入 fetch 成功 → 回灌；失败 → 有日志 + 水位不动。
+  writeChannelsJson({ bridgeReplaySeen: {}, bridgeConversations: { 'private:10001': { lastIncomingAt: 0 } } });
+  const replayLogs = [];
+  const rtReplay = createQqBridgeRuntime({ log: (m) => replayLogs.push(String(m)) });
+  rtReplay.__forceEnabled();
+  let fetchCount = 0;
+  const fetchOk = async () => {
+    fetchCount += 1;
+    return { json: async () => history };
+  };
+  const r1 = await rtReplay.runReplayOnce({ fetchImpl: fetchOk, targets: [{ key: 'private:10001', kind: 'private', targetId: '10001' }] });
+  check('补捞：成功回灌两条', r1.ok === true ? (r1.replayed === 2) : false, JSON.stringify(r1));
+  check('补捞：回灌有日志', replayLogs.some((m) => m.includes('空窗消息')) === true, replayLogs.join('｜'));
+  const r2 = await rtReplay.runReplayOnce({ fetchImpl: fetchOk, targets: [{ key: 'private:10001', kind: 'private', targetId: '10001' }] });
+  check('补捞：第二遍零重复投递', r2.replayed === 0, JSON.stringify(r2));
+  const fetchFail = async () => { throw new Error('fetch down'); };
+  const r3 = await rtReplay.runReplayOnce({ fetchImpl: fetchFail, targets: [{ key: 'private:10002', kind: 'private', targetId: '10002' }] });
+  check('补捞：拉取失败有日志', replayLogs.some((m) => m.includes('补捞拉取失败')) === true, replayLogs.join('｜'));
+  check('补捞：拉取失败标记 ok:false（下轮重试）', r3.ok === false, JSON.stringify(r3));
+  const statusReplay = rtReplay.status().replay;
+  check('补捞：status 可见失败状态', statusReplay.ok === false, JSON.stringify(statusReplay));
+  rtReplay.stop();
+  writeChannelsJson({ bridgeReplaySeen: {}, bridgeConversations: {} });
+}
 
 /* ── 收尾 ─────────────────────────────────────────────────────────────────── */
 

@@ -58,6 +58,18 @@ import {
   proactiveDefaults,
 } from './qq-proactive.js';
 import { readVoiceConfig, synthesizeDetail } from './qq-voice.js';
+// 重启空窗补捞（2026-12-07）：桥接断开期间 SnowLuma 推来的消息，启动后从网关历史回灌。
+import {
+  REPLAY_HISTORY_LIMIT,
+  REPLAY_BOOT_DELAY_MS,
+  REPLAY_RETRY_MS,
+  REPLAY_MAX_AGE_MS,
+  readReplaySeen,
+  replaySeenPatch,
+  decodeHistoryMessages,
+  pickFreshMessages,
+  historyUrl,
+} from './qq-replay.js';
 // 2026-12-06 chatfilter 架构：桥接词表判定撤出 QQ 入口，判定移交对话会话模型（标记协议）。
 
 /* ── 常量 ─────────────────────────────────────────────────────────────────── */
@@ -1392,6 +1404,82 @@ function latestAssistantFromRecords(records, baseline) {
 }
 
 /**
+ * 正文护栏：分辨「模型把英文思考当正文输出」的碎片。
+ * 只拦明显的思考独白/半截英文；短句、夹中文、带链接或代码的正常回复不碰。
+ */
+const THINKING_PHRASES = [
+  /\buser gave a task\b/i,
+  /plugin to learn from|plugin to\b/i,
+  /\bthis is clearly\b/i,
+  /\bI need to\b/,
+  /\blet me\b/i,
+  /\breferencing\b[\s\S]{0,80}\bplugin\b/i,
+  /\bthe (?:user|task|image)\b/i,
+  /\b(?:I|we|my|our)\b.{0,40}\b(?:will|shall|must|should|need|have)\b/i,
+];
+const GUARD_URL_RE = /https?:\/\//i;
+const GUARD_CODE_RE = /(?:```|\bconst\s+[A-Za-z_$][\w$]*\s*=|\bfunction\s+[A-Za-z_$][\w$]*\s*\(|\bconsole\.log\s*\(|\bexport\s+(?:default|function|const)\b)/;
+
+export function looksLikeEnglishThinking(raw) {
+  const body = String(raw === undefined ? '' : raw).trim();
+  if (body === '') return false;
+  if (GUARD_URL_RE.test(body) === true) return false;
+  if (GUARD_CODE_RE.test(body) === true) return false;
+  const letters = body.match(/[A-Za-z]/g);
+  const cjk = body.match(/[\u3400-\u9fff]/g);
+  const letterCount = letters === null ? 0 : letters.length;
+  const cjkCount = cjk === null ? 0 : cjk.length;
+  if (letterCount < 20) return false;
+  if (cjkCount > 0 ? cjkCount * 2 >= letterCount : false) return false;
+  const words = body.match(/[A-Za-z][A-Za-z'-]*/g);
+  const wordCount = words === null ? 0 : words.length;
+  if (wordCount < 4) return false;
+  let hits = 0;
+  for (const phrase of THINKING_PHRASES) {
+    if (phrase.test(body) === true) hits += 1;
+  }
+  if (hits >= 2) return true;
+  if (hits >= 1 ? (letterCount >= 24 ? true : (/[,;:]\s*$/.test(body) === true)) : false) return true;
+  const charCount = letterCount + cjkCount;
+  const ratio = charCount === 0 ? 0 : letterCount / charCount;
+  if (ratio > 0.92 ? (wordCount >= 14 ? (/[,;:]$|[A-Za-z]$/.test(body)) : false) : false) return true;
+  return false;
+}
+
+/** 护栏命中后的回退：从 baseline 之后找最新一条不命中护栏的 assistant/message 文本。 */
+function latestNormalAssistantFromRecords(records, baseline) {
+  const list = Array.isArray(records) ? records : [];
+  let bestSeq = -1;
+  let bestText = '';
+  for (const record of list) {
+    if (!isPlainObject(record)) continue;
+    const event = isPlainObject(record.event) ? record.event : null;
+    if (event === null) continue;
+    if (event.type !== 'assistant/message') continue;
+    const seq = Number(event.seq);
+    if (Number.isFinite(seq) === false) continue;
+    if (seq <= baseline) continue;
+    const data = isPlainObject(event.data) ? event.data : {};
+    const message = isPlainObject(data.message) ? data.message : null;
+    const content = message === null ? [] : (Array.isArray(message.content) ? message.content : []);
+    const texts = [];
+    for (const block of content) {
+      if (!isPlainObject(block)) continue;
+      if (block.type !== 'text') continue;
+      if (typeof block.text === 'string') texts.push(block.text);
+    }
+    const text = texts.join('\n').trim();
+    if (text === '') continue;
+    if (looksLikeEnglishThinking(text) === true) continue;
+    if (seq > bestSeq) {
+      bestSeq = seq;
+      bestText = text;
+    }
+  }
+  return { seq: bestSeq, text: bestText, found: bestText !== '' };
+}
+
+/**
  * 创建桥运行时（进程内单例）。宿主在开关为 true 时调 start()；
  * disabled 时绝不建立连接（测试钉死这条）。
  */
@@ -1406,6 +1494,8 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
   }
   /** 拍板收尾语音注入点（冒烟用）；不传 = 复用线上 trySendVoiceReply 同一条语音链路。 */
   const detectVoiceImplFn = typeof detectVoiceImpl === 'function' ? detectVoiceImpl : null;
+  /** 正文护栏命中日志节流（同一轮最多 3 条，避免反复刷屏）。 */
+  let enguardNotes = 0;
   /** 回复等待上限/轮询注入点（2026-12-04，冒烟用；线上不传 = 读 channels.json 配置 + 默认步长）。 */
   const replyTimeoutSource = typeof readReplyTimeoutMs === 'function' ? readReplyTimeoutMs : null;
   const waitValueSource = typeof readWaitValueImpl === 'function' ? readWaitValueImpl : null;
@@ -2037,6 +2127,15 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
         // seq 过滤路径：只认本轮 prompt 之后产生的 assistant/message，别的轮次旧回复绝不重发。
         const hit = latestAssistantFromRecords(recordsOf(value), baselineSeqOverride);
         if (hit.found !== true) continue;
+        if (looksLikeEnglishThinking(hit.text) === true) {
+          if (enguardNotes < 3) {
+            enguardNotes += 1;
+            note(`[QQ桥] 正文护栏拦下英文思考碎片（seq ${hit.seq}），回退找上一条正常回复`);
+          }
+          const fallback = latestNormalAssistantFromRecords(recordsOf(value), baselineSeqOverride);
+          if (fallback.found !== true) return { text: '', waitState: 'guard-empty', baselineSeq: hit.seq };
+          return { text: fallback.text, waitState: 'idle', baselineSeq: fallback.seq };
+        }
         return { text: hit.text, waitState: 'idle', baselineSeq: hit.seq };
       }
       if (observedRunning !== true) {
@@ -2601,6 +2700,23 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
           kept.push(item);
           continue;
         }
+        if (looksLikeEnglishThinking(hit.text) === true) {
+          const fallback = latestNormalAssistantFromRecords(recordsOf(value), baseline);
+          if (fallback.found !== true) {
+            if (enguardNotes < 3) {
+              enguardNotes += 1;
+              note(`[QQ桥] ${key} 待补发正文护栏拦下英文思考碎片（seq ${hit.seq}），没有正常回复可回退，本轮不发`);
+            }
+            kept.push(item);
+            continue;
+          }
+          if (enguardNotes < 3) {
+            enguardNotes += 1;
+            note(`[QQ桥] ${key} 待补发正文护栏拦下英文思考碎片（seq ${hit.seq}），回退到正常回复（seq ${fallback.seq}）`);
+          }
+          hit.text = fallback.text;
+          hit.seq = fallback.seq;
+        }
         // ⑤ 跨 tick 内容去重：5 分钟内相似内容只发一次，连 pending 一起移除（这条已送达）。
         if (isRecentPendingDuplicate(key, hit.text, now) === true) {
           note(`[QQ桥] ${key} 待补发内容近 5 分钟已发过（seq ${hit.seq}），移除 pending 不重发`);
@@ -2873,6 +2989,10 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
         return { waitState: reply.waitState };
       }
       if (reply.text === '') {
+        if (reply.waitState === 'guard-empty') {
+          note(`[QQ桥] ${key} 命中正文护栏但没有可回退的正常回复，本轮不发给 QQ；主人消息已记入会话，下一轮照常处理`);
+          return { waitState: reply.waitState, guarded: true };
+        }
         const quickTimedOut = reply.waitState === 'poll-timeout-running' ? true : (reply.waitState === 'poll-timeout-empty' ? true : false);
         if (quickTimedOut === true) {
           const enqueued = await enqueuePendingReply({ key, kind, targetId, sessionId, baselineSeq: reply.baselineSeq });
@@ -2976,6 +3096,14 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
   /** 500ms 轮询入口：滚动窗口（距最后一条静默满 mergeWindowMs）与硬上限判定都在队列里。 */
   function tick() {
     const flushed = mergeQueue.tick();
+    // 补捞重试（2026-12-07）：上次拉取失败时每 15 秒再试一次，直到成功；成功一次即停。
+    if (replayLastResult.ok === false) {
+      if (Date.now() - replayLastResult.at >= REPLAY_RETRY_MS) {
+        void runReplayOnce().catch((error) => {
+          note('[QQ桥] 补捞重试异常（忽略）：' + shortError(error).slice(0, 120));
+        });
+      }
+    }
     // 2026-12-05 追加需求：排队里的消息等会话真空闲再送，每轮 tick（500ms）试一次。
     // 一次只送每个 key 的一条（drainInboxQueue 内部保证），处理完 finally 再拉下一条。
     ensureInboxLoaded();
@@ -3029,11 +3157,207 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
     return runProactiveTick({ force: true });
   }
 
+  /* ── 重启空窗补捞（2026-12-07）──────────────────────────────────────────
+   * 桥随 DSH 重启那几秒，SnowLuma 照收消息、照落盘，但 WS 推来时没人消费 → 丢。
+   * 启动时延迟一小会儿，按会话拉网关历史，用 message_id 去重后回灌 handleIncoming。
+   * WS 与补捞共用同一份已见集合：每条 WS 消息也记 id，避免「先 WS 后补捞」重复。
+   * 失败只记日志、水位不动，下轮 tick 重试，绝不静默吞。
+   */
+  let replaySeen = null;
+  let replayRunning = false;
+  let replayLastResult = { ok: true, at: 0, reason: '', replayed: 0, targets: 0 };
+  let replayTimer = null;
+
+  function loadReplaySeen() {
+    if (replaySeen !== null) return replaySeen;
+    try {
+      replaySeen = readReplaySeen(readChannels());
+    } catch (error) {
+      note('[QQ桥] 补捞水位读取失败（按空水位起步）：' + shortError(error).slice(0, 120));
+      replaySeen = {};
+    }
+    return replaySeen;
+  }
+
+  /** 记一条已见 message_id（WS 与补捞都走这里）；in-memory 必记，落盘失败只记日志。 */
+  function markSeen(key, id) {
+    let midValue = id;
+    if (midValue === undefined) midValue = '';
+    if (midValue === null) midValue = '';
+    const mid = String(midValue).trim();
+    if (mid === '') return false;
+    const map = loadReplaySeen();
+    if (typeof map[key] !== 'object') map[key] = [];
+    if (map[key] === null) map[key] = [];
+    if (map[key].indexOf(mid) >= 0) return false;
+    map[key].push(mid);
+    while (map[key].length > 200) map[key].shift();
+    try {
+      writeChannels({ ...readChannels(), ...replaySeenPatch(map) });
+    } catch (error) {
+      note('[QQ桥] 补捞水位写盘失败（内存已记）：' + shortError(error).slice(0, 120));
+    }
+    return true;
+  }
+
+  /** 补捞目标：主人私聊 + 白名单里的私聊/群。 */
+  function replayTargets() {
+    const cfg = readBridgeConfig();
+    const out = [];
+    const taken = new Set();
+    const owner = String(cfg.owner === undefined ? '' : cfg.owner).trim();
+    if (owner !== '') {
+      const key = 'private:' + owner;
+      if (taken.has(key) === false) {
+        out.push({ key, kind: 'private', targetId: owner });
+        taken.add(key);
+      }
+    }
+    for (const entry of normalizeWhitelist(cfg.whitelist)) {
+      const pos = entry.indexOf(':');
+      if (pos < 0) continue;
+      const kind = entry.slice(0, pos);
+      const targetId = entry.slice(pos + 1).trim();
+      if (targetId === '') continue;
+      if (kind !== 'private') {
+        if (kind !== 'group') continue;
+      }
+      if (taken.has(entry) === true) continue;
+      out.push({ key: entry, kind, targetId });
+      taken.add(entry);
+    }
+    return out;
+  }
+
+  /** 把历史条目还原成 OneBot message 事件，交给 handleIncoming 走原有白名单/合并/派发链。 */
+  function replayEventOf(item, target) {
+    const raw = isPlainObject(item.raw) === true ? item.raw : {};
+    const message = Array.isArray(raw.message) === true ? raw.message : [];
+    const event = {
+      post_type: 'message',
+      message_type: target.kind,
+      sub_type: target.kind === 'private' ? 'friend' : 'normal',
+      self_id: String(raw.self_id === undefined ? '' : raw.self_id),
+      message_id: item.id,
+      message,
+    };
+    if (target.kind === 'private') {
+      event.user_id = target.targetId;
+    } else {
+      event.group_id = target.targetId;
+      event.sender = { user_id: item.uid };
+    }
+    return event;
+  }
+
+  /**
+   * 跑一轮补捞。返回 { ok, replayed, targets, reason }。
+   * 失败（网关不可达 / retcode 非 0）不动水位，留待下一轮 tick 重试。
+   */
+  async function runReplayOnce(opts = {}) {
+    if (replayRunning === true) return { ok: false, replayed: 0, targets: 0, reason: '上一轮还在跑' };
+    const o = isPlainObject(opts) === true ? opts : {};
+    const fetcher = typeof o.fetchImpl === 'function' ? o.fetchImpl : (voiceFetchImpl === null ? globalThis.fetch : voiceFetchImpl);
+    const cfg = readBridgeConfig();
+    const token = String(cfg.accessToken === undefined ? '' : cfg.accessToken).trim();
+    const targets = Array.isArray(o.targets) === true ? o.targets : replayTargets();
+    replayRunning = true;
+    let replayed = 0;
+    let lastReason = '';
+    try {
+      for (const target of targets) {
+        const url = historyUrl(cfg.httpUrl, target.kind, target.targetId, REPLAY_HISTORY_LIMIT);
+        const headers = { accept: 'application/json' };
+        if (token !== '') headers.authorization = 'Bearer ' + token;
+        let payload = null;
+        try {
+          const res = await fetcher(url, { method: 'GET', headers, signal: AbortSignal.timeout(8000) });
+          payload = await res.json();
+        } catch (error) {
+          lastReason = shortError(error).slice(0, 120);
+          note('[QQ桥] 补捞拉取失败（' + target.key + '，下轮重试）：' + lastReason);
+          continue;
+        }
+        // 私聊历史只回灌对方（targetId）发的；群聊历史按 self_id 过滤掉机器人自己。
+        const decodeOpts = {
+          selfId: cfg.owner,
+          onlyFrom: target.kind === 'private' ? target.targetId : '',
+          maxAgeMs: REPLAY_MAX_AGE_MS,
+        };
+        const decoded = decodeHistoryMessages(payload, decodeOpts);
+        if (decoded.ok === false) {
+          lastReason = decoded.reason;
+          note('[QQ桥] 补捞响应异常（' + target.key + '，下轮重试）：' + decoded.reason);
+          continue;
+        }
+        const map = loadReplaySeen();
+        const current = Array.isArray(map[target.key]) === true ? map[target.key] : [];
+        // 已有水位：bridgeConversations.lastIncomingAt 是上一次真正消费过消息的时间。
+        // 它之前的消息都处理过，静默记为已见、不回灌；空窗消息（晚于它）才补。
+        let skipBefore = 0;
+        try {
+          const conv = readChannels().bridgeConversations;
+          if (isPlainObject(conv) === true) {
+            const st = conv[target.key];
+            if (isPlainObject(st) === true) skipBefore = Number(st.lastIncomingAt);
+          }
+        } catch (error) {
+          skipBefore = 0;
+        }
+        const picked = pickFreshMessages(decoded.list, current, { skipBefore });
+        if (picked.fresh.length === 0) {
+          // 水位已推进：把静默记为已见的 id 落盘，下次重启不再当新话。
+          map[target.key] = picked.seen;
+          try { writeChannels({ ...readChannels(), ...replaySeenPatch(map) }); } catch (error) { /* 内存已记 */ }
+          continue;
+        }
+        note('[QQ桥] 补捞 ' + target.key + ' 空窗消息 ' + picked.fresh.length + ' 条，按序回灌');
+        for (const item of picked.fresh) {
+          try {
+            handleIncoming(replayEventOf(item, target));
+            markSeen(target.key, item.id);
+            replayed += 1;
+          } catch (error) {
+            note('[QQ桥] 补捞回灌单条失败（' + target.key + '）：' + shortError(error).slice(0, 120));
+          }
+        }
+      }
+      const ok = lastReason === '';
+      replayLastResult = { ok, at: Date.now(), reason: lastReason, replayed, targets: targets.length };
+      if (replayed > 0) note('[QQ桥] 补捞完成，共回灌 ' + replayed + ' 条');
+      return { ok, replayed, targets: targets.length, reason: lastReason };
+    } finally {
+      replayRunning = false;
+    }
+  }
+
+  /** 启动后延迟一次补捞；等 WS 先连上，且不去抢启动瞬间的正常轮次。 */
+  function scheduleReplay() {
+    if (replayTimer !== null) return;
+    replayTimer = setTimeout(() => {
+      replayTimer = null;
+      void runReplayOnce().catch((error) => {
+        note('[QQ桥] 补捞异常（忽略，下轮重试）：' + shortError(error).slice(0, 160));
+      });
+    }, REPLAY_BOOT_DELAY_MS);
+    if (typeof replayTimer.unref === 'function') replayTimer.unref();
+  }
+
   /** OneBot 事件入口：只认 private/group 的 message 事件，其余忽略。 */
   function handleIncoming(event) {
     if (!isPlainObject(event)) return false;
     if (event.post_type !== 'message') return false;
     const kind = event.message_type === 'private' ? 'private' : (event.message_type === 'group' ? 'group' : '');
+    // 补捞去重：WS 消息也记 id，和回灌共用一份水位，避免「先 WS 后补捞」重复投。
+    if (kind !== '') {
+      const incomingId = String(event.message_id === undefined ? '' : (event.message_id === null ? '' : event.message_id)).trim();
+      if (incomingId !== '') {
+        const inboundKey = deriveKey(kind, kind === 'private'
+          ? String(event.user_id === undefined ? '' : event.user_id)
+          : String(event.group_id === undefined ? '' : event.group_id));
+        markSeen(inboundKey, incomingId);
+      }
+    }
     if (kind === '') return false;
     // 自己发的消息不处理（字符串比较，网关可能 number/string 混用）。
     const selfId = String(event.self_id === undefined ? '' : event.self_id);
@@ -3187,6 +3511,8 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
     void probeDispatchRule();
     // 忙时收件队列（2026-12-05 追加需求）：启动即恢复落盘队列，接着处理上次没轮到的消息。
     ensureInboxLoaded();
+    // 重启空窗补捞（2026-12-07）：延迟拉网关历史，补上桥断开期间丢的消息。
+    scheduleReplay();
     note('[QQ桥] bridge-lite 已启动（精简版：白名单 + at 唤醒 + 记忆/情绪联动）');
     note(`[QQ桥] 忙时收件队列上限 ${INBOX_QUEUE_MAX} 条/会话（超限丢最旧），重启后自动恢复并接着处理`);
     note(`[QQ桥] 快速回复窗口 ${readBridgeConfig().quickReplyMs}ms；超窗登记待补发，后台每 ${Math.round(PENDING_REPLY_TICK_MS / 1000)} 秒查一次，做完简化发 QQ`);
@@ -3213,6 +3539,10 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
     if (pendingTimerRef.timer !== null) {
       clearInterval(pendingTimerRef.timer);
       pendingTimerRef.timer = null;
+    }
+    if (replayTimer !== null) {
+      clearTimeout(replayTimer);
+      replayTimer = null;
     }
     if (bot.client) {
       try { bot.client.close(1000, 'bridge-stop'); } catch { /* 忽略 */ }
@@ -3382,6 +3712,8 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
         busyBacklogCount: busyBacklogCountOf(),
         inboxQueueLength: inboxQueueLengthOf(),
         pendingReplies: readPendingReplies().length,
+        // 重启空窗补捞状态：排障「启动后有没有补到消息」直接看这里。
+        replay: { ...replayLastResult },
         proactive: proactive.status(),
         voiceReply: {
           enabled: readBridgeConfig().voiceReplyEnabled === true,
@@ -3420,6 +3752,26 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
       inboxNoticed.clear();
       draining.clear();
       return ensureInboxLoaded().length;
+    },
+    /* ── 重启空窗补捞（2026-12-07）：冒烟直接驱动，线上走 start() 的 scheduleReplay ── */
+    /** 跑一轮补捞（可注入 fetchImpl / targets / skipBefore 断言）。 */
+    runReplayOnce,
+    /** 补捞接线参数（冒烟断言启动接线、重试节奏用；静态接线另由冒烟读源码断言）。 */
+    replayHooks: () => ({
+      bootDelayMs: REPLAY_BOOT_DELAY_MS,
+      retryMs: REPLAY_RETRY_MS,
+    }),
+    /** 已见水位快照（只读）。 */
+    replaySeenSnapshot: () => {
+      const map = loadReplaySeen();
+      const out = {};
+      for (const key of Object.keys(map)) out[key] = map[key].slice();
+      return out;
+    },
+    /** 重置补捞内存水位（冒烟模拟重启；不清盘）。 */
+    reloadReplayFromDisk: () => {
+      replaySeen = null;
+      return loadReplaySeen();
     },
   };
 }
@@ -3488,6 +3840,7 @@ export default {
   VOICE_PAD_MS_DEFAULT,
   VOICE_PAD_MS_MAX,
   simplifyForQQ,
+  looksLikeEnglishThinking,
   detectDecisionReply,
   createMergeQueue,
   migrateAccessTokenIfMissing,
