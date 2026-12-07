@@ -120,7 +120,7 @@ fs.writeFileSync(SURF_CONFIG_TMP, `${JSON.stringify({
 /* ── 动态 import（env 已定型）────────────────────────────────────────────── */
 
 const modUrl = (rel) => pathToFileURL(path.join(PLUGIN_ROOT, rel)).href;
-const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, ONENESS_ANCHOR, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, normalizeQuickReply, simplifyForQQ, detectDecisionReply, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS, DSH_HTTP_TIMEOUT_MS, QUICK_REPLY_MS, QUICK_REPLY_MIN_MS, QUICK_REPLY_MAX_MS, PENDING_REPLY_MAX, PENDING_REPLY_MAX_AGE_MS, PENDING_REPLY_MAX_SENDS, PENDING_REPLY_STALE_LOAD_MS, PENDING_REPLY_FINGERPRINT_WINDOW_MS, PENDING_REPLY_GIVEUP_NOTICE, SIMPLIFY_FALLBACK, INBOX_QUEUE_MAX, INBOX_QUEUE_TTL_MS, INBOX_QUEUE_NOTICE, DISPATCH_ACK } = await import(modUrl('lib/qq-bridge.js'));
+const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, ONENESS_ANCHOR, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, normalizeQuickReply, simplifyForQQ, detectDecisionReply, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS, DSH_HTTP_TIMEOUT_MS, QUICK_REPLY_MS, QUICK_REPLY_MIN_MS, QUICK_REPLY_MAX_MS, PENDING_REPLY_MAX, PENDING_REPLY_MAX_AGE_MS, PENDING_REPLY_MAX_SENDS, PENDING_REPLY_STALE_LOAD_MS, PENDING_REPLY_FINGERPRINT_WINDOW_MS, PENDING_REPLY_GIVEUP_NOTICE, SIMPLIFY_FALLBACK, INBOX_QUEUE_MAX, INBOX_QUEUE_TTL_MS, INBOX_QUEUE_NOTICE, DISPATCH_ACK, ANCHOR_REF_LINE } = await import(modUrl('lib/qq-bridge.js'));
 const { createChannelsApiHandler } = await import(modUrl('lib/client-api.js'));
 const { maskSecret } = await import(modUrl('lib/store.js'));
 
@@ -937,6 +937,46 @@ check('chatfilter：主回复出口先过标记解析', qqBridgeSrc.includes('co
 check('chatfilter：标记原文绝不发 QQ（出口只回 DISPATCH_ACK / 兜底句）', qqBridgeSrc.includes('DISPATCH_DEGRADE_NOTICE)') === true, '防循环');
 check('chatfilter：静态——词表闸行段已移除', qqBridgeSrc.includes("const verdict = judgeDispatch(incoming);") === false, 'judgeDispatch 调用已删');
 
+/* ── nowline 回归（2026-12-07 主人反馈：模型以为还是周日）──
+ * composePrompt 昨天撤词表时漏传 nowLine，聊天 prompt 里没有【现在】行，
+ * 模型不知道今天几号周几。修后：每轮 buildNowLine 现算 + 挂进 prompt。
+ */
+
+const { buildNowLine } = await import(modUrl('lib/qq-bridge.js'));
+check('nowline：composePrompt 挂【现在】行（nowLine 接线）', qqBridgeSrc.includes('nowLine: buildNowLine(nowState)') === true, 'nowLine 接线');
+check('nowline：turnStateOf 状态读取助手存在', qqBridgeSrc.includes('function turnStateOf(key) {') === true, 'readChannels 现读');
+
+function withFakeDate(ts, fn) {
+  const Real = globalThis.Date;
+  class FakeDate extends Real {
+    constructor(...args) {
+      if (args.length === 0) {
+        super(ts);
+        return;
+      }
+      super(...args);
+    }
+    static now() {
+      return ts;
+    }
+  }
+  globalThis.Date = FakeDate;
+  try {
+    return fn();
+  } finally {
+    globalThis.Date = Real;
+  }
+}
+
+const nlMon = withFakeDate(new Date('2026-12-07T09:41:00').getTime(), () => buildNowLine({}));
+const nlSun = withFakeDate(new Date('2026-12-06T23:59:00').getTime(), () => buildNowLine({}));
+const nlSat = withFakeDate(new Date('2026-12-12T08:00:00').getTime(), () => buildNowLine({}));
+check('nowline：产物以【现在】开头且带星期', nlMon.startsWith('【现在】') === true ? nlMon.includes(' 周') === true : false, nlMon.split('\n')[0]);
+check('nowline：周一映射（getDay 1=一）', nlMon.includes('2026年12月7日 周一 09:41') === true, nlMon.split('\n')[0]);
+check('nowline：周日映射（getDay 0=日）', nlSun.includes('2026年12月6日 周日 23:59') === true, nlSun.split('\n')[0]);
+check('nowline：周六映射（getDay 6=六）', nlSat.includes('2026年12月12日 周六 08:00') === true, nlSat.split('\n')[0]);
+check('nowline：时间不缓存（不同注入时刻产物不同）', nlMon !== nlSun ? (nlSun !== nlSat ? true : false) : false, '每次调用现算');
+
 /* ── 派发即回话（2026-12-06 主人铁律重写）：派了只回「在弄了」，本轮不投本体 ──
  *   ① 明确工作指令 → 派发 + 只回一句短确认（在弄了），聊天会话本轮不投递；
  *   ② 派发后不登记待补发（结果由派发回报链路直发 QQ）；
@@ -1156,7 +1196,7 @@ function makeTextCapture(sink) {
   check('派发即回话：抱怨提问仍有聊天回复', sent.length >= 1 ? sent[0].includes('没丢啦') : false, JSON.stringify(sent));
   check('派发即回话：提问不误报已派发', askTurn.dispatched === false, `dispatched=${askTurn.dispatched}`);
   const chatPrompt = chatPrompts.length >= 1 ? chatPrompts[0] : '';
-  check('真实聊天路径：注入一体人格锚定', chatPrompt.includes(ONENESS_ANCHOR) === true, `prompt 长度=${chatPrompt.length}`);
+  check('真实聊天路径：一体锚定走关键层引用（正文不整段贴）', chatPrompt.includes(ANCHOR_REF_LINE) === true && chatPrompt.includes(ONENESS_ANCHOR) === false, `prompt 长度=${chatPrompt.length}`);
   // chatfilter（2026-12-06）：筛选行挂在 personaLine 段，其中含标记示例词 dispatch，
   // 那是协议必须的词，不会让模型自称小工。内部机制词断言只查「一体锚定话术」那一段。
   const anchorPart = chatPrompt.split(CONTEXT_SEPARATOR)[1] === undefined ? '' : chatPrompt.split(CONTEXT_SEPARATOR)[1];

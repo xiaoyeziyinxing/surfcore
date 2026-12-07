@@ -917,6 +917,15 @@ export function buildNowLine(state) {
 export const ONENESS_ANCHOR = '你就是完整的紫轩，整个 DSH 都是你自己；做事只说我在弄，别把自己说成别的谁，也别提怎么安排的，只说结果。';
 
 /**
+ * 锚定的关键记忆引用行（2026-12-07 主人拍板）：
+ * 锚定正文不再每轮整段贴进 prompt（截图实测会被模型整段复读出来），
+ * 而是写进 memory-v2 关键层固定键 persona:anchor（bootstrap 的 ensurePersonaKeysOnce
+ * 负责写入一次），聊天 prompt 只留一句「用时读取调用」的指引。
+ * ONENESS_ANCHOR 保留为 buildPrompt 的默认锚定与关键层正文来源。
+ */
+export const ANCHOR_REF_LINE = '身份与做事口径查关键记忆 persona:anchor（v2_key_get），按它对齐；取不到按平时回。';
+
+/**
  * prompt 组装：原话在最前（DSH 会话标题取首轮 prompt 开头），上下文全部挂在
  * CONTEXT_SEPARATOR 之后。顺序：原话 → 空行 → 分隔标记 → 一体锚定 → 【现在】→ 记忆 → 人设。
  */
@@ -1743,13 +1752,32 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
   }
 
   /**
-   * prompt = 原话 + 一体人格锚定（2026-12-06 主人铁律）。
-   * 只多挂一句锚定，不塞上下文/记忆/人设（那些仍由 agent 用 v2 工具按需读），
+   * composePrompt 用的时间行状态：只取 lastIncomingAt / lastReplyAt（buildNowLine 只读这两个）。
+   * 读不到（配置读失败/首次对话）给空对象——buildNowLine 自己 new Date()，时间仍准。
+   * 每轮现算，绝不模块加载时缓存一次（2026-12-07 主人反馈：模型以为还是周日）。
+   */
+  function turnStateOf(key) {
+    try {
+      const current = readChannels();
+      const conversations = isPlainObject(current.bridgeConversations) ? current.bridgeConversations : {};
+      const conv = isPlainObject(conversations[key]) ? conversations[key] : {};
+      return { lastIncomingAt: numOr0(conv.lastIncomingAt), lastReplyAt: numOr0(conv.lastReplyAt) };
+    } catch (error) {
+      note(`[QQ桥] 时间行状态读取失败（${key}），只用当前时间：${shortError(error).slice(0, 120)}`);
+      return {};
+    }
+  }
+
+  /**
+   * prompt = 原话 + 【现在】时间行（2026-12-07 补回：composePrompt 漏传 nowLine 导致
+   * 模型不知道今天几号周几）+ 一体人格锚定引用 + 筛选行。
+   * 只挂这几行，不塞上下文/记忆/人设（那些仍由 agent 用 v2 工具按需读），
    * 免得 DSH 把大段系统上下文当成主人发言记进记忆。
    * textToLine 归一：数组按行拼、undefined 给空串，绝不让非字符串漏进 session/prompt。
    */
   function composePrompt(key, text) {
-    return buildPrompt(textToLine(text), { anchorLine: ONENESS_ANCHOR, personaLine: DISPATCH_MARKER_INSTRUCTION });
+    const nowState = turnStateOf(key);
+    return buildPrompt(textToLine(text), { nowLine: buildNowLine(nowState), anchorLine: ANCHOR_REF_LINE, personaLine: DISPATCH_MARKER_INSTRUCTION });
   }
 
   /** 轮询一轮（session/wait 1 秒；老宿主回落 session/state）。 */
@@ -2548,9 +2576,9 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
 
   /**
    * 生成一句主动开口的话：
-   *   1. 用最近话题（lastText）做记忆召回；记忆不可用就空串降级（不报错）；
-   *   2. 组装带「这是你自己想开口」标注的内部 prompt；
-   *   3. session/prompt（mode:queue）→ pollReply 取回复。
+   *   1. 组装带「这是你自己想开口」标注的内部短 prompt（2026-12-07 主人拍板：
+   *      记忆不再注入 prompt——原文太长且都能查到，模型自己按需查 V2 记忆库）；
+   *   2. session/prompt（mode:queue）→ pollReply 取回复。
    * 任何一步失败都返回空串（上层据此「不发送、不计额度」）。
    */
   async function generateProactive({ key, conv, config, idleMs }) {
@@ -2558,17 +2586,8 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
     // （含抛错）都在 finally 释放——宁可下次再生成，也不能把会话锁死。
     proactiveInFlight.add(key);
     try {
-      let memoryContext = '';
-      try {
-        const seed = isPlainObject(conv) ? String(conv.lastText === undefined ? '' : conv.lastText) : '';
-        const recalled = await memoryLink.buildContext({ text: seed, key });
-        if (typeof recalled === 'string') memoryContext = recalled;
-      } catch (error) {
-        note(`[主动开口] ${key} 记忆召回失败（降级为空）：${shortError(error).slice(0, 120)}`);
-        memoryContext = '';
-      }
       const hours = numOr0(idleMs) / 3600e3;
-      const prompt = buildProactivePrompt({ idleHours: hours, memoryContext });
+      const prompt = buildProactivePrompt({ idleHours: hours });
       const { sessionId } = await ensureSessionForKey(key);
       const sentAt = Date.now();
       const api = await ensureDsh();
@@ -3363,6 +3382,7 @@ export default {
   shouldRespond,
   buildPrompt,
   ONENESS_ANCHOR,
+  ANCHOR_REF_LINE,
   parseDispatchMarker,
   DISPATCH_MARKER_INSTRUCTION,
   DISPATCH_DEGRADE_NOTICE,

@@ -223,42 +223,37 @@ check('条件：force 忽略 enabled / 时间 / 冷却 / 静音 / 上限', vForc
 
 const morning = new Date(2026, 11, 6, 8, 0, 0);
 const night = new Date(2026, 11, 6, 23, 0, 0);
-const p1 = buildProactivePrompt({ idleHours: 6, memoryContext: '', now: morning });
+const p1 = buildProactivePrompt({ idleHours: 6, now: morning });
 check('prompt：写明「这是你自己想主动找他，不是他发的消息」', ['不是他发的消息', '自己想主动找他'].every((s) => p1.includes(s)), '含关键标注');
 check('prompt：写明「系统提示」', p1.includes('系统提示'), '含系统提示');
 check('prompt：要求别提提示本身', p1.includes('别提这条提示本身'), '含约束');
 check('prompt：保留「自己去 V2 记忆库查」引导句', p1.includes('V2 记忆库'), '按需取，不被动塞满');
-check('prompt：没有记忆时不留「旧记忆参考：」空段', p1.indexOf('旧记忆参考') < 0, '无空记忆段');
-check('prompt：骨架 ≤200 字（不含记忆）', p1.length <= 200, `长度=${p1.length}`);
+check('prompt：全文 ≤160 字（骨架即全文，无记忆段）', p1.length <= 160, `长度=${p1.length}`);
 
 // 2026-12-06 早上误发「快放下手机、真的晚安」回归：必须带当前时间 + 按时间说话。
 check('时间线：早上 8 点写明「现在是上午 08:00」', proactiveTimeLine(morning).includes('上午 08:00'), proactiveTimeLine(morning));
 check('时间线：早上骨架含「按现在这个时间说话」指令', p1.includes('按现在这个时间说话'), '有时段指令');
 check('时间线：早上含「别提睡觉、晚安、放下手机」引导', ['睡觉', '晚安', '放下手机'].every((s) => p1.includes(s)), '早上不提睡觉');
 check('时间线：早上骨架不含「早点休息」（那是夜里的话）', p1.includes('早点休息') === false, '早上不劝睡');
-const pNight = buildProactivePrompt({ idleHours: 6, memoryContext: '', now: night });
+const pNight = buildProactivePrompt({ idleHours: 6, now: night });
 check('时间线：晚上 23 点写明「现在是深夜 23:00」', proactiveTimeLine(night).includes('深夜 23:00'), proactiveTimeLine(night));
 check('时间线：夜里允许提醒休息（含「早点休息」）', pNight.includes('早点休息'), '夜里才劝休息');
-check('时间线：夜里骨架仍 ≤200 字', pNight.length <= 200, `长度=${pNight.length}`);
+check('时间线：夜里骨架仍 ≤160 字', pNight.length <= 160, `长度=${pNight.length}`);
 check('时间线：不传 now 也照常生成（默认本地当前时间）', buildProactivePrompt({ idleHours: 6 }).includes('【现在】现在是'), '默认不崩');
 
-const p2 = buildProactivePrompt({ idleHours: 12, memoryContext: '相关记忆：他昨天在背单词', now: morning });
-check('prompt：有记忆时带压缩后的「旧记忆参考：」', ['旧记忆参考：', '背单词'].every((s) => p2.includes(s)), '含记忆召回');
-check('prompt：记忆前标注「旧记忆，不代表他现在的状态」', ['旧记忆', '不代表他现在的状态', '别照着旧话头说'].every((s) => p2.includes(s)), '旧记忆不冒充当下');
-check('prompt：带记忆时仍 ≤200 字', p2.length <= 200, `长度=${p2.length}`);
-
-// 复刻事故：昨晚「好啦好啦这就去睡」被当现在 → 必须标旧、且早上不提睡觉/晚安。
+// 2026-12-07 主人拍板：记忆段整个不贴——传了 memoryContext 也必须原样忽略。
 const sleepMemory = '相关记忆：好啦好啦，这就去睡 [图片]';
-const pSleep = buildProactivePrompt({ idleHours: 12, memoryContext: sleepMemory, now: morning });
-check('回归：旧记忆「去睡」被明确标为旧记忆', ['旧记忆参考：', '这就去睡', '不代表他现在的状态'].every((s) => pSleep.includes(s)), '旧话头已标注');
-check('回归：早上带「去睡」旧记忆时仍有「别提睡觉/晚安」引导', ['睡觉', '晚安'].every((s) => pSleep.includes(s)), '早上的引导不丢');
-
 const longMemory = '相关记忆：' + '背单词背到第 300 个，背完就去睡觉了。'.repeat(60);
+const p2 = buildProactivePrompt({ idleHours: 12, memoryContext: '相关记忆：他昨天在背单词', now: morning });
+check('prompt：传了记忆也不注入「旧记忆参考：」段', p2.indexOf('旧记忆参考') < 0, '记忆段已移除');
+check('prompt：记忆原文不进 prompt', p2.includes('背单词') === false, '正文零注入');
+check('prompt：带不带记忆，prompt 逐字节一致', p2 === p1, 'memoryContext 参数已失效');
+const pSleep = buildProactivePrompt({ idleHours: 12, memoryContext: sleepMemory, now: morning });
+check('回归：旧记忆「去睡」不进 prompt（不再被当成现在）', pSleep.includes('这就去睡') === false, '旧话头不贴');
 const p3 = buildProactivePrompt({ idleHours: 12, memoryContext: longMemory, now: morning });
-check('prompt：长记忆片段被截到 ≤200 字（绝不整段贴 V2 原文）', compactMemoryForPrompt(longMemory).length <= 200, `片段=${compactMemoryForPrompt(longMemory).length}，原记忆=${longMemory.length}`);
-check('prompt：长记忆新增块仍受界（骨架 + 标注 + ≤200 片段，不回退）', (p3.length - p1.length) <= 280, `整条=${p3.length}，新增=${p3.length - p1.length}`);
-check('prompt：长记忆仍带「…」截断标记', p3.includes('…'), '有截断');
-check('prompt：长记忆场景下仍保留关键标注与 V2 引导', ['不是他发的消息', 'V2 记忆库'].every((s) => p3.includes(s)), '身份标注不丢');
+check('prompt：超长记忆也零注入（长度不变）', p3.length === p1.length, `整条=${p3.length}`);
+check('prompt：记忆数据一律模型自查（V2 指引仍在）', p3.includes('V2 记忆库'), '按需取不塞满');
+check('prompt：compactMemoryForPrompt 保留（聊天联想仍用）', compactMemoryForPrompt(longMemory).length <= 200 && compactMemoryForPrompt(longMemory).includes('…'), `片段=${compactMemoryForPrompt(longMemory).length}`);
 
 /* ── 8. key 解析 ─────────────────────────────────────────────────────────── */
 
@@ -538,8 +533,16 @@ check('qq-bridge.js：引入了主动开口模块', bridgeSrc.includes("from './
 check('qq-bridge.js：start() 挂 proactive 定时器', bridgeSrc.includes('proactiveTimerRef.timer = setInterval'), 'setInterval 已挂');
 check('qq-bridge.js：stop() 清 proactive 定时器', bridgeSrc.includes('clearInterval(proactiveTimerRef.timer)'), 'clearInterval 已清');
 check('qq-bridge.js：暴露 triggerProactiveNow', bridgeSrc.includes('triggerProactiveNow'), '手动触发入口');
-check('qq-bridge.js：composePrompt 原话经 textToLine 收口 + 一体锚定',
-  ['function composePrompt(key, text) {', 'return buildPrompt(textToLine(text), { anchorLine: ONENESS_ANCHOR, personaLine: DISPATCH_MARKER_INSTRUCTION });'].every((needle) => bridgeSrc.includes(needle)), '原话归一 + 锚定 + 筛选行');
+check('qq-bridge.js：composePrompt 原话经 textToLine 收口 + 时间行 + 锚定走关键层引用',
+  ['function composePrompt(key, text) {', 'return buildPrompt(textToLine(text), { nowLine: buildNowLine(nowState), anchorLine: ANCHOR_REF_LINE, personaLine: DISPATCH_MARKER_INSTRUCTION });'].every((needle) => bridgeSrc.includes(needle)), '原话归一 + 时间行 + 关键层锚定 + 筛选行');
+check('qq-bridge.js：记忆链接不再喂主动开口（generateProactive 零 buildContext）',
+  bridgeSrc.includes('buildProactivePrompt({ idleHours: hours })'), '主动 prompt 纯骨架');
+const memLinkSrc = read(path.join(PLUGIN_ROOT, 'lib', 'memory-v2-link.js'));
+const bootstrapSrc = read(path.join(PLUGIN_ROOT, 'lib', 'bootstrap.js'));
+check('memory-v2-link.js：锚定正文可写入关键层固定键 persona:anchor',
+  [ 'anchorText', "keyGet('persona:anchor'", "keyPut('persona:anchor'" ].every((needle) => memLinkSrc.includes(needle)), '关键层写入就位');
+check('bootstrap.js：启动时把一体锚定传进关键层写入',
+  [ 'ONENESS_ANCHOR', 'anchorText: ONENESS_ANCHOR' ].every((needle) => bootstrapSrc.includes(needle)), '启动即写 persona:anchor');
 check('qq-bridge.js：summarizeRecords 仍按 max seq 取最新', bridgeSrc.includes('seq > bestSeq'), 'max-seq 逻辑未变');
 
 const apiSrc = read(path.join(PLUGIN_ROOT, 'lib', 'client-api.js'));
