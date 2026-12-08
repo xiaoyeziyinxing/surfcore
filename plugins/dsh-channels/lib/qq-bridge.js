@@ -210,7 +210,7 @@ export const PENDING_REPLY_STALE_LOAD_MS = 2 * 60 * 60 * 1000;
 export const PENDING_REPLY_FINGERPRINT_WINDOW_MS = 5 * 60 * 1000;
 export const PENDING_REPLY_GIVEUP_NOTICE = '这个任务太久了，我先忙完再找你';
 /** 简化后没内容的兜底句（紫轩口吻，不堆语气词）。 */
-export const SIMPLIFY_FALLBACK = '搞定啦，细节在 DSH 里';
+export const SIMPLIFY_FALLBACK = '活干完了，但没拿到具体结论，我这就去补查，很快回你';
 /** 回复轮询步长（session/wait 每次最多 1 秒，这里再留一点余量）。 */
 export const POLL_STEP_MS = 2500;
 /** 完成判定的静默窗口：prompt 刚入队时别把「还没轮到」误判成「做完了」。 */

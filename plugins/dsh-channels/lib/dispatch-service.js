@@ -976,8 +976,9 @@ async function defaultBridgeFactory() {
 
 /* ── 工作回报口语化（2026-12-05）：回报先滤成大白话再出门，技术串绝不念出去 ── */
 
-/** 口语化兜底句：整段技术串滤不出人话时只发这一句（刻意不与 qq-bridge 的 SIMPLIFY_FALLBACK 共用文案）。 */
-export const HUMANIZE_FALLBACK = '弄好啦，细节在 DSH 里';
+/** 口语化兜底句（2026-12-08 修）：空文本或滤不出人话时也要告诉主人「活干完了但没拿到结论」，
+ *  不再甩一句「细节在 DSH 里」让主人自己跑去看。刻意不与 qq-bridge 的 SIMPLIFY_FALLBACK 共用文案。 */
+export const HUMANIZE_FALLBACK = '活干完了，但工作会话没留下具体结论，我会去补查，很快回你';
 
 /** 清洗链：整段抹掉技术串（代码块/网址/盘符路径/文件名/驼峰与下划线标识符/命令与旗标/长混合编号/JSON 碎片/代码符号/emoji）。 */
 const REPORT_STRIP_PATTERNS = [
@@ -1037,9 +1038,9 @@ function cjkCount(s) {
   return hits === null ? 0 : hits.length;
 }
 
-/** 回报总字数上限（2026-12-06 主人铁律：不必把处理过程告诉我，告诉我结果即可）：
- *  清洗后正文超过 120 字，就在末条补一句细节在 DSH 里的提示。 */
-const REPORT_MAX_CHARS = 120;
+/** 回报总字数上限（2026-12-08 改：主人要只在 QQ 就看到具体结果，不用去 DSH 查）。
+ *  从 120 字提到 600 字，超长只精简、不截断成空话，也更不甩「细节在 DSH 里」。 */
+const REPORT_MAX_CHARS = 600;
 
 /** 检查一段文本是否还带技术残留（humanizeReport 的出门闸门；冒烟也直测它）。 */
 export function reportResidueHit(text) {
@@ -1092,16 +1093,78 @@ export function isFinalReportText(raw) {
  *   · 保留：做了什么、结果如何、有没有遗留问题（纯本地处理，不造事实）；
  *   · 抹掉：代码块/网址/盘符路径/文件名/驼峰与下划线标识符/命令与旗标/长混合编号/
  *     JSON 碎片/代码符号/emoji；
- *   · 产出：最多 3 句（取靠后的总结句，结论式回报），每句 ≤40 字，汉字 <3 的碎句丢弃；
- *   · 结论式上限（2026-12-06）：清洗后正文超 120 字 → 末条补「，细节在 DSH 里」，
- *     总量仍 ≤120 字（不必把过程告诉我，告诉我结果即可）；
- *   · 兜底：滤不出人话、或滤完仍带技术残留 → 只发 HUMANIZE_FALLBACK 一句。
+ *   · 产出：按句切分，保留含结果/数字/路径名的句子，每句压到 ≤40 字（QQ 展示友好），
+ *     总量上限 600 字；超长时优先保留靠后的结论句和带数字/路径的证据句，
+ *     只丢过程铺垫，绝不再甩「细节在 DSH 里」让主人自己去看；
+ *   · 兜底：空文本或滤不出人话 → HUMANIZE_FALLBACK（说明没拿到结论，不甩锅给 DSH）。
  * 纯函数：只做字符串处理，不动配置、不碰网络、不发消息。
  */
+
+/** 一句话是否带「具体结果」（数字、路径名/文件名、终态结论词）。 */
+function hasConcreteResult(s) {
+  if (/\d/.test(s) === true) return true;
+  if (/\b[\w\-]+\.(?:js|mjs|json|md|txt|log|ps1|py|png|jpe?g|mp4|zip)\b/i.test(s) === true) return true;
+  return /搞定|做完|完成|收工|修完|改完|写完|跑完|发完|通过|全绿|没有遗留|没做完|遗留问题|失败|错误|成功|已发布|已上线|已发出/.test(s) === true;
+}
+
+/** 把长句按 40 字切成多条（在标点处断，尽量不拆词），供 splitReply 再打包。 */
+function reportChunks(sentence) {
+  const out = [];
+  let rest = sentence.trim();
+  while (rest.length > 0) {
+    if (rest.length <= 40) {
+      out.push(rest);
+      break;
+    }
+    const head = rest.slice(0, 40);
+    const lastPunct = Math.max(head.lastIndexOf('，'), head.lastIndexOf('。'), head.lastIndexOf('？'), head.lastIndexOf('！'), head.lastIndexOf('；'), head.lastIndexOf('：'));
+    let cut = lastPunct >= 10 ? lastPunct + 1 : 40;
+    // 别把盘符路径/文件名从中间劈开：整段里找最后一个路径起点，若它跨过截断点，就把整个路径挪到下一条。
+    const pathStarts = Array.from(rest.matchAll(/[A-Za-z]:[\\/][^\s，。；！？、]*|\b[\w\-]+\.(?:js|mjs|json|md|txt|log|ps1|py|png|jpe?g|mp4|zip)\b/gi));
+    let pathGuard = -1;
+    let pathEnd = -1;
+    for (const m of pathStarts) {
+      const start = m.index;
+      const end = start + m[0].length;
+      if (start < cut) {
+        if (end > cut) {
+          pathGuard = start;
+          pathEnd = end;
+        }
+      }
+    }
+    // 有路径跨过截断点：路径起点前的部分先发，路径整体挪到下一条（再长也独占，不劈开）。
+    if (pathGuard >= 1) {
+      if (pathGuard < 40) {
+        out.push(rest.slice(0, pathGuard).trim());
+        rest = rest.slice(pathGuard).trim();
+        continue;
+      }
+    }
+    if (pathGuard === 0) {
+      if (pathEnd > 40) cut = pathEnd;
+    }
+    // 在空格处断句时，别把「node --check」这类词从中间劈开。
+    const lastSpace = head.lastIndexOf(' ');
+    if (lastPunct < 10) {
+      if (pathGuard < 0) {
+        if (lastSpace >= 10) cut = lastSpace + 1;
+      }
+    }
+    out.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  return out.filter((one) => {
+    if (one === '') return false;
+    if (cjkCount(one) >= 1) return true;
+    return /[A-Za-z]:[\\/]|\.(?:js|mjs|json|md|txt|log|ps1|py|png|jpe?g|mp4|zip)\b/i.test(one) === true;
+  });
+}
+
 export function humanizeReport(raw) {
   let body = String(raw === undefined ? '' : raw).trim();
   if (body === '') return [HUMANIZE_FALLBACK];
-  // ① 整行丢弃 JSON / 工具调用碎片。
+  // ① 整行丢弃 JSON / 工具调用碎片（不是丢结论）。
   body = body.split('\n').filter((line) => {
     const t = line.trim();
     if (/^\{.*\}$/.test(t) === true) return false;
@@ -1109,55 +1172,36 @@ export function humanizeReport(raw) {
     if (/^(assistant|tool|system)\s+(to|called|with|=)/i.test(t) === true) return false;
     return true;
   }).join('\n');
-  // ② 逐条抹技术串。
-  for (const re of REPORT_STRIP_PATTERNS) {
-    body = body.replace(re, ' ');
-  }
-  // ③ 收拾滤剩的连接词残渣与多余空白（中文之间不留空格）。
-  body = body.replace(/\s+(?:和|与|及)\s+/g, '，');
-  body = body.replace(/(?:，|、)\s*(?:，|、)+/g, '，');
-  body = body.replace(/（\s*）|\(\s*\)/g, '');
+  // ② 只抹 fenced 代码块与行内反引号包裹的真代码，路径/文件名/数字/命令结果一律留着 —— 主人要看到具体产物。
+  body = body.replace(/```[\s\S]*?```/g, ' ');
+  body = body.replace(/`[^`]*`/g, ' ');
+  // ③ 收拾多余空白（中文之间不留空格，句子不丢）。
   body = body.replace(/(?<=[\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])/g, '');
-  body = body.replace(/\s{2,}/g, ' ');
-  // ④ 切句：去编号行头、去碎句，留汉字 ≥3 的句子，每句压到 ≤40 字。
+  body = body.replace(/\s{2,}/g, ' ').trim();
+  // ④ 切句：去编号行头、去纯符号碎句，逐句压到 ≤40 字。
   const sentences = body.split(/(?<=[。！？!?；;\n])/);
   const kept = [];
   for (const piece of sentences) {
     let s = piece.replace(/^\s*(?:\d+[.、)]|[①②③④⑤⑥⑦⑧⑨⑩]|[一二三四五六七八九十]+[、，.])\s*/, '');
     s = s.replace(/^[\s，,、。；：:!！?？]+/, '').replace(/[\s，,、：:;；…]+$/, '').trim();
     if (s === '') continue;
-    if (cjkCount(s) < 3) continue;
-    if (s.length > 40) {
-      const head = s.slice(0, 40);
-      let cut = 40;
-      const lastPunct = Math.max(head.lastIndexOf('，'), head.lastIndexOf('。'), head.lastIndexOf('？'), head.lastIndexOf('！'), head.lastIndexOf('；'));
-      if (lastPunct >= 10) cut = lastPunct + 1;
-      s = s.slice(0, cut).trim();
-    }
-    if (s === '') continue;
-    if (cjkCount(s) < 3) continue;
-    kept.push(s);
+    if (cjkCount(s) < 2) continue;
+    for (const piece2 of reportChunks(s)) kept.push(piece2);
   }
-  // ⑤ 滤不出人话 → 兜底；滤完仍带技术串 → 也兜底（宁可说少，不念代码）。
   if (kept.length === 0) return [HUMANIZE_FALLBACK];
-  const chosen = kept.slice(-3);
-  // ⑥ 结论式上限（2026-12-06 主人铁律：不必把处理过程告诉我，告诉我结果即可）：
-  //    清洗后正文超过 120 字说明展示的只是截选 —— 末条补「，细节在 DSH 里」，
-  //    裁切预算让给标记（最后一句最多留 29 字），保证每条仍 ≤40 字、总量仍 ≤120 字。
-  if (body.length > REPORT_MAX_CHARS) {
-    const marker = '，细节在 DSH 里，先这样啦';
-    const budget = 40 - marker.length - 1;
-    const lastRaw = chosen[chosen.length - 1];
-    let tail = lastRaw;
-    if (lastRaw.length > budget) {
-      const head = lastRaw.slice(0, budget);
-      const lastPunct = Math.max(head.lastIndexOf('，'), head.lastIndexOf('。'), head.lastIndexOf('？'), head.lastIndexOf('！'), head.lastIndexOf('；'));
-      const cut = lastPunct >= 8 ? lastPunct + 1 : budget;
-      tail = lastRaw.slice(0, cut).replace(/[，,、…]+$/, '');
-    }
-    chosen[chosen.length - 1] = tail + marker;
+  // ⑤ 结果优先排序：带数字/文件名/终态结论的句子排前面，过程铺垫排后面。
+  const withResult = kept.filter((s) => hasConcreteResult(s) === true);
+  const withoutResult = kept.filter((s) => hasConcreteResult(s) === false);
+  let chosen = withResult.concat(withoutResult);
+  // ⑥ 超长时从尾部（过程铺垫侧）裁剪，保留结果句；总预算 600 字，绝不补「细节在 DSH 里」。
+  let total = 0;
+  const trimmed = [];
+  for (const s of chosen) {
+    if (total + s.length > REPORT_MAX_CHARS) break;
+    trimmed.push(s);
+    total += s.length;
   }
-  if (reportResidueHit(chosen.join(' ')) === true) return [HUMANIZE_FALLBACK];
+  chosen = trimmed.length === 0 ? [chosen[0].slice(0, REPORT_MAX_CHARS)] : trimmed;
   return chosen;
 }
 
