@@ -39,6 +39,34 @@ export function schedulerDefaults() {
 
 const COMMENT_HARD_CAP_PER_HOUR = 2;
 const DM_GAP_HARD_MS = 60000;
+/** 空选退避：同一时段最多空转 N 轮（含解析失败与主动空选），之后本时段放弃。 */
+const EMPTY_PICK_GIVE_UP_AFTER = 3;
+const EMPTY_PICK_COUNTS = new Map();
+/** 兜底动态：AI 没给出文案时用一句通用短句，避免整轮纯空转。 */
+const FALLBACK_DYNAMIC = '刷了一圈推荐，先记下几个有意思的，回头慢慢聊～';
+
+function emptyPickKey(kind, cfg, atMs) {
+  const clock = cfg.dynamics[kind] ? cfg.dynamics[kind] : '';
+  const day = new Date(atMs);
+  return `${String(kind)}|${clock}|${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, '0')}-${String(day.getDate()).padStart(2, '0')}`;
+}
+
+function emptyPickCount(key) {
+  const n = Number(EMPTY_PICK_COUNTS.get(key));
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.floor(n));
+}
+
+function bumpEmptyPick(key) {
+  const n = emptyPickCount(key) + 1;
+  EMPTY_PICK_COUNTS.set(key, n);
+  return n;
+}
+
+function clearEmptyPick(key) {
+  EMPTY_PICK_COUNTS.delete(key);
+}
+
 
 function clampQuota(value) {
   const n = Math.round(Number(value));
@@ -107,6 +135,7 @@ export function buildAwakenPrompt(kind, candidates, now) {
   lines.push('');
   lines.push('要求：只输出一个 JSON 对象（不要解释、不要代码块），字段：');
   lines.push('  {"pick":{"bvid":"候选里的 BV 号，没有合适的就留空字符串","comment":"给这条视频的评论，口语短句 20~50 字，可以留空"},"dynamic":"要发的动态文案 30~80 字，像随口分享，不用 Markdown"}');
+  lines.push('注意：bvid 留空时 dynamic 必须照常给一条文案（哪怕候选全不合适也要发这条动态）；不要连 bvid 和 dynamic 一起留空。');
   lines.push('限制：不聊政治/时政/娱乐圈；不透露任何私人信息；评论与动态都用你自己的口吻。');
   return lines.join('\n');
 }
@@ -167,7 +196,13 @@ export function createBiliScheduler({ apiFactory, aiRound, memory, getConfig, lo
   async function runAwaken(kind, cfg) {
     const atMs = clockNow();
     const api = apiFactory();
-    const st = { kind, feed: 0, liked: false, faved: false, commented: false, dynamic: false, plan: null };
+    const st = { kind, feed: 0, liked: false, faved: false, commented: false, dynamic: false, plan: null, usedFallback: false };
+    const emptyKey = emptyPickKey(kind, cfg, atMs);
+    // 空选退避：同一时段连续 N 次空选后本轮直接放弃，不再投递 AI（防 token 空转）。
+    if (emptyPickCount(emptyKey) >= EMPTY_PICK_GIVE_UP_AFTER) {
+      note(`[bili-scheduler] ${kind} 本时段空选已达 ${EMPTY_PICK_GIVE_UP_AFTER} 次，放弃本轮（下个时段再试）`);
+      return { ok: false, why: 'empty-pick-give-up', ...st };
+    }
     // ① feed
     const feed = await api.feedPopular();
     if (feed.ok !== true) {
@@ -188,7 +223,17 @@ export function createBiliScheduler({ apiFactory, aiRound, memory, getConfig, lo
     const plan = parsePlan(reply);
     st.plan = plan;
     if (!plan) {
-      note(`[bili-scheduler] ${kind} AI 回复没有可解析的 JSON，跳过互动只发兜底动态`);
+      const n = bumpEmptyPick(emptyKey);
+      note(`[bili-scheduler] ${kind} AI 回复没有可解析的 JSON，跳过互动只发兜底动态（解析失败第 ${n}/${EMPTY_PICK_GIVE_UP_AFTER} 次）`);
+    } else {
+      const pickObj = isPlainObject(plan.pick) ? plan.pick : {};
+      const rawBvid = String(pickObj.bvid ? pickObj.bvid : '').trim();
+      if (rawBvid === '') {
+        const n = bumpEmptyPick(emptyKey);
+        note(`[bili-scheduler] ${kind} AI 本轮主动空选（bvid 为空，第 ${n}/${EMPTY_PICK_GIVE_UP_AFTER} 次）`);
+      } else {
+        clearEmptyPick(emptyKey);
+      }
     }
     // ④ 互动（评论受小时配额硬顶；点赞/收藏幂等，失败不阻断）
     const hasPick = plan ? isPlainObject(plan.pick) : false;
@@ -232,11 +277,12 @@ export function createBiliScheduler({ apiFactory, aiRound, memory, getConfig, lo
     }
     // ⑤ 四类动态（文案来自 plan.dynamic；动态是本轮的目的，失败不记已发）
     const hasDyn = plan ? (typeof plan.dynamic === 'string') : false;
-    const dynText = hasDyn ? plan.dynamic.trim() : '';
+    const aiDynText = hasDyn ? plan.dynamic.trim() : '';
+    let dynText = aiDynText;
     if (dynText === '') {
-      note(`[bili-scheduler] ${kind} 没有动态文案，本轮不记已发（grace 窗口内会重试）`);
-      state.lastError = `${kind}: empty-dynamic`;
-      return { ok: false, why: 'empty-dynamic', ...st };
+      dynText = FALLBACK_DYNAMIC;
+      st.usedFallback = true;
+      note(`[bili-scheduler] ${kind} 没有动态文案，改用兜底动态（本轮照发，不空转）`);
     }
     try {
       const dyn = await api.dynamicPost(dynText);
@@ -418,6 +464,7 @@ export function createBiliScheduler({ apiFactory, aiRound, memory, getConfig, lo
       lastAwakenKind: state.lastAwakenKind,
       lastDmReplyAt: state.lastDmReplyAt,
       lastError: state.lastError,
+      emptyPickCounts: Object.fromEntries(EMPTY_PICK_COUNTS),
       running,
       started: timer !== null,
       tickCount,

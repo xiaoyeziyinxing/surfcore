@@ -272,21 +272,60 @@ await check('动态每类每日 ≤1：markSent 后下一 tick 只发其余到�
   assert.equal(mem.sentToday('best', nowMs), true);
 });
 
-await check('AI 回复没有动态文案：不记账（grace 内可重试）', async () => {
+await check('空选兜底：bvid 与 dynamic 均空 → 兜底动态确实发出且记账', async () => {
   const calls = {};
   const mem = createBiliMemory({ stateDir: path.join(tmpRoot, 'state-empty'), log: () => {} });
   const sched = createBiliScheduler({
     apiFactory: fakeApiFactory(calls),
-    aiRound: async () => JSON.stringify({ pick: { bvid: '' } }),
+    aiRound: async () => JSON.stringify({ pick: { bvid: '', comment: '' }, dynamic: '' }),
     memory: mem,
     getConfig: () => ({ enabled: true }),
     log: () => {},
     now: () => nowMs,
   });
   const r = await sched.runAwaken('anime', normalizeSchedulerConfig({ enabled: true }));
-  assert.equal(r.ok, false);
-  assert.equal(calls.dynamic === undefined ? 0 : calls.dynamic, 0);
-  assert.equal(mem.sentToday('anime', nowMs), false);
+  assert.equal(r.ok, true);
+  assert.equal(calls.dynamic, 1);
+  assert.equal(calls.lastDynText.length > 0, true);
+  assert.equal(mem.sentToday('anime', nowMs), true);
+});
+
+await check('空选退避：连续 3 次空选后第 4 轮放弃，不再调用 AI', async () => {
+  const calls = {};
+  const mem = createBiliMemory({ stateDir: path.join(tmpRoot, 'state-giveup'), log: () => {} });
+  let aiCalls = 0;
+  const logs = [];
+  const sched = createBiliScheduler({
+    apiFactory: fakeApiFactory(calls),
+    aiRound: async () => { aiCalls += 1; return JSON.stringify({ pick: { bvid: '', comment: '' }, dynamic: '' }); },
+    memory: mem,
+    getConfig: () => ({ enabled: true }),
+    log: (msg) => { logs.push(msg); },
+    now: () => nowMs,
+  });
+  const cfg = normalizeSchedulerConfig({ enabled: true });
+  for (let i = 0; i < 3; i += 1) await sched.runAwaken('game', cfg);
+  assert.equal(aiCalls, 3);
+  const r = await sched.runAwaken('game', cfg);
+  assert.equal(aiCalls, 3);
+  assert.equal(r.why, 'empty-pick-give-up');
+  assert.equal(logs.some((m) => m.includes('主动空选')), true);
+});
+
+await check('解析失败与主动空选日志可区分', async () => {
+  const lines = [];
+  const mem = createBiliMemory({ stateDir: path.join(tmpRoot, 'state-logdist'), log: () => {} });
+  const sched = createBiliScheduler({
+    apiFactory: fakeApiFactory({}),
+    aiRound: async () => '这不是 JSON',
+    memory: mem,
+    getConfig: () => ({ enabled: true }),
+    log: (msg) => { lines.push(msg); },
+    now: () => nowMs,
+  });
+  await sched.runAwaken('gaming', normalizeSchedulerConfig({ enabled: true }));
+  assert.equal(lines.some((m) => m.includes('没有可解析的 JSON')), true);
+  assert.equal(lines.some((m) => m.includes('主动空选')), false);
 });
 
 await check('parsePlan：从带解释的回复里抠 JSON；纯文本回 null', async () => {
