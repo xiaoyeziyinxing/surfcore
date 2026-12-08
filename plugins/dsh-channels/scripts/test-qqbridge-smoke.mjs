@@ -792,6 +792,82 @@ check('待补发：超期发收尾提示', pendingSent.includes(PENDING_REPLY_GI
 check('待补发：超期后从队列移除', readChannelsJson().bridgePendingReplies.length === 0, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
 check('待补发：收尾文案为中文短句', PENDING_REPLY_GIVEUP_NOTICE.includes('忙完') === true, PENDING_REPLY_GIVEUP_NOTICE);
 
+// 2026-12-08 QQ 三症状回归修复：待补发路径识别派发标记 —— 活儿照派、标记不发 QQ、不再敷衍。
+{
+  const pendingMarkerSent = [];
+  const pendingMarkerCapture = async (url, opts) => {
+    try {
+      const body = JSON.parse(String(opts.body === undefined ? '' : opts.body));
+      const segments = Array.isArray(body.message) ? body.message : [];
+      for (const seg of segments) {
+        if (seg.type === 'text') pendingMarkerSent.push(String(seg.data.text));
+      }
+    } catch (error) {
+      pendingMarkerSent.push('PARSE_ERROR');
+    }
+    return { ok: true, status: 200, json: async () => ({ status: 'ok', retcode: 0 }) };
+  };
+  const markerText = '{"dispatch":true,"text":"帮我写一篇头条文章"}';
+  const dispatchCalls = [];
+  let markerWaitValue = { running: false, reason: 'idle', output: { records: [
+    { event: { type: 'assistant/message', seq: 60, data: { message: { content: [{ type: 'text', text: markerText }] } } } },
+  ] } };
+  const rtMarker = createQqBridgeRuntime({
+    log: () => {},
+    fetchImpl: pendingMarkerCapture,
+    readWaitValueImpl: async () => markerWaitValue,
+    pollStepMs: 1,
+    dispatchImpl: () => ({
+      dispatcher: { list: () => ({ running: [] }) },
+      tryDispatch: async (channel, text) => {
+        dispatchCalls.push({ channel, text });
+        return { dispatched: true, taskId: 'dt-pending-marker' };
+      },
+    }),
+  });
+  writeChannelsJson({ bridgePendingReplies: [
+    { key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-a', baselineSeq: 50, queuedAt: Date.now() },
+  ] });
+  await rtMarker.runPendingReplyTick();
+  check('待补发派发补判：标记识别后真的派出去', dispatchCalls.length === 1 ? (dispatchCalls[0].channel === 'qq' ? dispatchCalls[0].text.includes('头条文章') : false) : false, JSON.stringify(dispatchCalls));
+  check('待补发派发补判：标记 JSON 绝不发 QQ', pendingMarkerSent.every((t) => t.includes('dispatch') === false), JSON.stringify(pendingMarkerSent));
+  check('待补发派发补判：只回一句短确认，不是敷衍兜底句', pendingMarkerSent.length === 1 ? (pendingMarkerSent[0].length <= 20 ? pendingMarkerSent[0].includes('细节在 DSH') === false : false) : false, JSON.stringify(pendingMarkerSent));
+  check('待补发派发补判：pending 移除（结果走回报链路）', readChannelsJson().bridgePendingReplies.length === 0, `剩余=${readChannelsJson().bridgePendingReplies.length}`);
+  // 派发没成：发兜底短句、绝不发标记原文。
+  const failSent = [];
+  const failCapture = async (url, opts) => {
+    try {
+      const body = JSON.parse(String(opts.body === undefined ? '' : opts.body));
+      const segments = Array.isArray(body.message) ? body.message : [];
+      for (const seg of segments) {
+        if (seg.type === 'text') failSent.push(String(seg.data.text));
+      }
+    } catch (error) {
+      failSent.push('PARSE_ERROR');
+    }
+    return { ok: true, status: 200, json: async () => ({ status: 'ok', retcode: 0 }) };
+  };
+  const rtMarkerFail = createQqBridgeRuntime({
+    log: () => {},
+    fetchImpl: failCapture,
+    readWaitValueImpl: async () => markerWaitValue,
+    pollStepMs: 1,
+    dispatchImpl: () => ({
+      dispatcher: { list: () => ({ running: [] }) },
+      tryDispatch: async () => ({ dispatched: false, reason: 'disabled' }),
+    }),
+  });
+  writeChannelsJson({ bridgePendingReplies: [
+    { key: 'private:10001', kind: 'private', targetId: '10001', sessionId: 'sess-a', baselineSeq: 50, queuedAt: Date.now() },
+  ] });
+  await rtMarkerFail.runPendingReplyTick();
+  check('待补发派发补判：派发没成发兜底短句', failSent.length === 1 ? (failSent[0].includes('先记下') === true) : false, JSON.stringify(failSent));
+  check('待补发派发补判：派发没成也不发标记原文', failSent.every((t) => t.includes('dispatch') === false), JSON.stringify(failSent));
+  rtMarker.stop();
+  rtMarkerFail.stop();
+  writeChannelsJson({ bridgePendingReplies: [] });
+}
+
 // 2026-12-06 修「两条一样的语音」：同一 tick 两条 pending（手工写入模拟旧数据）命中同样内容，
 // 跨 tick 指纹闸 + 成功即移除 → 只发一条、两条都从队列清掉，不再各发一遍。
 writeChannelsJson({ bridgePendingReplies: [] });

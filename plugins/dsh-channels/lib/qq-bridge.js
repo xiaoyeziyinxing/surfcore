@@ -2752,6 +2752,34 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
           hit.text = fallback.text;
           hit.seq = fallback.seq;
         }
+        // ④b 派发标记补判（2026-12-08 QQ 三症状回归修复）：
+        //   此前补发路径直接 simplifyForQQ 发 QQ，从不过 parseDispatchMarker ——
+        //   长任务/慢回复超快速窗口时，对话会话回的是派发标记 JSON，被当聊天简化成
+        //   兜底句发出去：活儿没派（对不上）、QQ 只收到敷衍话（敷衍）。
+        //   这里补齐：标记命中就转派发链路 + 短确认，标记绝不发 QQ（与主轮次同构）。
+        const pendingMarker = parseDispatchMarker(hit.text);
+        if (pendingMarker !== null) {
+          try {
+            const svc = await ensureDispatch();
+            const attempt = await svc.tryDispatch('qq', pendingMarker.text, { judged: true });
+            if (attempt.dispatched === true) {
+              const taskId = String(attempt.taskId === undefined ? '' : attempt.taskId);
+              note(`[派发口径] ${key} 待补发补判：识别到派发标记，转派发任务 ${taskId}`);
+              await sendReply(kind, targetId, pickDispatchAck(pendingMarker.text));
+              rememberTurn(key, { lastReplyAt: Date.now() });
+            } else {
+              const why = String(attempt.reason === undefined ? '' : attempt.reason);
+              note(`[派发口径] ${key} 待补发补判：标记已识别但派发未成（${why}），发兜底短句`);
+              await sendReply(kind, targetId, DISPATCH_DEGRADE_NOTICE);
+              rememberTurn(key, { lastReplyAt: Date.now() });
+            }
+          } catch (dispatchError) {
+            note(`[派发口径] ${key} 待补发补判派发异常：${shortError(dispatchError).slice(0, 120)}`);
+          }
+          // 无论派发成败，标记都不当聊天发；pending 移除（最终结果走派发回报链路）。
+          changed = true;
+          continue;
+        }
         // ⑤ 跨 tick 内容去重：5 分钟内相似内容只发一次，连 pending 一起移除（这条已送达）。
         if (isRecentPendingDuplicate(key, hit.text, now) === true) {
           note(`[QQ桥] ${key} 待补发内容近 5 分钟已发过（seq ${hit.seq}），移除 pending 不重发`);
