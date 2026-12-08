@@ -114,10 +114,45 @@ export const REPLY_TIMEOUT_MAX_MS = 60 * 60 * 1000;
 /** 等满上限仍没回复时给 QQ 的一句短提示。 */
 export const REPLY_TIMEOUT_NOTICE = '这个任务还在跑，我先忙完再回你';
 /**
- * 派发确认（2026-12-06 主人铁律）：工作类消息派出去后本体只回这一句短确认
- * （紫轩口吻、不超过 20 字），本轮不再投聊天会话；结果由派发回报链路做完直发 QQ。
+ * 派发确认（2026-12-06 主人铁律，2026-12-08 按任务内容分句）：
+ * 工作类消息派出去后本体只回一句紫轩口吻的短确认（≤20 字），
+ * 按任务文本分类选句、同类轮换；结果仍由派发回报链路做完直发 QQ。
+ * DISPATCH_ACK 保留为默认兜底句（兼容既有断言），具体选择走 pickDispatchAck。
  */
 export const DISPATCH_ACK = '在弄了在弄了，催什么呀，好了叫你。';
+/** 分类确认语池：每句都 ≤20 字、无内部词、纯紫轩傲娇口吻。 */
+export const DISPATCH_ACK_POOLS = {
+  touTiao: ['头条那篇我接了，写好喊你', '稿子交给我，写完告诉你', '头条的活儿我来，弄好叫你'],
+  fix: ['这毛病我来收拾，好了说一声', '哪坏了指出来，我修好喊你', '这点小问题，我改完告诉你'],
+  query: ['我去查查，回头告诉你', '等我翻一眼，查到跟你说', '这就去瞧，有结果喊你'],
+  // 杂活即「拿不准」的通用兜底，不再另设 fallback 池（避免两套兜底）。
+  misc: ['知道了，这就去办', '行，我这就动手', '收到啦，交给我'],
+};
+/** 每类上一次取的索引（只轮转，不影响派发判定/回报）。 */
+const dispatchAckCursor = { touTiao: -1, fix: -1, query: -1, misc: -1 };
+/** 关键词 → 分类；命中多个时按数组顺序取第一个。 */
+const DISPATCH_ACK_RULES = [
+  ['touTiao', ['头条', '写稿', '写文章', '发文', '发布', '配图', '微头条', '文章']],
+  ['fix', ['修复', '修', 'bug', 'BUG', '改代码', '改一下', '修好', '毛病', '报错', '故障', '补丁']],
+  ['query', ['查', '看看', '看一下', '查看', '数据', '统计', '复盘', '搜索', '搜一下']],
+];
+/** 纯函数：按任务文本判类别（拿不准落 misc），给 pickDispatchAck 用。 */
+export function classifyDispatchAck(text) {
+  const body = String(text === undefined ? '' : text);
+  for (const rule of DISPATCH_ACK_RULES) {
+    for (const word of rule[1]) {
+      if (body.includes(word) === true) return rule[0];
+    }
+  }
+  return 'misc';
+}
+/** 按类别取下一句：同类连续派发时游标 +1 轮换，不在同一句上卡死。 */
+export function pickDispatchAck(text) {
+  const cat = classifyDispatchAck(text);
+  const pool = DISPATCH_ACK_POOLS[cat];
+  dispatchAckCursor[cat] = (dispatchAckCursor[cat] + 1) % pool.length;
+  return pool[dispatchAckCursor[cat]];
+}
 /**
  * 派发标记协议（2026-12-06 chatfilter 架构）：判定从桥接词表移交给对话会话模型。
  * 模型判为活儿时整轮只回这一行 JSON（text 必须是主人原话），
@@ -3024,7 +3059,8 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
           dispatchInfo = { taskId: String(attempt.taskId === undefined ? '' : attempt.taskId) };
           note(`[QQ桥] ${key} 对话会话判为活儿（标记协议），已转派发任务 ${dispatchInfo.taskId}，只回短确认`);
           try {
-            await sendReply(kind, targetId, DISPATCH_ACK);
+            // 2026-12-08：按派发任务文本挑一句确认，同类连续派发自动轮换（只换文案，不动链路）。
+            await sendReply(kind, targetId, pickDispatchAck(marker.text));
             rememberTurn(key, { lastReplyAt: Date.now() });
           } catch (ackError) {
             note(`[QQ桥] ${key} 派发确认发送失败（不影响派发本身）：${shortError(ackError).slice(0, 120)}`);
@@ -3817,6 +3853,9 @@ export default {
   ONENESS_ANCHOR,
   ANCHOR_REF_LINE,
   parseDispatchMarker,
+  classifyDispatchAck,
+  pickDispatchAck,
+  DISPATCH_ACK_POOLS,
   DISPATCH_MARKER_INSTRUCTION,
   DISPATCH_REF_LINE,
   DISPATCH_FALLBACK_LINE,

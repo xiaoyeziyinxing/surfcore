@@ -120,7 +120,7 @@ fs.writeFileSync(SURF_CONFIG_TMP, `${JSON.stringify({
 /* ── 动态 import（env 已定型）────────────────────────────────────────────── */
 
 const modUrl = (rel) => pathToFileURL(path.join(PLUGIN_ROOT, rel)).href;
-const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, ONENESS_ANCHOR, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, normalizeQuickReply, simplifyForQQ, looksLikeEnglishThinking, detectDecisionReply, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS, DSH_HTTP_TIMEOUT_MS, QUICK_REPLY_MS, QUICK_REPLY_MIN_MS, QUICK_REPLY_MAX_MS, PENDING_REPLY_MAX, PENDING_REPLY_MAX_AGE_MS, PENDING_REPLY_MAX_SENDS, PENDING_REPLY_STALE_LOAD_MS, PENDING_REPLY_FINGERPRINT_WINDOW_MS, PENDING_REPLY_GIVEUP_NOTICE, SIMPLIFY_FALLBACK, INBOX_QUEUE_MAX, INBOX_QUEUE_TTL_MS, INBOX_QUEUE_NOTICE, DISPATCH_ACK, ANCHOR_REF_LINE } = await import(modUrl('lib/qq-bridge.js'));
+const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, ONENESS_ANCHOR, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, normalizeQuickReply, simplifyForQQ, looksLikeEnglishThinking, detectDecisionReply, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS, DSH_HTTP_TIMEOUT_MS, QUICK_REPLY_MS, QUICK_REPLY_MIN_MS, QUICK_REPLY_MAX_MS, PENDING_REPLY_MAX, PENDING_REPLY_MAX_AGE_MS, PENDING_REPLY_MAX_SENDS, PENDING_REPLY_STALE_LOAD_MS, PENDING_REPLY_FINGERPRINT_WINDOW_MS, PENDING_REPLY_GIVEUP_NOTICE, SIMPLIFY_FALLBACK, INBOX_QUEUE_MAX, INBOX_QUEUE_TTL_MS, INBOX_QUEUE_NOTICE, DISPATCH_ACK, DISPATCH_ACK_POOLS, classifyDispatchAck, pickDispatchAck, ANCHOR_REF_LINE } = await import(modUrl('lib/qq-bridge.js'));
 const { createChannelsApiHandler } = await import(modUrl('lib/client-api.js'));
 const { maskSecret } = await import(modUrl('lib/store.js'));
 const { decodeHistoryMessages, pickFreshMessages, readReplaySeen, replaySeenPatch, historyUrl, replayId } = await import(modUrl('lib/qq-replay.js'));
@@ -1137,7 +1137,7 @@ function makeTextCapture(sink) {
   const turn = await rt.dispatchTurn({ key: 'private:10001', kind: 'private', targetId: '10001', text: '帮我导出上个月的账单' });
   check('派发即回话：明确指令真的派出去', turn.dispatched === true ? turn.taskId === 'dt-smoke-ack' : false, JSON.stringify({ dispatched: turn.dispatched, taskId: turn.taskId }));
   check('派发即回话：tryDispatch 恰好一次且收标记 text', dispatchCalls.length === 1 ? (dispatchCalls[0].channel === 'qq' ? dispatchCalls[0].text.includes('帮我导出上个月的账单') : false) : false, `次数=${dispatchCalls.length}`);
-  check('派发即回话：本体只回一句在弄了短确认', sent.length === 1 ? sent[0].includes('在弄了') : false, JSON.stringify(sent));
+  check('派发即回话：本体只回一句短确认（无内部词）', sent.length === 1 ? (sent[0].length <= 20 ? INTERNAL_TERMS.every((w) => sent[0].includes(w) === false) : false) : false, JSON.stringify(sent));
   check('派发即回话：标记 JSON 绝不发 QQ', sent.every((t) => t.includes('dispatch') === false), JSON.stringify(sent));
   check('派发即回话：消息先进对话会话（wait 2 次：基线 + 本轮）', waitCalls === 2, `wait 调用=${waitCalls}`);
   rt.stop();
@@ -1174,8 +1174,9 @@ function makeTextCapture(sink) {
   rt.__forceEnabled();
   const turn = await rt.dispatchTurn({ key: 'private:10001', kind: 'private', targetId: '10001', text: '帮我修一下语音桥的过期逻辑' });
   check('派发即回话：派发轮次直接收口（waitState=dispatched）', turn.dispatched === true ? turn.waitState === 'dispatched' : false, JSON.stringify({ dispatched: turn.dispatched, waitState: turn.waitState }));
-  const ackCount = sent.filter((t) => t.includes('在弄了')).length;
-  check('派发即回话：确认恰好一条（不重复轰炸）', ackCount === 1, `确认条数=${ackCount}`);
+  check('派发即回话：确认恰好一条（不重复轰炸）', sent.length === 1, `确认条数=${sent.length}`);
+  const fixWords = ['修', '毛病', '改'];
+  check('派发即回话：修复类确认含修类措辞', sent.length === 1 ? fixWords.some((w) => sent[0].includes(w) === true) : false, JSON.stringify(sent));
   check('派发即回话：派发不登记待补发', turn.pending === undefined, `pending=${turn.pending === undefined ? '未登记' : turn.pending}`);
   check('派发即回话：标记原文不进 QQ', sent.every((t) => t.includes('dispatch') === false), JSON.stringify(sent));
   rt.stop();
@@ -1307,10 +1308,32 @@ function makeTextCapture(sink) {
   rt.stop();
 }
 
-// ④ 静态断言：chatfilter 出口——标记只回 DISPATCH_ACK，解析失败才发正文。
-check('派发即回话：静态——派发确认的 sendReply 接线', qqBridgeSrc.includes('await sendReply(kind, targetId, DISPATCH_ACK)') === true, 'DISPATCH_ACK');
+// ④ 静态断言：chatfilter 出口——标记只发一句分类确认，解析失败才发正文。
+check('派发即回话：静态——派发确认走 pickDispatchAck 接线', qqBridgeSrc.includes('await sendReply(kind, targetId, pickDispatchAck(marker.text))') === true, 'pickDispatchAck');
 check('派发即回话：静态——确认文案不超过 20 字', DISPATCH_ACK.length <= 20, `长度=${DISPATCH_ACK.length} 文案=${DISPATCH_ACK}`);
 check('派发即回话：静态——标记识别但派发未成时发兜底短句不吞消息', qqBridgeSrc.includes('await sendReply(kind, targetId, DISPATCH_DEGRADE_NOTICE)') === true, '兜底短句');
+
+/* ── ④b 派发确认按任务内容变化 + 同类轮换（2026-12-08 主人反馈） ────────── */
+// 断言：头条/修复/查数据分类正确，含稿/修类措辞；同类连续派发不卡同一句；确认语无内部词且 ≤20 字。
+check('确认语分类：头条/写稿/发布类落到 touTiao', classifyDispatchAck('帮我写一篇头条文章配图发布') === 'touTiao', classifyDispatchAck('帮我写一篇头条文章配图发布'));
+check('确认语分类：修复/改代码类落到 fix', classifyDispatchAck('修一下这个 bug 改代码') === 'fix', classifyDispatchAck('修一下这个 bug 改代码'));
+check('确认语分类：查/看数据类落到 query', classifyDispatchAck('帮我查一下数据') === 'query', classifyDispatchAck('帮我查一下数据'));
+check('确认语分类：杂活兜底落 misc', classifyDispatchAck('倒杯水') === 'misc', classifyDispatchAck('倒杯水'));
+{
+  const tou = pickDispatchAck('头条写稿发布');
+  const tou2 = pickDispatchAck('头条写稿发布');
+  check('确认语轮换：同类连续派发不在同一句上卡死', tou !== tou2, `连续两句=${tou} / ${tou2}`);
+  const fixAck = pickDispatchAck('修一下 bug');
+  check('确认语措辞：头条类含头条/稿类措辞', ['头条', '稿'].some((w) => tou.includes(w) === true), tou);
+  check('确认语措辞：修复类含修类措辞', ['修', '毛病', '改'].some((w) => fixAck.includes(w) === true), fixAck);
+}
+{
+  const allAck = Object.values(DISPATCH_ACK_POOLS).flat();
+  const tooLong = allAck.filter((t) => t.length > 20);
+  const dirty = allAck.filter((t) => INTERNAL_TERMS.some((w) => t.includes(w) === true));
+  check('确认语人格：全部 ≤20 字', tooLong.length === 0, `超长=${JSON.stringify(tooLong)}`);
+  check('确认语人格：全部无内部词（小工/派发/工作会话/agent）', dirty.length === 0, `含词=${JSON.stringify(dirty)}`);
+}
 
 /* ── 忙时收件队列（2026-12-05 追加需求）：忙时排队、保序、不丢、落盘恢复 ────── */
 
