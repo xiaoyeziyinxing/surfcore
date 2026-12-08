@@ -801,6 +801,9 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
         taskId,
         channel: str(item.channel),
         ok: item.ok === true,
+        // 2026-12-08 终态必报：onReport 只在 finish 落盘后被调，这里天然就是终态。
+        // 显式带上 terminal 信号，回报器不再靠文本特征猜终态。
+        terminal: true,
         summary: str(item.summary),
       });
       delivered = isPlainBinding(result) ? result.ok === true : true;

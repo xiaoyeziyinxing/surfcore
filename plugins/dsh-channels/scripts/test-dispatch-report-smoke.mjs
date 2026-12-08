@@ -55,7 +55,7 @@ function check(name, cond) {
     bridgeFactory,
     log: () => {},
   });
-  const r = await reporter({ taskId: 't1', channel: 'qq', ok: true, summary: '任务做完了' });
+  const r = await reporter({ taskId: 't1', channel: 'qq', ok: true, terminal: true, summary: '任务做完了' });
   check('405 降级：回报 ok', r.ok === true);
   check('405 降级：via=qq-bridge', r.via === 'qq-bridge');
   check('405 降级：发给主人 QQ（条数）', sent.length === 1);
@@ -83,7 +83,7 @@ function check(name, cond) {
     bridgeFactory,
     log: () => {},
   });
-  const r = await reporter({ taskId: 't2', channel: 'bili', ok: true, summary: '好了' });
+  const r = await reporter({ taskId: 't2', channel: 'bili', ok: true, terminal: true, summary: '好了' });
   check('surfcore 成功：回报 ok', r.ok === true);
   check('surfcore 成功：via=surfcore', r.via === 'surfcore');
   check('surfcore 成功：不自发（去重）', sentCount === 0);
@@ -121,7 +121,8 @@ function check(name, cond) {
     log: () => {},
   });
   // discover 返回空 → postSurfcore 失败 → 走自发；空 summary 用兜底句
-  await reporter({ taskId: 't3', channel: 'qq', ok: true, summary: '' });
+  // （2026-12-08：这个用例模拟的是无终态信号的中间回报，terminal:false 走老兜底路径）
+  await reporter({ taskId: 't3', channel: 'qq', ok: true, terminal: false, summary: '' });
   check('空 summary：兜底句', sent.length === 1 ? sent[0] === HUMANIZE_FALLBACK : false);
 }
 
@@ -243,7 +244,7 @@ function check(name, cond) {
     }),
     log: () => {},
   });
-  const r = await reporter({ taskId: 't-voice', channel: 'qq', ok: true, summary: '修好了备份链路，测试全部通过，没有遗留问题。' });
+  const r = await reporter({ taskId: 't-voice', channel: 'qq', ok: true, terminal: true, summary: '修好了备份链路，测试全部通过，没有遗留问题。' });
   check('回报纯文字：回报 ok', r.ok === true);
   check('回报纯文字：via=qq-bridge', r.via === 'qq-bridge');
   check('回报纯文字：走 sendReportReply', calls.text === 1);
@@ -251,16 +252,21 @@ function check(name, cond) {
   check('回报纯文字：内容口语化', textChunks.join(' ').includes('备份链路'));
 }
 
-/* ── 5.5 只报终态闸（2026-12-07）：进行时旁白不发 QQ，终态收尾照发 ───────── */
+/* ── 5.5 只报终态闸（2026-12-08 重定义：状态优先，终态必报）────────────────
+ *  2026-12-07 的文本特征闸误吞了真收尾（dt-mxeit52m：任务成功但 QQ 没收到总结）。
+ *  新铁律：终态（terminal:true）+ 文本非空 → 必发；终态 + 空文本 → 记日志不发；
+ *  非终态 + 旁白 → 静默；失败 → 照发。
+ */
 {
-  check('终态闸：进行时旁白拦截', isFinalReportText('校验已加上，语法通过。现在建立图片星座登记表，再冒烟验证拦截效果。') === false);
-  check('终态闸：先这样式暂停句拦截', isFinalReportText('给发布脚本加一道硬校验…细节在 DSH 里，先这样啦') === false);
-  check('终态闸：终态收尾放行', isFinalReportText('头条发好了，配图用的今天的图，回归全绿。') === true);
+  check('终态闸：纯文本兜底（非终态无旁白）放行', isFinalReportText('素材已经整理妥当，结论是这一批都能用') === true);
+  check('终态闸：非终态旁白拦截（纯文本判定）', isFinalReportText('校验已加上，语法通过。现在建立图片星座登记表，再冒烟验证拦截效果。') === false);
   check('终态闸：空摘要放行（保持兜底句行为）', isFinalReportText('') === true);
   check('终态闸：兜底句放行', isFinalReportText(HUMANIZE_FALLBACK) === true);
   check('终态闸：旁白直测', isWorkNarration('正在重发一下交接稿那条') === true);
+
   let gateSent = 0;
   let gateProbe = 0;
+  const gateLogs = [];
   const gateReporter = createDispatchReporter({
     readCfg: () => ({ owner: { qq: '1427162657' } }),
     discover: async () => 'http://127.0.0.1:1',
@@ -269,13 +275,38 @@ function check(name, cond) {
       sendReply: async () => { gateSent += 1; return true; },
       sendReportReply: async () => { gateSent += 1; return true; },
     }),
-    log: () => {},
+    log: (m) => { gateLogs.push(String(m)); },
   });
-  const gn = await gateReporter({ taskId: 't-narr', channel: 'qq', ok: true, summary: '校验已加上，语法通过。现在建立图片星座登记表，再冒烟验证拦截效果。' });
-  check('终态闸：旁白回报静默（探针与 QQ 都不发）', gateSent === 0 ? (gateProbe === 0) : false, `sent=${gateSent} probe=${gateProbe}`);
-  check('终态闸：静默回报标记 ok（引擎不再补发）', gn.ok === true ? (gn.via === 'final-gate-silent') : false);
-  const gf = await gateReporter({ taskId: 't-final', channel: 'qq', ok: true, summary: '弄好了，回归全绿，没有遗留问题。' });
-  check('终态闸：终态回报照常发 QQ', gateSent >= 1 ? (gf.via === 'qq-bridge') : false, `sent=${gateSent} via=${gf.via}`);
+
+  // ① 终态任务 + 正常总结文本 → 必发 QQ（2026-12-08 dt-mxeit52m 真实用例：
+  //    任务成功 + 工作会话收尾总结，含「现在/继续」等词也照发，不再被文本特征猜吞掉）。
+  const gt1 = await gateReporter({ taskId: 'dt-mxeit52m', channel: 'qq', ok: true, terminal: true, summary: '头条文章已经发布完成。回归测试也全部跑完，没有遗留问题。现在这条会话已经收尾，后续随时可以继续找我。' });
+  check('终态必报：真实场景（成功+收尾总结）发出 QQ', gateSent >= 1 ? (gt1.via === 'qq-bridge') : false, `sent=${gateSent} via=${gt1.via}`);
+  check('终态必报：回报 ok 且不带静默标记', gt1.ok === true ? (gt1.via !== 'final-gate-silent') : false);
+
+  // ② 终态 + 旁白特征文本（如「校验已加上…再冒烟验证」）也必发——状态说了算。
+  const gt2 = await gateReporter({ taskId: 't-term-narr', channel: 'qq', ok: true, terminal: true, summary: '校验已加上，语法通过。现在建立图片星座登记表，再冒烟验证拦截效果。' });
+  check('终态必报：旁白特征文本不拦终态任务', gateSent >= 2 ? (gt2.via === 'qq-bridge') : false, `sent=${gateSent} via=${gt2.via}`);
+
+  // ③ 终态 + 空文本 → 记日志不发。
+  const sentBeforeEmpty = gateSent;
+  const ge = await gateReporter({ taskId: 't-term-empty', channel: 'qq', ok: true, terminal: true, summary: '' });
+  check('终态空文本：不发 QQ', gateSent === sentBeforeEmpty);
+  check('终态空文本：静默且有标记', ge.ok === true ? (ge.via === 'terminal-empty-silent') : false);
+  check('终态空文本：日志可见', gateLogs.some((m) => m.includes('t-term-empty')) ? gateLogs.some((m) => m.includes('终态空文本')) : false);
+
+  // ④ 非终态 + 旁白 → 静默（文本特征闸只管这种中间回报场景）。
+  const sentBeforeNarr = gateSent;
+  const probeBeforeNarr = gateProbe;
+  const gn = await gateReporter({ taskId: 't-narr', channel: 'qq', ok: true, terminal: false, summary: '校验已加上，语法通过。现在建立图片星座登记表，再冒烟验证拦截效果。' });
+  check('非终态旁白：探针与 QQ 都不发', (gateSent === sentBeforeNarr) ? (gateProbe === probeBeforeNarr) : false, `sent=${gateSent} probe=${gateProbe}`);
+  check('非终态旁白：静默标记 final-gate-silent', gn.ok === true ? (gn.via === 'final-gate-silent') : false);
+  check('非终态旁白：日志写明已静默', gateLogs.some((m) => m.includes('t-narr')) ? gateLogs.some((m) => m.includes('已静默')) : false);
+
+  // ⑤ 失败任务 → 照发（哪怕文本像旁白）。
+  const sentBeforeFail = gateSent;
+  const gfail = await gateReporter({ taskId: 't-fail', channel: 'qq', ok: false, terminal: true, summary: '任务停下来在等人确认，本次派发不再继续监控' });
+  check('失败任务：照发 QQ', gateSent === sentBeforeFail + 1 ? (gfail.via === 'qq-bridge') : false, `sent=${gateSent} via=${gfail.via}`);
 }
 
 /* ── 6. 静态检查：回报链路先口语化；纯文字出口不进语音支线 ───────────────── */

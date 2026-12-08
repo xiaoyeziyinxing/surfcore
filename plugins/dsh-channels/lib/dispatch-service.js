@@ -1050,10 +1050,11 @@ export function reportResidueHit(text) {
   return false;
 }
 
-/* ── 只报终态闸（2026-12-07 主人反馈：工作会话的过程旁白流进了 QQ）────────────
- *  工作会话边干活边说的「校验已加上/现在建立…再冒烟验证」这类进行时旁白，
- *  被回报链路当成终态结果发进了主人 QQ。此闸定死：只有终态收尾才发 QQ，
- *  进行时旁白一律只记日志；拿不准是不是终态时静默不发（细节在 DSH 可查）。
+/* ── 只报终态闸（2026-12-08 修：状态优先，终态必报）──────────────────────────
+ *  2026-12-07 加闸是为了拦工作会话的过程旁白，但按文本特征猜终态太严，
+ *  真收尾总结（含「现在/继续」等词、没踩中强终态词）被误吞（dt-mxeit52m）。
+ *  新铁律：任务已到终态（finish 后 onReport，ok:true 即终态）——文本非空就发，
+ *  不再拿文本猜；文本特征闸只用于没有终态信号的中间回报（本链路不经过）。
  */
 
 /** 进行时旁白标志：命中任一条就算「正在干活的叙述」，不是终态收尾。 */
@@ -1072,18 +1073,18 @@ export function isWorkNarration(raw) {
 }
 
 /**
- * 是否是任务终态收尾（2026-12-07 只报终态闸，回报链路专用）：
+ * 是否是任务终态收尾（2026-12-08 重定义：纯文本兜底判定，不再用于终态任务）。
  *   · 空摘要 → true（不是旁白，保持原有兜底句行为）；
- *   · 命中进行时旁白标志 → false（进行时叙述，不发 QQ，只记日志）；
- *   · 没有任何收尾标志 → false（拿不准是不是终态，静默不发）；
- *   · 有收尾标志且没有旁白标志 → true（终态总结，照常回报）。
+ *   · 命中进行时旁白标志 → false（进行时叙述，静默）；
+ *   · 其它 → true（2026-12-08 放宽：拿不准就发，宁漏旁白不吞收尾）。
+ *   FINAL_REPORT_RE 保留给需要「强收尾证据」的其它调用方；本函数仅用于无状态信号的中间回报。
  * 纯函数：只做正则匹配，不动配置、不发消息。冒烟直测。
  */
 export function isFinalReportText(raw) {
   const body = String(raw === undefined ? '' : raw).trim();
   if (body === '') return true;
   if (isWorkNarration(body) === true) return false;
-  return FINAL_REPORT_RE.test(body) === true;
+  return true;
 }
 
 /**
@@ -1260,13 +1261,22 @@ export function createDispatchReporter(deps) {
   }
 
   return async function reportToSurfcore(report) {
-    // 只报终态闸（2026-12-07）：成功回报里没有终态收尾（进行时旁白或看不准）一律静默不发，
-    // 只记日志；返回 ok 让引擎标记 reported，不重复补发。失败回报（ok=false）照发。
-    if (report.ok === true) {
-      const gateOk = isFinalReportText(report.summary);
-      if (gateOk === false) {
-        const gateTaskId = String(report.taskId === undefined ? '' : report.taskId);
-        note(`[派发] 回报是进行时旁白或看不准终态（${gateTaskId}），按只报终态闸静默不发（细节在 DSH 可查）`);
+    // 终态必报（2026-12-08）：状态优先于文本猜测。
+    //   · 终态（引擎 finish 后 onReport，带 terminal:true）+ 文本非空 → 必发，不猜是不是旁白；
+    //   · 终态 + 空文本 → 记日志不发；
+    //   · 失败（ok:false）→ 照发；
+    //   · 只有明确是进行时旁白且任务未到终态（terminal:false）才静默。
+    const gateTaskId = String(report.taskId === undefined ? '' : report.taskId);
+    const gateSummary = String(report.summary === undefined ? '' : report.summary);
+    const terminal = report.terminal === true;
+    if (terminal === true) {
+      if (gateSummary.trim() === '') {
+        note(`[派发] 任务 ${gateTaskId} 已到终态但回报文本为空，已静默（终态空文本），不占 QQ`);
+        return { ok: true, via: 'terminal-empty-silent', chunks: [] };
+      }
+    } else {
+      if (isWorkNarration(gateSummary) === true) {
+        note(`[派发] 任务 ${gateTaskId} 回报是进行时旁白，任务未到终态，已静默（终态判定为旁白，细节在 DSH 可查）`);
         return { ok: true, via: 'final-gate-silent', chunks: [] };
       }
     }
