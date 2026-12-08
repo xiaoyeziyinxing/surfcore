@@ -39,9 +39,13 @@ import { getSupervisor } from './supervisor.js';
 // soul 系统提示段（2026-12-05 阶段 A）：人格 order=260 required / 惦记 order=240。
 // soul.enabled !== true 时一个段都不挂（registerSoulSegments 内部直接返回）。
 import { registerSoulSegments } from './soul-index.js';
+// 日记自动提炼（2026-12-08）：每天到点从当天对话提炼一条。
+import { startDiaryScheduler } from './diary-auto.js';
+import { startAutoWatch } from './douyin-feed/tools.js';
 import { readChannels } from './store.js';
 
 import { appendFileSync, mkdirSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { homedir as _hd } from 'node:os';
 import { join as _jp } from 'node:path';
 function plog(msg) {
@@ -149,6 +153,35 @@ export function apply(ctx) {
   } catch (error) {
     plog(`[dsh-channels] 注册异常：${String(error ? error.message : error)}`);
   }
+  // V2 全量接管（2026-12-08）：channels.json memoryV2.takeover === true 时，
+  // 由 channel 直接调用 dsh-memory-v2 的 apply(ctx)——注入段/对话捕获/7工具/路由/分层定时
+  // 全部原样挂载，行为与独立插件完全一致。关 V2 插件前先开这个开关，避免双实例。
+  // 注意：apply 是同步函数，不能用 await；用顶层已 import 的 node 模块 + .then() 兜底。
+  try {
+    const mCfg = readChannels();
+    const takeover = mCfg && mCfg.memoryV2 && mCfg.memoryV2.takeover === true;
+    if (takeover === true) {
+      const dshHome = process.env.DSH_HOME || _jp(_hd(), '.dsh');
+      let v2Entry = _jp(dshHome, 'profiles', 'desktop', 'node_modules', 'dsh-memory-v2', 'v2-index.mjs');
+      const loadV2 = (entry) => import(pathToFileURL(entry).href);
+      loadV2(v2Entry).catch(() => {
+        const wsRoot = _jp(_hd(), 'Documents', 'deepseek-harness', 'default-workspace', 'dsh-memory-v2', 'v2-index.mjs');
+        v2Entry = fs.existsSync(wsRoot) ? wsRoot : v2Entry;
+        return loadV2(v2Entry);
+      }).then((v2mod) => {
+        if (v2mod && typeof v2mod.apply === 'function') {
+          v2mod.apply(ctx);
+          plog('[dsh-channels] V2 全量接管已挂载（apply(ctx)：注入/捕获/7工具/路由）');
+        } else {
+          plog('[dsh-channels] V2 全量接管失败：模块无 apply');
+        }
+      }).catch((error) => {
+        plog('[dsh-channels] V2 全量接管异常：' + String(error && error.message ? error.message : error));
+      });
+    }
+  } catch (error) {
+    plog(`[dsh-channels] V2 全量接管同步异常：${String(error ? error.message : error)}`);
+  }
 
   // soul 系统提示段（2026-12-05 阶段 A）：默认关，开了才挂人格段与惦记段。
   // 失败只记一行日志 —— soul 挂了不能连累通道层。
@@ -169,6 +202,13 @@ export function apply(ctx) {
     }
   } catch (error) {
     plog(`[dsh-channels] soul 段挂载异常：${String(error ? error.message : error)}`);
+  }
+
+  // 日记自动提炼（2026-12-08）：每小时检查，到点从当天对话提炼一条日记。
+  try {
+    startDiaryScheduler(plog);
+  } catch (error) {
+    plog('[dsh-channels] 日记自动提炼挂载失败：' + String(error ? error.message : error));
   }
 
   // 设置页数据面（可选）：webServer 服务在就挂，不在就跳过。
@@ -252,6 +292,15 @@ export function apply(ctx) {
     } catch (error) {
       plog(`[dsh-channels] 抖音行为初始化失败：${String(error ? error.message : error)}`);
     }
+    // 抖音自动刷 runtime（阶段 B）：douyinComments.autoWatch === true 才起 tick。
+    // 默认关：startAutoWatch 立刻返回空 dispose，不建定时器、不碰浏览器。
+    let disposeAutoWatch = null;
+    try {
+      disposeAutoWatch = startAutoWatch(plog);
+      if (typeof disposeAutoWatch === 'function') plog('[dsh-channels] 抖音自动刷 runtime 已挂载（autoWatch=false 时跳过）');
+    } catch (error) {
+      plog(`[dsh-channels] 抖音自动刷 runtime 初始化失败：${String(error ? error.message : error)}`);
+    }
     // 自启 + 巡检（bootstrap/supervisor）：延迟 3 秒等 DSH 就绪，之后每 60 秒健康探活。
     // dispose 时连同巡检定时器一起清掉，避免重载插件后双实例。
     let supervisor = null;
@@ -265,11 +314,15 @@ export function apply(ctx) {
       const originalDispose = dispose;
       return () => {
         try { if (supervisor) supervisor.dispose(); } catch { /* 清理失败不影响注销 */ }
+        try { if (disposeAutoWatch) disposeAutoWatch(); } catch { /* 清理失败不影响注销 */ }
         return originalDispose();
       };
     }
     if (supervisor) {
-      return () => { supervisor.dispose(); };
+      return () => {
+        try { if (disposeAutoWatch) disposeAutoWatch(); } catch { /* 清理失败不影响注销 */ }
+        supervisor.dispose();
+      };
     }
   } catch (error) {
     plog(`[dsh-channels] client API 挂载失败：${String(error ? error.message : error)}`);

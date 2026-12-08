@@ -133,7 +133,35 @@ try {
   const v3 = await call('PUT', '/voice', { voice: { route: 'bogus' } });
   check('PUT voice 非法 route 400', v3.status === 400, v3.data.code);
   check('PUT voice 非法 route code+hint', v3.data.code === 'BAD_ROUTE' ? Boolean(v3.data.hint) : false, v3.data.code);
-  await call('PUT', '/voice', { voice: { route: 'local', maxChars: 120 } });
+  // 新字段：styleId / styleInstructions 可写且回显。
+  const v4 = await call('PUT', '/voice', { voice: { styleId: 'tsundere', styleInstructions: '', character: 'liuying' } });
+  check('PUT voice styleId 200', v4.status === 200 ? v4.data.ok === true : false, v4.data.code);
+  check('PUT voice styleId 回显', v4.data.voice.styleId === 'tsundere', String(v4.data.voice.styleId));
+  const v5 = await call('PUT', '/voice', { voice: { styleId: 'gentle', styleInstructions: '小声一点，慢一点' } });
+  check('PUT voice styleInstructions 优先回显', v5.data.voice.styleId === 'gentle' ? v5.data.voice.styleInstructions === '小声一点，慢一点' : false, '');
+  await call('PUT', '/voice', { voice: { styleId: '', styleInstructions: '', character: '' } });
+
+  // 6.5 GET /voice/options：音色清单 + 18 情绪 + 当前值（结构断言）。
+  const vo = await call('GET', '/voice/options');
+  check('GET /voice/options 200', vo.status === 200, '');
+  check('GET /voice/options ok:true', vo.data.ok === true);
+  check('options voices 是数组', Array.isArray(vo.data.voices), '');
+  for (let i = 0; i < vo.data.voices.length; i += 1) {
+    const item = vo.data.voices[i];
+    const fieldsOk = typeof item.name === 'string' ? typeof item.seconds === 'number' : false;
+    check(`options voices[${i}] name/seconds 字段齐全`, fieldsOk ? Object.prototype.hasOwnProperty.call(item, 'description') : false, item.name);
+  }
+  check('options styles 18 项', Array.isArray(vo.data.styles) ? vo.data.styles.length === 18 : false, String(Array.isArray(vo.data.styles) ? vo.data.styles.length : -1));
+  const styleFieldsOk = vo.data.styles.every((s) => Boolean(s.id) ? Boolean(s.name) : false);
+  check('options styles 每项 id/name/emoji/instructions', styleFieldsOk ? Boolean(vo.data.styles[0].instructions) : false, vo.data.styles[0] ? vo.data.styles[0].id : '');
+  const styleText = JSON.stringify(vo.data.styles);
+  check('options styles 含 傲娇', styleText.indexOf('傲娇') >= 0);
+  check('options styles 含 tsundere id', styleText.indexOf('tsundere') >= 0);
+  check('options currentVoice 字段存在', Object.prototype.hasOwnProperty.call(vo.data, 'currentVoice'));
+  check('options currentStyleId 字段存在', Object.prototype.hasOwnProperty.call(vo.data, 'currentStyleId'));
+  check('options 无凭据回显', JSON.stringify(vo.data).indexOf('REAL-SECRET-TOKEN') < 0);
+  const voWrongMethod = await call('POST', '/voice/options', {});
+  check('POST /voice/options 405', voWrongMethod.status === 405 ? voWrongMethod.data.code === 'METHOD_NOT_ALLOWED' : false, voWrongMethod.data.code);
 
   // 7. test-tts：本地 TTS 大概率没起（冒烟环境）→ 必须结构化失败（ok:false + code + hint）。
   const t = await call('POST', '/voice/test-tts', { text: '冒烟测试' });
@@ -141,6 +169,48 @@ try {
   check('test-tts ok 是布尔', typeof t.data.ok === 'boolean', t.data.ok === true ? `合成成功（${t.data.detail}）` : t.data.code);
   if (t.data.ok === false) {
     check('test-tts 失败带 code+hint', Boolean(t.data.code) ? Boolean(t.data.hint) : false, t.data.code);
+  }
+
+  // 7.5 synthesize 情绪透传：起一个一次性 mock TTS 抓 POST body。
+  //     styleId 非空 → body 必须含 instructions（内置表文案）；styleInstructions 非空 → 优先自定义；styleId 空 → 不发 instructions。
+  const { synthesize, resolveInstructions, findStyle } = await import('../lib/voice.js');
+  check('findStyle tsundere 命中', findStyle('tsundere') ? findStyle('tsundere').name === '傲娇' : false, '');
+  check('findStyle 未知 id → null', findStyle('nope') === null);
+  check('resolveInstructions 自定义优先', resolveInstructions({ styleId: 'tsundere', styleInstructions: '自定义念法' }) === '自定义念法');
+  check('resolveInstructions 内置回退', resolveInstructions({ styleId: 'tsundere' }).indexOf('不饶人') >= 0);
+  check('resolveInstructions 空 → 空串', resolveInstructions({ styleId: '', styleInstructions: '' }) === '');
+
+  let mockLastBody = null;
+  const mockWav = Buffer.alloc(80); // 80 字节 > 44，过 TTS_EMPTY_AUDIO 门槛
+  const mockServer = http.createServer((mreq, mres) => {
+    let chunks = [];
+    mreq.on('data', (c) => chunks.push(c));
+    mreq.on('end', () => {
+      try { mockLastBody = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { mockLastBody = { parse: false }; }
+      mres.writeHead(200, { 'content-type': 'audio/wav', 'x-duration-ms': '500', 'x-cached': '0' });
+      mres.end(mockWav);
+    });
+  });
+  await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+  const mockPort = mockServer.address().port;
+  const mockOut = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'channels-emo-')), 'out');
+  const mkCfg = (styleId, styleInstructions) => ({
+    enabled: true, route: 'local', localUrl: `http://127.0.0.1:${mockPort}`, timeoutMs: 5000, maxChars: 120, character: 'liuying', outDir: mockOut, styleId, styleInstructions,
+  });
+  try {
+    const r1 = await synthesize(mkCfg('tsundere', ''), { text: '情绪透传冒烟' });
+    check('synthesize（styleId）200', r1.ok === true, r1.code ? r1.code : '');
+    check('synthesize body 含 instructions', Boolean(mockLastBody.instructions), mockLastBody ? String(mockLastBody.instructions).slice(0, 20) : 'no-body');
+    check('synthesize instructions 是傲娇文案', mockLastBody ? mockLastBody.instructions === findStyle('tsundere').instructions : false, '');
+    check('synthesize body 仍带 character', Boolean(mockLastBody.character), String(mockLastBody.character));
+    const r2 = await synthesize(mkCfg('', '自定义情绪描述文本'), { text: '情绪透传冒烟' });
+    check('synthesize（styleInstructions）优先自定义', mockLastBody ? mockLastBody.instructions === '自定义情绪描述文本' : false, '');
+    check('自定义情绪缓存键不同（不复用旧音频）', r2.path !== r1.path, `${r1.path !== r2.path ? '不同文件' : '同文件!'}`);
+    const r3 = await synthesize(mkCfg('', ''), { text: '情绪透传冒烟' });
+    check('synthesize（无情绪）不带 instructions', mockLastBody ? mockLastBody.instructions === undefined : false, String(mockLastBody ? mockLastBody.instructions : 'no-body'));
+    check('无情绪缓存键与傲娇不同（各情绪各一份文件）', r3.path !== r1.path, r3.path !== r1.path ? '不同文件' : '同文件!');
+  } finally {
+    mockServer.close();
   }
 
   // 8. 404 / 405 / 415 / 跨站结构化。

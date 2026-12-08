@@ -1086,6 +1086,43 @@ window.__ModuleLoader__.load({
       const [moduleFound, setModuleFound] = useState(null);
       const [busy, setBusy] = useState(false);
       const [msg, setMsg] = useState(null);
+      const [aiEnabled, setAiEnabled] = useState(false);
+      const [aiMode, setAiMode] = useState("session");
+      const [aiModel, setAiModel] = useState("");
+      const [aiBase, setAiBase] = useState("");
+      const [aiKey, setAiKey] = useState("");
+      const [aiHasKey, setAiHasKey] = useState(false);
+      const [aiConf, setAiConf] = useState("0.6");
+
+      const loadAi = useCallback(async () => {
+        try {
+          const r = await fetch("/dsh-channels/api/memory-v2/aiscope", { headers: { accept: "application/json" } });
+          const d = await r.json();
+          if (d && d.ok === true && d.scope) {
+            const s = d.scope;
+            setAiEnabled(s.enabled === true);
+            setAiMode(s.mode === "api" ? "api" : "session");
+            setAiConf(String(s.confidence != null ? s.confidence : 0.6));
+            const first = (s.apis && s.apis[0]) ? s.apis[0] : null;
+            setAiModel(first && first.model ? first.model : "");
+            setAiBase(first && first.base ? first.base : "");
+            setAiHasKey(first ? first.hasKey === true : false);
+            setAiKey("");
+          }
+        } catch {}
+      }, []);
+      const saveAi = useCallback(async () => {
+        try {
+          const apis = (aiBase || aiModel || aiKey) ? [{ name: "primary", base: aiBase, model: aiModel, key: aiKey }] : [];
+          const r = await fetch("/dsh-channels/api/memory-v2/aiscope", {
+            method: "POST", headers: { "content-type": "application/json", accept: "application/json" },
+            body: JSON.stringify({ enabled: aiEnabled, mode: aiMode, confidence: parseFloat(aiConf) || 0.6, apis, selectedApi: "primary" }),
+          });
+          const d = await r.json();
+          setMsg({ kind: d && d.ok === true ? "ok" : "err", text: d && d.ok === true ? "✓ 记忆筛选模型配置已保存" : "✗ 保存失败" });
+          if (d && d.ok === true) void loadAi();
+        } catch (e) { setMsg({ kind: "err", text: "✗ 保存失败：" + (e && e.message ? e.message : "") }); }
+      }, [aiEnabled, aiMode, aiModel, aiBase, aiKey, aiConf, loadAi]);
 
       const load = useCallback(async () => {
         const r = await memoryV2Request(null);
@@ -1094,6 +1131,7 @@ window.__ModuleLoader__.load({
           setModuleLabel(typeof r.module === "string" ? r.module : "");
           setModuleFound(r.moduleFound === true);
           setStatus("ready");
+          void loadAi();
           return;
         }
         setStatus("unavailable");
@@ -1132,6 +1170,24 @@ window.__ModuleLoader__.load({
         }
         rows.push(h(Field, { label: "启用记忆关联", hint: "写入 channels.json 顶层 memoryV2Enabled；宿主重启后桥接回调生效" },
           h(Check, { checked: enabled, onChange: (e) => { void toggleEnabled(e.target.checked); } })));
+        rows.push(h("div", { className: "cqw-hint", style: { marginTop: "8px", borderTop: "1px solid rgba(255,255,255,.1)", paddingTop: "8px" } }, "记忆筛选模型（工作/感情自动分流）"));
+        rows.push(Field({ label: "启用 AI 判定", hint: "开启后按所选模型判定记忆归属；失败自动回落关键词" },
+          h(Check, { checked: aiEnabled, onChange: (e) => { setAiEnabled(e.target.checked); } })));
+        rows.push(Field({ label: "判定来源", hint: "跟随会话模型零成本；自定义 API 需填地址与模型" },
+          h("select", { className: "cqw-select", value: aiMode, onChange: (e) => { setAiMode(e.target.value); } },
+            h("option", { value: "session" }, "跟随当前对话模型"),
+            h("option", { value: "api" }, "自定义 API"))));
+        if (aiMode === "api") {
+          rows.push(Field({ label: "API 地址", hint: "OpenAI 兼容端点" },
+            h("input", { className: "cqw-input cqw-wide", value: aiBase, onChange: (e) => { setAiBase(e.target.value); }, placeholder: "https://api.xxx.com/v1" })));
+          rows.push(Field({ label: "模型名", hint: "如 gpt-4o-mini" },
+            h("input", { className: "cqw-input", value: aiModel, onChange: (e) => { setAiModel(e.target.value); }, placeholder: "gpt-4o-mini" })));
+          rows.push(Field({ label: "API Key", hint: aiHasKey ? "已保存，留空不变" : "填写密钥" },
+            h("input", { type: "password", className: "cqw-input", value: aiKey, onChange: (e) => { setAiKey(e.target.value); }, placeholder: aiHasKey ? "已保存，留空不变" : "API Key" })));
+        }
+        rows.push(Field({ label: "置信度阈值", hint: "低于此值回落关键词判定" },
+          h("input", { className: "cqw-input", value: aiConf, onChange: (e) => { setAiConf(e.target.value); }, placeholder: "0.6" })));
+        rows.push(h("div", { className: "cqw-actions" }, h("button", { type: "button", className: "cqw-btn", onClick: () => { void saveAi(); } }, "保存记忆筛选设置")));
         if (msg !== null) {
           const cls = msg.kind === "ok" ? "cqw-msg cqw-ok" : "cqw-msg cqw-err";
           rows.push(h("div", { className: cls }, msg.text));
@@ -1141,6 +1197,152 @@ window.__ModuleLoader__.load({
       return h("div", { className: "cqw-card" },
         h("h4", null, "记忆关联（dsh-memory-v2）", h("span", { className: "cqw-badge" }, badge)),
         ...rows);
+    }
+    /* ── 记忆页签（2026-12-08）────────────────────────────────────── */
+    function MemorySection() {
+      const [status, setStatus] = useState("loading");
+      const [stats, setStats] = useState(null);
+      const [q, setQ] = useState("");
+      const [hits, setHits] = useState([]);
+      const [searching, setSearching] = useState(false);
+      const [err, setErr] = useState("");
+      useEffect(() => {
+        let alive = true;
+        (async () => {
+          try {
+            const r = await fetch("/dsh-channels/api/memory-stats", { headers: { accept: "application/json" } });
+            const d = await r.json();
+            if (!alive) return;
+            if (d && d.ok === true) { setStats(d); setStatus("ready"); }
+            else setStatus("unavailable");
+          } catch { if (alive) setStatus("unavailable"); }
+        })();
+        return () => { alive = false; };
+      }, []);
+      const doSearch = async () => {
+        const query = String(q || "").trim();
+        if (query === "") return;
+        setSearching(true); setErr("");
+        try {
+          const r = await fetch("/dsh-channels/api/memory-search?q=" + encodeURIComponent(query), { headers: { accept: "application/json" } });
+          const d = await r.json();
+          if (d && d.ok === true) setHits(Array.isArray(d.hits) ? d.hits : []);
+          else setErr(d && d.error ? d.error : "搜索失败");
+        } catch (e) { setErr("搜索失败：" + (e && e.message ? e.message : "")); }
+        setSearching(false);
+      };
+      if (status === "loading") return h("div", { className: "cqw-card" }, h("h4", null, "记忆"), h("div", { className: "cqw-hint" }, "读取中…"));
+      if (status === "unavailable") return h("div", { className: "cqw-card" }, h("h4", null, "记忆"), h("div", { className: "cqw-msg cqw-err" }, "记忆数据读取失败，请刷新重试。"));
+      const rows = [];
+      rows.push(h("p", null, "memory-v2 六层记忆分布与检索。数据全在本地。"));
+      if (stats && stats.count) {
+        rows.push(h("div", { className: "cqw-hint", style: { marginTop: "8px" } }, "领域 × 层级分布"));
+        rows.push(h("div", { className: "cqw-log" }, Object.keys(stats.count).filter((k) => stats.count[k] > 0).map((k, i) =>
+          h("div", { key: i }, k + " = " + stats.count[k]))));
+        if (stats.mood != null) rows.push(h("div", { className: "cqw-kv", style: { marginTop: "6px" } }, h("span", null, "心境层"), h("span", null, String(stats.mood) + " 条")));
+      }
+      rows.push(h("div", { className: "cqw-hint", style: { marginTop: "12px", borderTop: "1px solid rgba(255,255,255,.1)", paddingTop: "10px" } }, "检索记忆"));
+      rows.push(h("div", { style: { display: "flex", gap: "8px", marginTop: "6px" } },
+        h("input", { className: "cqw-input cqw-wide", value: q, placeholder: "输入要回忆的内容，如「人格红线」", onChange: (e) => { setQ(e.target.value); }, onKeyDown: (e) => { if (e.key === "Enter") { void doSearch(); } } }),
+        h(Btn, { kind: "primary", onClick: () => { void doSearch(); }, disabled: searching }, searching ? "搜索中…" : "搜索")));
+      if (err) rows.push(h("div", { className: "cqw-msg cqw-err" }, err));
+      if (hits.length) {
+        rows.push(h("div", { style: { marginTop: "10px" } }, hits.map((it, i) => h("div", { key: i, style: { borderTop: i ? "1px solid rgba(255,255,255,.08)" : "none", padding: "8px 0" } },
+          h("div", { className: "cqw-hint" }, "[" + (it.domain || "?") + "/" + (it.tier || "?") + "] 匹配 " + (it.score != null ? it.score : "")) ,
+          h("div", { style: { whiteSpace: "pre-wrap", fontSize: "12px", lineHeight: "19px", color: "var(--dsw-alias-label-secondary)" } }, String(it.text || "").slice(0, 500))))));
+      }
+      return h("div", { className: "cqw-card" }, h("h4", null, "记忆"), ...rows);
+    }
+
+    // memory-v2-card:end
+
+    /* ── 日记页签（2026-12-08）────────────────────────────────────── */
+    function DiarySection() {
+      const [status, setStatus] = useState("loading");
+      const [items, setItems] = useState([]);
+      const [openIdx, setOpenIdx] = useState(-1);
+      useEffect(() => {
+        let alive = true;
+        (async () => {
+          try {
+            const r = await fetch("/dsh-channels/api/diary", { headers: { accept: "application/json" } });
+            const d = await r.json();
+            if (!alive) return;
+            if (d && d.ok === true) { setItems(Array.isArray(d.items) ? d.items : []); setStatus("ready"); }
+            else setStatus("unavailable");
+          } catch { if (alive) setStatus("unavailable"); }
+        })();
+        return () => { alive = false; };
+      }, []);
+      if (status === "unavailable") return h("div", { className: "cqw-card" }, h("h4", null, "日记"), h("div", { className: "cqw-msg cqw-err" }, "日记数据读取失败，请刷新重试。"));
+      if (status === "loading") return h("div", { className: "cqw-card" }, h("h4", null, "日记"), h("div", { className: "cqw-hint" }, "读取中…"));
+      return h("div", { className: "cqw-card" },
+        h("h4", null, "日记", h("span", { className: "cqw-badge" }, items.length + " 天")),
+        h("p", null, "按天记录的摘录，存在 memory-v2 情感层。点开看全文。"),
+        items.length === 0 ? h("div", { className: "cqw-hint" }, "还没有日记。") : h("div", { style: { marginTop: "10px" } },
+          items.map((it, i) => h("div", { key: i, style: { borderTop: i ? "1px solid rgba(255,255,255,.08)" : "none", padding: "8px 0" } },
+            h("div", { style: { cursor: "pointer", display: "flex", gap: "8px", alignItems: "center" }, onClick: () => setOpenIdx(openIdx === i ? -1 : i) },
+              h("span", { style: { color: "var(--dsw-alias-label-primary)", fontWeight: 600 } }, it.date),
+              h("span", { className: "cqw-hint" }, openIdx === i ? "收起" : "展开")),
+            openIdx === i ? h("pre", { style: { whiteSpace: "pre-wrap", fontSize: "12px", lineHeight: "19px", margin: "6px 0 0", color: "var(--dsw-alias-label-secondary)" } }, it.text) : null))));
+    }
+
+    /* ── 心情页签（2026-12-08）────────────────────────────────────── */
+    function MoodSection() {
+      const [status, setStatus] = useState("loading");
+      const [cur, setCur] = useState(null);
+      const [dist, setDist] = useState([]);
+      const [recent, setRecent] = useState([]);
+      const [total, setTotal] = useState(0);
+      useEffect(() => {
+        let alive = true;
+        (async () => {
+          try {
+            const [r1, r2] = await Promise.all([
+              fetch("/dsh-channels/api/emotion", { headers: { accept: "application/json" } }).then((x) => x.json()).catch(() => null),
+              fetch("/dsh-channels/api/mood-dist", { headers: { accept: "application/json" } }).then((x) => x.json()).catch(() => null),
+            ]);
+            if (!alive) return;
+            let emoCur = null;
+            if (r1 && r1.ok === true) emoCur = r1.current || null;
+            if (r2 && r2.ok === true) {
+              setDist(Array.isArray(r2.dist) ? r2.dist : []);
+              setRecent(Array.isArray(r2.recent) ? r2.recent : []);
+              setTotal(Number(r2.total) || 0);
+              // 当前心情优先取记忆心境层最新一条；没有再回落到情绪状态
+              const lt = r2.latest || null;
+              if (lt && lt.mood) setCur({ mood: lt.mood, intensity: lt.intensity, at: lt.createdAt });
+              else if (emoCur) setCur(emoCur);
+              else setCur(null);
+              setStatus("ready");
+            } else { setCur(emoCur); setStatus("ready"); }
+          } catch { if (alive) setStatus("unavailable"); }
+        })();
+        return () => { alive = false; };
+      }, []);
+      if (status === "loading") return h("div", { className: "cqw-card" }, h("h4", null, "心情"), h("div", { className: "cqw-hint" }, "读取中…"));
+      if (status === "unavailable") return h("div", { className: "cqw-card" }, h("h4", null, "心情"), h("div", { className: "cqw-msg cqw-err" }, "心情数据读取失败，请刷新重试。"));
+      const rows = [];
+      rows.push(h("div", { style: { padding: "12px", border: "1px solid rgba(255,255,255,.1)", borderRadius: "8px", marginBottom: "12px" } },
+        h("div", { className: "cqw-hint" }, "当前心情"),
+        h("div", { style: { fontSize: "20px", fontWeight: 600, marginTop: "4px" } }, cur ? cur.mood : "无记录（自动跟随）"),
+        cur && cur.intensity != null ? h("div", { className: "cqw-hint", style: { marginTop: "2px" } }, "强度 " + cur.intensity + (cur.at ? "　" + new Date(cur.at).toLocaleString() : "")) : null));
+      rows.push(h("div", { className: "cqw-hint" }, "心情分布（心境层共 " + total + " 条）"));
+      if (dist.length === 0) rows.push(h("div", { className: "cqw-hint" }, "还没有心情记录。"));
+      else {
+        const max = dist[0].count || 1;
+        rows.push(h("div", { style: { marginTop: "8px" } }, dist.map((d, i) => h("div", { key: i, style: { display: "flex", alignItems: "center", gap: "8px", margin: "4px 0" } },
+          h("span", { style: { minWidth: "56px", fontSize: "12px" } }, d.mood),
+          h("div", { style: { flex: 1, height: "14px", background: "rgba(255,255,255,.06)", borderRadius: "3px", overflow: "hidden" } },
+            h("div", { style: { width: Math.max(2, Math.round((d.count / max) * 100)) + "%", height: "100%", background: "rgba(120,160,255,.55)" } })),
+          h("span", { className: "cqw-hint", style: { minWidth: "64px", textAlign: "right" } }, d.count + (d.avgIntensity != null ? " · " + d.avgIntensity : ""))))));
+      }
+      if (recent.length) {
+        rows.push(h("div", { className: "cqw-hint", style: { marginTop: "14px", borderTop: "1px solid rgba(255,255,255,.1)", paddingTop: "10px" } }, "最近记录"));
+        rows.push(h("div", { className: "cqw-log" }, recent.map((m, i) => h("div", { key: i },
+          (m.mood || "") + (m.intensity != null ? "（" + m.intensity + "）" : "") + (m.createdAt ? "  " + new Date(m.createdAt).toLocaleString() : "") + (m.text ? "  " + m.text : "")))));
+      }
+      return h("div", { className: "cqw-card" }, h("h4", null, "心情"), ...rows);
     }
     // memory-v2-card:end
 
@@ -2525,6 +2727,14 @@ window.__ModuleLoader__.load({
           h(DouyinBehaviorCard),
           h(DispatchCard, { channel: "douyin", scope: "channel" }),
           h("div", { style: { height: "1px" } })) : h("p", null, "配置读取中…");
+      } else if (tab === "diary") {
+        body = h(DiarySection);
+      } else if (tab === "mood") {
+        body = h(MoodSection);
+      } else if (tab === "memory") {
+        body = h(MemorySection);
+      } else if (tab === "toutiao") {
+        body = h(ToutiaoSection);
       } else if (tab === "env") {
         body = h("div", null,
           h("div", { className: "cqw-card" },
@@ -2616,8 +2826,12 @@ window.__ModuleLoader__.load({
         ["qq", "QQ"],
         ["bili", "B站"],
         ["douyin", "抖音"],
-        ["env", "环境"],
+        ["diary", "日记"],
+        ["mood", "心情"],
+        ["memory", "记忆"],
+        ["toutiao", "头条"],
         ["voice", "语音"],
+        ["env", "环境"],
       ];
 
       const onQrConfirmed = useCallback(() => {
@@ -2640,6 +2854,48 @@ window.__ModuleLoader__.load({
           h("div", { className: "cqw-body" }, body)));
     }
 
+    /**
+     * 头条创作功能页（2026-12-08）：独立的 settings.section。
+     * 通用能力（不限领域）由 toutiao_* 五个工具提供；本页展示工具清单、
+     * 配图策略说明、发布前检查，并可一键复制「交给 agent 执行」的提示词。
+     */
+    function ToutiaoSection() {
+      const [msg, setMsg] = useState({ kind: "", text: "" });
+      const copy = (text) => {
+        try {
+          navigator.clipboard.writeText(text);
+          setMsg({ kind: "ok", text: "提示词已复制，粘到对话里就能让我跑整条链路。" });
+        } catch (e) {
+          setMsg({ kind: "err", text: "复制失败，请手动选中文本复制。" });
+        }
+      };
+      const tools = [
+        ["toutiao_topics", "通用选题", "领域不限：科技/汽车/星座/情感/健康/美食…返回标题、切入角度、人群、痛点、钩子"],
+        ["toutiao_outline", "写作蓝图", "标题备选、开头钩子、分段结构、结尾互动、配图建议、字数"],
+        ["toutiao_checklist", "改稿清单", "标题/开头/结构/语言/深度/合规逐项自查"],
+        ["toutiao_image_plan", "配图策略", "事实类→头条免费正版图库找图；玄学星座类→豆包/MiniMax 自生成图；图插在段落后、不堆积"],
+        ["toutiao_publish", "一键发布", "填标题正文→自动插图（分散）→预览并发布→确认发布；内置本地图防重复"],
+      ];
+      const prompt = "帮我用头条工具写一篇内容：领域【填领域】、主题【填主题】。按 toutiao_topics 选题 → toutiao_outline 出蓝图 → 写稿 → toutiao_checklist 改稿 → toutiao_image_plan 定配图（事实类找真实合法图，玄学星座类用 doubao_paint 生图）→ toutiao_publish 发布。配图放在对应段落后、不要堆在一起，发完去作品管理页核验带图、无重复。";
+      return h("div", { className: "cqw-app" },
+        h("div", { className: "cqw-head" },
+          h("h3", { className: "cqw-title" }, "头条创作（通用）"),
+          h("p", { className: "cqw-sub" }, "不限金融领域：自动选题 · 写稿蓝图 · 改稿清单 · 配图策略 · 一键发布带图。工具由 agent 调用，本页是能力与用法说明。")),
+        msg.text ? h("p", { className: "cqw-" + (msg.kind === "err" ? "err" : "hint") }, msg.text) : null,
+        h("h4", null, "可用工具"),
+        h("div", { className: "cqw-list" }, tools.map(([n, t, d]) =>
+          h("div", { key: n, className: "cqw-kv" },
+            h("span", null, t),
+            h("span", { className: "cqw-mono", title: d }, n)))),
+        h("h4", null, "配图规则"),
+        h("p", { className: "cqw-hint" }, "事实类（新闻/科技/财经/健康）用真实合法图：头条免费正版图库，或明确可商用的免费图库，保留出处；玄学/星座/情感类与真实事件无关，可用豆包/MiniMax 生成无水印图。每张图插在对应段落后，按顺序分散，不堆在开头。"),
+        h("h4", null, "发布前检查"),
+        h("p", { className: "cqw-hint" }, "① mp.toutiao.com 已在弹窗浏览器登录过（没登录会提示扫码）；② 标题≤30字、无绝对化用语；③ 正文600-1200字、文末有风险/娱乐提示；④ 发布后到作品管理页看是否带图、有无重复。"),
+        h("h4", null, "一键提示词"),
+        h("textarea", { readOnly: true, value: prompt, style: { width: "100%", minHeight: "110px", marginTop: "6px" } }),
+        h("button", { className: "cqw-btn", onClick: () => copy(prompt), style: { marginTop: "8px" } }, "复制提示词"));
+    }
+
     const inject = ["slots"];
     const NS = "dsh-channels";
 
@@ -2655,6 +2911,7 @@ window.__ModuleLoader__.load({
           ),
         "dsh-channels: settings section",
       );
+      // 头条创作不再单独占设置入口（2026-12-08）：已并入 Channels 的「头条」页签。
     }
 
     exports.apply = apply;

@@ -1,18 +1,21 @@
 /**
  * 抖音 通道适配器（必须开真实浏览器；没有公开发送接口）。
  *
- * ## 复用而不是重写
+ * ## 2026-12-02 第二棒：完全独立化
  *
- * 真正干活的是已装的 `dsh-douyin-watch` 包里的 `tools/im-send.mjs`：
- * 它起无头 Chrome、连 CDP、点开会话、粘正文、回车，再**回读**校验
- * 「我发的」里真的多出这条（抖音会静默吞消息，不回读等于不知道发没发）。
- * 本适配器只做三件事：找到那个脚本、按它的参数格式调用、把 JSON 结果翻译成统一结构。
+ * 私信发送现在走**本包内置**的 lib/douyin-send/im-send.mjs：
+ *   · im-send.mjs  CDP 连 Chrome → 找会话 → 粘正文 → 回车 → 回读校验
+ *   · chrome.mjs   找浏览器/端口、起无头 Chrome、CDP 客户端（与 dsh-douyin-watch
+ *                  同源复制，含 profile 比对复用、反自动化检测等全部坑修复）
+ *   · paths.mjs    DOUYIN_HOME 注入（host 侧会设置环境变量）
  *
- * ## 为什么不复制一份进来
+ * 不再探测 dsh-douyin-watch：channels.json 的 douyin.imSend 只作显式覆盖。
+ * dsh-douyin-watch 停了/卸了完全不影响本包发送。
  *
- * 那份脚本依赖包内 `lib/chrome.mjs`（找 Chrome/Edge、端口、CDP 客户端）和
- * `lib/paths.mjs`（DOUYIN_HOME 注入）。复制进来就会变成「两份会漂移的实现」，
- * 而且升级第三方包时我们的副本不会跟着修。所以走**外部调用**，路径由向导探测。
+ * ## 为什么 delivered 才是判据
+ *
+ * 抖音私信实测：短消息（≤15 字）通过率高，长消息/带链接的经常被静默吞。
+ * 所以回读「我发的」里真的多出这条才算数，ok=true 不等于对方收到。
  *
  * ## 编码约定
  *
@@ -24,6 +27,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
+const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOME = process.env.USERPROFILE ? process.env.USERPROFILE : os.homedir();
 const DSH_HOME = process.env.DSH_HOME ? process.env.DSH_HOME : path.join(HOME, '.dsh');
 
@@ -57,8 +61,7 @@ function exists(p) {
  * ⚠️ 2026-12-02 实测的坑：这台机器上**真正在用的** home 是
  *   ~/.dsh/profiles/desktop/[PLACEHOLDER_DOUYIN_HOME]/
  * 而不是看起来更合理的 ~/.dsh/douyin-duty/。后者也有 chrome-profile，
- * 但**没有 owner.json / douyin_cookie.txt** —— 只按「目录存在」判定会选错，
- * 选错的后果是「状态显示就绪、发消息却不知道发给谁」。
+ * 但**没有 owner.json / douyin_cookie.txt** —— 只按「目录存在」判定会选错。
  *
  * 所以按**证据数量**打分：owner.json（认领过主人）> douyin_cookie.txt（登录过）
  * > chrome-profile（能起浏览器）。分高的才算。
@@ -138,7 +141,7 @@ export function readOwner(homeDir) {
   };
 }
 
-/** 已安装的浏览器候选（与 dsh-douyin-watch 的 lib/chrome.mjs 同序，便于诊断时对齐）。 */
+/** 已安装的浏览器候选（与内置 douyin-send/chrome.mjs 同序，便于诊断时对齐）。 */
 function browserCandidates() {
   const out = [];
   const envBrowser = String(process.env.DOUYIN_BROWSER ? process.env.DOUYIN_BROWSER : '').trim();
@@ -176,53 +179,17 @@ export function findBrowser(explicit) {
   return '';
 }
 
-/** 在已装插件里找 dsh-douyin-watch 的 im-send.mjs。
- *
- * 拆包后（2026-12-02）探测顺序：
- *   ① 显式路径（channels.json 的 douyin.imSend）
- *   ② import.meta.resolve('dsh-douyin-watch')：两包装在同一个 node_modules
- *      （DSH profile 根）时直接命中 —— 标准形态，不再靠目录名猜
- *   ③ 兜底：扫 DSH_HOME 下 profiles 各 profile 的 node_modules
+/**
+ * 定位 im-send.mjs。独立化后只有两种来源：
+ *   ① 显式覆盖：channels.json 的 douyin.imSend
+ *   ② 本包内置 lib/douyin-send/im-send.mjs（默认，不再依赖 dsh-douyin-watch）
  */
 export function findImSend(explicit) {
   if (explicit) {
     if (exists(explicit)) return explicit;
   }
-  let pkgUrl = '';
-  try {
-    pkgUrl = import.meta.resolve('dsh-douyin-watch');
-  } catch {
-    pkgUrl = '';
-  }
-  if (pkgUrl) {
-    try {
-      const pkgDir = path.dirname(fileURLToPath(pkgUrl));
-      const p = path.join(pkgDir, 'tools', 'im-send.mjs');
-      if (exists(p)) return p;
-    } catch {
-      /* resolve 失败继续走兜底 */
-    }
-  }
-  const roots = [];
-  roots.push(path.join(DSH_HOME, 'profiles'));
-  const names = ['desktop', 'web', 'default'];
-  for (let i = 0; i < roots.length; i += 1) {
-    for (let j = 0; j < names.length; j += 1) {
-      const p = path.join(roots[i], names[j], 'node_modules', 'dsh-douyin-watch', 'tools', 'im-send.mjs');
-      if (exists(p)) return p;
-    }
-    // 再扫一遍 profiles 下所有目录（profile 名可能不是 desktop/web）
-    let dirs = [];
-    try {
-      dirs = fs.readdirSync(roots[i]);
-    } catch {
-      dirs = [];
-    }
-    for (let k = 0; k < dirs.length; k += 1) {
-      const p = path.join(roots[i], dirs[k], 'node_modules', 'dsh-douyin-watch', 'tools', 'im-send.mjs');
-      if (exists(p)) return p;
-    }
-  }
+  const local = path.join(HERE, 'douyin-send', 'im-send.mjs');
+  if (exists(local)) return local;
   return '';
 }
 
@@ -244,13 +211,13 @@ export async function status(cfg) {
 
   const problems = [];
   if (!hasProfile) problems.push('浏览器 profile 不存在（还没登录过抖音）');
-  if (!imSend) problems.push('找不到 dsh-douyin-watch 的 tools/im-send.mjs（那个包没装）');
+  if (!imSend) problems.push('内置 tools/douyin-send/im-send.mjs 不见了（装漏文件）');
   if (!browser) problems.push('没找到 Chrome/Edge');
   if (!owner.ok) problems.push('还没认领主人（owner.json 缺失，不知道该发给谁）');
 
   if (problems.length) {
     let fix = 'node dsh-channels/tools/channels.mjs setup --only douyin';
-    if (!imSend) fix = 'plugin_manager install_bundle target="dsh-douyin-watch" 装完再跑 setup';
+    if (!imSend) fix = '重新安装 dsh-channels 插件（内置发送脚本缺失）';
     else if (!hasProfile) fix = '在抖音插件里点「保存登录」（会开一个有头浏览器，你手动扫码登录一次）';
     else if (!owner.ok) fix = '在抖音插件里点开你和它的私信会话，再点「认领主人」';
     return {
@@ -278,7 +245,7 @@ export async function status(cfg) {
 }
 
 /**
- * 调用 im-send.mjs 并解析它打印的那一行 JSON。
+ * 调用内置 im-send.mjs 并解析它打印的那一行 JSON。
  *
  * 注意：它可能打印多行（缩进 JSON，见脚本里 `JSON.stringify(o, null, 1)`）。
  * 所以不能按行取最后一行，得从第一个 `{` 到最后一个 `}` 截出来再 parse。
@@ -292,7 +259,7 @@ function runImSend(imSendPath, args, homeDir, timeoutMs) {
     let child = null;
     try {
       child = spawn(process.execPath, [imSendPath, ...args], {
-        cwd: path.dirname(path.dirname(imSendPath)),
+        cwd: path.dirname(imSendPath),
         env,
         windowsHide: true,
       });
@@ -366,12 +333,9 @@ function runImSend(imSendPath, args, homeDir, timeoutMs) {
  * 发送。
  *
  * target 支持：
- *   · 'owner'（默认）→ 发给配置里的 owner（抖音侧靠昵称，见 dsh-douyin-watch 的 cfg.owner）
+ *   · 'owner'（默认）→ 发给配置里的 owner（抖音侧靠昵称，见 owner.json）
  *   · 任意昵称        → --to <昵称>
  *   · 'id:<sec_uid>'  → --to-id <sec_uid>（同名时用这个）
- *
- * ⚠️ 抖音私信实测：短消息（≤15 字）通过率高，长消息/带链接的经常被静默吞。
- *    所以 delivered 才是判据，ok=true 不等于对方收到。
  */
 export async function send(cfg, options) {
   const picked = resolveHome(String(cfg.homeDir ? cfg.homeDir : ''));
@@ -382,8 +346,8 @@ export async function send(cfg, options) {
       ok: false,
       channel: 'douyin',
       code: 'NO_IM_SEND',
-      error: '找不到 dsh-douyin-watch 的 tools/im-send.mjs',
-      hint: '先装 dsh-douyin-watch，然后 node dsh-channels/tools/channels.mjs setup --only douyin',
+      error: '内置的 lib/douyin-send/im-send.mjs 不见了（装漏文件）',
+      hint: '重新安装 dsh-channels 插件（plugin_manager install_bundle）',
     };
   }
   const target = String(options.target ? options.target : 'owner').trim();
@@ -410,7 +374,7 @@ export async function send(cfg, options) {
         channel: 'douyin',
         code: 'NO_OWNER_NAME',
         error: '还没设置抖音侧的主人昵称（target=owner 时要用它去会话列表里找人）',
-        hint: '在 dsh-douyin-watch 里认领主人，或在 channels.json 的 douyin.ownerName 填上那个昵称',
+        hint: '认领主人（owner.json），或在 channels.json 的 douyin.ownerName 填上那个昵称',
       };
     }
     args.push('--to', owner);

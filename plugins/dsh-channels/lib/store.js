@@ -291,6 +291,58 @@ function mergeDeep(base, over) {
   return out;
 }
 
+// toutiao 段（2026-12-06）：发微头条开关与额度。默认关。
+function readToutiao(raw) {
+  const d = {
+    enabled: false,
+    maxChars: 1000,
+    maxImages: 9,
+    perHour: 3,
+    perDay: 10,
+    dedupeHours: 168,
+    bannedWords: '',
+    timeoutMs: 180000,
+    homeDir: '',
+    browser: '',
+  };
+  const src = isPlainObject(raw) ? raw : {};
+  const keys = Object.keys(d);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    const v = src[k];
+    if (v !== undefined) d[k] = v;
+  }
+  d.enabled = d.enabled === true;
+  return d;
+}
+
+// toutiaoComments 段（2026-12-06）：头条评论开关与安全闸。默认关。
+function readToutiaoComments(raw) {
+  const d = {
+    enabled: false,
+    perSession: 5,
+    maxChars: 60,
+    perHour: 6,
+    perDay: 30,
+    dedupeHours: 168,
+    bannedWords: '',
+    withReplies: true,
+    maxComments: 20,
+    timeoutMs: 180000,
+    homeDir: '',
+    browser: '',
+  };
+  const src = isPlainObject(raw) ? raw : {};
+  const keys = Object.keys(d);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    const v = src[k];
+    if (v !== undefined) d[k] = v;
+  }
+  d.enabled = d.enabled === true;
+  return d;
+}
+
 export function readChannels() {
   const raw = readJson(CHANNELS_FILE, {});
   const merged = mergeDeep(emptyConfig(), raw);
@@ -302,6 +354,9 @@ export function readChannels() {
   merged.soul = readSoul(isPlainObject(merged.soul) ? merged.soul : {});
   // douyinComments 段单独归一（2026-12-05 阶段 A）：缺字段补默认，enabled 只认严格 true。
   merged.douyinComments = readDouyinComments(isPlainObject(merged.douyinComments) ? merged.douyinComments : {});
+  // toutiao / toutiaoComments 段单独归一（2026-12-06）：缺字段补默认，enabled 只认严格 true。
+  merged.toutiao = readToutiao(isPlainObject(merged.toutiao) ? merged.toutiao : {});
+  merged.toutiaoComments = readToutiaoComments(isPlainObject(merged.toutiaoComments) ? merged.toutiaoComments : {});
   return merged;
 }
 

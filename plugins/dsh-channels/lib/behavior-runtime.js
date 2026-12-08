@@ -80,6 +80,20 @@ async function bindingSessionId(channel, note) {
       const one = hasChannel ? bindings[channel] : {};
       known = String(one.sessionId === undefined ? '' : one.sessionId).trim();
       chatPath = String(one.workspacePath === undefined ? '' : one.workspacePath).trim();
+      // 2026-12-06 绑定兜底：通道自己没绑工作区时回落 global.work 的绑定，
+      // 都没有才落 state 兜底目录——行为线不再开在野目录里。
+      if (chatPath === '') {
+        const g = isPlainObject(bindings) ? bindings.global : null;
+        const work = isPlainObject(g) ? g.work : null;
+        const workPath = isPlainObject(work) ? String(work.workspacePath === undefined ? '' : work.workspacePath).trim() : '';
+        if (workPath !== '') {
+          chatPath = workPath;
+          if (known === '') {
+            known = String(work.sessionId === undefined ? '' : work.sessionId).trim();
+          }
+          note(`[behavior] ${channel} 未绑工作区，回落 global.work：${chatPath}`);
+        }
+      }
     }
   } catch (error) {
     note(`[behavior] bindings 读取失败（${channel}），按无绑定处理：${shortError(error)}`);

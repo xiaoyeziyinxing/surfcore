@@ -1267,6 +1267,37 @@ export function createDispatchReporter(deps) {
     }
   }
 
+  /**
+   * 结论语音播报（2026-12-08 主人要求）：回报文字发完后，挑一句纯人话结论用语音念给主人。
+   * 只挑不含路径/字段名/符号的短句，≤80字；语音失败静默降级（文字已在，不丢回报）。
+   */
+  async function reportVoiceBroadcast(bridge, owner, chunks) {
+    try {
+      const cfg = readCfg();
+      // 开关：报告播报默认开；显式 false 关闭。
+      const bridgeCfg = plainObject(cfg.qqBridge) ? cfg.qqBridge : {};
+      if (bridgeCfg.reportVoiceBroadcast === false) return false;
+      if (typeof bridge.sendReply !== 'function') return false;
+      const BAD = /[\\/]|[A-Za-z]:|[\w-]+\.(js|mjs|ts|json|yml|log|md|png|jpg)|[{}[\]]|=>|==|[A-Za-z_]{4,}/;
+      let pick = '';
+      for (const one of chunks) {
+        const s = String(one === undefined ? '' : one).trim();
+        if (s === '' || s.length > 80) continue;
+        if (BAD.test(s)) continue;
+        // 优先挑带结论信号的句子
+        if (/成功|失败|搞定|好了|完成|全绿|通过|没成|卡在|遗留|没有|修好|可以了/.test(s)) { pick = s; break; }
+        if (pick === '') pick = s;
+      }
+      if (pick === '') return false;
+      const ok = await bridge.sendReply('private', owner, pick);
+      if (ok === true) note('[派发] 结论已语音播报：' + pick.slice(0, 40));
+      return ok === true;
+    } catch (error) {
+      note('[派发] 结论语音播报降级（不影响文字回报）：' + String(error === undefined ? '' : (error.message === undefined ? error : error.message)).slice(0, 100));
+      return false;
+    }
+  }
+
   /** 路径 2：dsh-channels 自己发 QQ（根治；2026-12-05 起回报只发文字，不走语音）。 */
   async function sendViaQQ(report, chunks) {
     const taskId = String(report.taskId === undefined ? '' : report.taskId);
@@ -1294,6 +1325,7 @@ export function createDispatchReporter(deps) {
       }
       if (sentAny === true) {
         note(`[派发] 已直发 QQ 回报（${taskId} / ${channel} / 主人QQ），纯文字 ${chunks.length} 条`);
+        await reportVoiceBroadcast(bridge, owner, chunks);
         return { ok: true, via: 'qq-bridge', chunks };
       }
       note(`[派发] 直发 QQ 回报失败（${taskId}）：OneBot 没发出任何一条`);

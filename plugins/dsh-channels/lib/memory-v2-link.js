@@ -374,7 +374,12 @@ export function createMemoryV2Link(opts = {}) {
     }
   }
 
-  return { enabled, buildContext, rememberChat, ensurePersonaKeys, ensurePersonaKeysOnce, readPersonaKey, v2Stats };
+  /** 原始内核访问器（2026-12-08 迁移）：供 channel 注册 v2_* 工具用。返回 { mod, instance } 或 null。 */
+  async function rawV2() {
+    const loaded = await loadV2();
+    return loaded;
+  }
+    return { enabled, buildContext, rememberChat, ensurePersonaKeys, ensurePersonaKeysOnce, readPersonaKey, v2Stats, rawV2 };
 }
 
 export default createMemoryV2Link;

@@ -71,12 +71,28 @@ function checkFiles() {
     ['lib/qq.js', 'QQ 适配器'],
     ['lib/bili.js', 'B站 适配器'],
     ['lib/douyin.js', '抖音适配器'],
+    ['lib/voice.js', '语音适配器（TTS + QQ 语音条）'],
     ['lib/setup.js', '首次运行向导'],
     ['lib/tools.js', 'DSH 工具注册'],
+    ['lib/client-api.js', '设置页数据面（/dsh-channels/api）'],
+    ['lib/http-guard-lite.js', 'HTTP 护栏（回环/同源）'],
+    ['lib/client.js', '设置页（client 半边）'],
     ['tools/channels.mjs', '命令行入口'],
     ['tools/channels-selftest.mjs', '自检脚本'],
+    ['tools/client-api-smoke.mjs', 'client API 冒烟脚本'],
+    ['lib/env-check.mjs', '环境体检器（第三棒）'],
+    ['lib/env-install.mjs', '一键安装器（第三棒）'],
+    ['tools/env-doctor.mjs', '环境体检 CLI'],
+    ['tools/env-install.mjs', '一键安装 CLI'],
+    ['tools/env-smoke.mjs', '环境功能冒烟'],
+    ['lib/bili-send/cli.mjs', 'B站 内置工具链入口'],
+    ['lib/bili-send/commands/dm.mjs', 'B站 私信（内置）'],
+    ['lib/bili-send/commands/comment.mjs', 'B站 评论（内置）'],
+    ['lib/bili-send/lib/outbound-guard.mjs', 'B站 出站身份闸（内置）'],
+    ['lib/douyin-send/im-send.mjs', '抖音私信发送（内置）'],
+    ['lib/douyin-send/chrome.mjs', '抖音 CDP 客户端（内置）'],
     ['cordis.patch.yml', 'bundle 挂载声明'],
-    ['package.json', '包清单'],
+    ['package.json', '包清单（含 dsh.client 段）'],
   ];
   const missing = [];
   for (let i = 0; i < files.length; i += 1) {
@@ -90,14 +106,14 @@ function checkFiles() {
   }
 }
 
-/** 依赖层：B站 通道的写操作依赖 surfcore 工具链（拆包后的 peer 探测）。 */
+/** 依赖层：B站 写操作走本包内置工具链（独立化后不再依赖 surfcore）。 */
 function checkBiliTools() {
   const cfg = readChannels();
   const r = resolveBiliTools(cfg.channels.bili.biliTools);
   if (r.ok) {
-    add('B站 工具链（surfcore）', true, `${maskPathIn(r.file)}（via ${r.via}）`, '');
+    add('B站 工具链（内置）', true, `${maskPathIn(r.file)}（via ${r.via}）`, '');
   } else {
-    add('B站 工具链（surfcore）', false, r.error, r.hint);
+    add('B站 工具链（内置）', false, r.error, r.hint);
   }
 }
 

@@ -1,0 +1,9 @@
+node_modules/
+_backups/
+*.bak*
+*.log
+__pycache__/
+.DS_Store
+
+*.new
+zz-*.txt

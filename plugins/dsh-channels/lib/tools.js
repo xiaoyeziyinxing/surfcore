@@ -26,6 +26,14 @@
  */
 import { send, doctor, readChannels, publicView, CHANNELS } from './index.js';
 import { setup, formatSetup } from './setup.js';
+// soul 四工具（2026-12-05 阶段 A）：soul.enabled === true 才注册，默认关。
+import { registerSoulTools } from './soul-tools.js';
+// 抖音评论两工具（2026-12-05 阶段 A）：douyinComments.enabled === true 才注册，默认关。
+import { registerDouyinCommentTools } from './douyin-comments/tools.js';
+import { registerDouyinFeedTools } from './douyin-feed/tools.js';
+// 头条三工具（2026-12-06）：toutiao.enabled / toutiaoComments.enabled === true 才注册，默认关。
+import { registerToutiaoTools } from './toutiao-comments/tools.js';
+import { registerGeneralTools } from './toutiao-general/tools.js';
 
 /** defineTool 由宿主提供；拿不到就用原样对象（同 douyin-watch 的兜底策略）。 */
 let defineTool = (spec) => spec;
@@ -224,6 +232,83 @@ export function registerChannelTools(ctx) {
     },
   });
 
+  // soul 四工具（2026-12-05 阶段 A）：soul_memory / soul_note / soul_diary / soul_goal。
+  // 默认关（channels.json 的 soul.enabled !== true）→ 这里什么都不做，
+  // 与改造前逐字节等价；工具名与 schema 与 dsh-agent-soul 完全一致。
+  try {
+    const cfg = readChannels();
+    const soulCfg = cfg ? cfg.soul : null;
+    const on = soulCfg ? soulCfg.enabled === true : false;
+    if (on) {
+      const soul = registerSoulTools(ctx, {
+        getSoulConfig: () => {
+          const now = readChannels();
+          return now ? now.soul : {};
+        },
+      });
+      for (let i = 0; i < soul.registered.length; i += 1) registered.push(soul.registered[i]);
+      for (let i = 0; i < soul.errors.length; i += 1) errors.push(soul.errors[i]);
+    }
+  } catch (error) {
+    errors.push(`soul 工具: ${errText(error)}`);
+  }
+
+  // 抖音评论两工具（2026-12-05 阶段 A）：douyin_comments_list / douyin_comment_reply。
+  // 默认关（channels.json 的 douyinComments.enabled !== true）→ 这里什么都不做，
+  // 与改造前逐字节等价；实现全部在本包 lib/douyin-comments/ 内，不依赖 dsh-douyin-watch。
+  try {
+    const dycfg = readChannels();
+    const dyCfg = dycfg ? dycfg.douyinComments : null;
+    const dyOn = dyCfg ? dyCfg.enabled === true : false;
+    if (dyOn) {
+      const dyc = registerDouyinCommentTools(ctx);
+      for (let i = 0; i < dyc.registered.length; i += 1) registered.push(dyc.registered[i]);
+      for (let i = 0; i < dyc.errors.length; i += 1) errors.push(dyc.errors[i]);
+    }
+  } catch (error) {
+    errors.push(`douyinComments 工具: ${errText(error)}`);
+  }
+
+  // 抖音自动刷两工具（阶段 B）：autoWatch === true 才注册，默认关，与手动评论工具共存。
+  try {
+    const feedCfg = readChannels();
+    const dyc = feedCfg ? feedCfg.douyinComments : null;
+    if (dyc && dyc.autoWatch === true) {
+      const feed = registerDouyinFeedTools(ctx);
+      for (let i = 0; i < feed.registered.length; i += 1) registered.push(feed.registered[i]);
+      for (let i = 0; i < feed.errors.length; i += 1) errors.push(feed.errors[i]);
+    }
+  } catch (error) {
+    errors.push(`douyinFeed 工具: ${errText(error)}`);
+  }
+  // 头条三工具（2026-12-06）：toutiao_send_weitoutiao / toutiao_comments_list / toutiao_comment_reply。
+  // 默认关（channels.json 的 toutiao / toutiaoComments 的 enabled !== true）→ 这里什么都不做，
+  // 与改造前逐字节等价；实现全部在本包 lib/toutiao-send/ 与 lib/toutiao-comments/ 内。
+  try {
+    const tcfg = readChannels();
+    const tt = tcfg ? tcfg.toutiao : null;
+    const ttc = tcfg ? tcfg.toutiaoComments : null;
+    const ttOn = (tt ? (tt.enabled === true) : false) ? true : ((ttc ? (ttc.enabled === true) : false) ? true : false);
+    if (ttOn) {
+      const ttreg = registerToutiaoTools(ctx);
+      for (let i = 0; i < ttreg.registered.length; i += 1) registered.push(ttreg.registered[i]);
+      for (let i = 0; i < ttreg.errors.length; i += 1) errors.push(ttreg.errors[i]);
+    }
+  } catch (error) {
+    errors.push(`toutiao 工具: ${errText(error)}`);
+  }
+  // 通用头条工具（不限领域）：toutiaoGeneral.enabled !== false 才注册，默认开。
+  try {
+    const gcfg = tcfg ? tcfg.toutiaoGeneral : null;
+    const gOn = gcfg ? (gcfg.enabled !== false) : true;
+    if (gOn) {
+      const greg = registerGeneralTools(ctx);
+      for (let i = 0; i < greg.registered.length; i += 1) registered.push(greg.registered[i]);
+      for (let i = 0; i < greg.errors.length; i += 1) errors.push(greg.errors[i]);
+    }
+  } catch (error) {
+    errors.push(`通用头条工具: ${errText(error)}`);
+  }
   return { ok: errors.length === 0, registered, errors };
 }
 

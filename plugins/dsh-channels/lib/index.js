@@ -159,11 +159,16 @@ export { readChannels, publicView, maskSecret, assertOwnerScope, CHANNELS };
 export {
   writeChannels,
   patchChannel,
+  patchVoice,
   channelsExists,
   CHANNELS_FILE,
   STATE_DIR,
   BACKUP_DIR,
   DEFAULT_OWNER_QQ,
+  voiceView,
+  VOICE_DEFAULTS,
 } from './store.js';
 export { setup, formatSetup } from './setup.js';
 export { registerChannelTools, channelSummary } from './tools.js';
+export { synthesize, sendVoice, sendAudioAsVoice, status as voiceStatus } from './voice.js';
+export { createChannelsApiHandler } from './client-api.js';

@@ -1103,6 +1103,196 @@ export function createChannelsApiHandler(guards) {
     }
   }
 
+  /**
+   * GET /mood-dist —— 心情分布（心情页签用，2026-12-08）。
+   * 聚合 memory-v2 心境层：各心情出现次数、平均强度、最近若干条。
+   */
+  async function onMoodDist(req, res) {
+    if (req.method !== 'GET') { json(res, 405, { ok: false, code: 'MOODDIST_METHOD', error: '只支持 GET' }); return; }
+    if ((await guard(req, res, false)) === false) return;
+    try {
+      const fsMod = await import('node:fs');
+      const pathMod = await import('node:path');
+      const osMod = await import('node:os');
+      const dshHome = process.env.DSH_HOME || pathMod.join(osMod.homedir(), '.dsh');
+      const mp = pathMod.join(dshHome, 'memory-v2', 'mood.jsonl');
+      if (!fsMod.existsSync(mp)) { json(res, 200, { ok: true, total: 0, dist: [], recent: [] }); return; }
+      const rows = fsMod.readFileSync(mp, 'utf8').split('\n').filter(Boolean);
+      const agg = new Map();
+      const all = [];
+      for (const line of rows) {
+        try {
+          const o = JSON.parse(line);
+          const m = String(o.mood || '').trim();
+          if (m === '') continue;
+          const it = Number(o.intensity);
+          const one = { mood: m, intensity: Number.isFinite(it) ? it : null, createdAt: o.createdAt || 0, text: String(o.text || '').slice(0, 120) };
+          all.push(one);
+          const cur = agg.get(m) || { mood: m, count: 0, sum: 0, n: 0 };
+          cur.count += 1;
+          if (Number.isFinite(it)) { cur.sum += it; cur.n += 1; }
+          agg.set(m, cur);
+        } catch {}
+      }
+      const dist = Array.from(agg.values()).map((x) => ({ mood: x.mood, count: x.count, avgIntensity: x.n > 0 ? Math.round((x.sum / x.n) * 100) / 100 : null })).sort((a, b) => b.count - a.count);
+      all.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      // 当前心情 = 心境层最新一条（2026-12-08：channel 的 emotion 状态可能为空，以记忆里的实际心情为准）
+      const latest = all.length ? all[0] : null;
+      json(res, 200, { ok: true, total: all.length, dist: dist.slice(0, 30), recent: all.slice(0, 15), latest });
+    } catch (error) {
+      json(res, 500, { ok: false, code: 'MOODDIST_READ', error: '读心情分布失败：' + String(error && error.message ? error.message : error) });
+    }
+  }
+
+  /**
+   * GET /memory-stats —— 记忆分布（记忆页签用）。
+   */
+  async function onMemoryStats(req, res) {
+    if (req.method !== 'GET') { json(res, 405, { ok: false, code: 'MEMSTAT_METHOD', error: '只支持 GET' }); return; }
+    if ((await guard(req, res, false)) === false) return;
+    try {
+      const inst = await memV2();
+      const raw = await inst.rawV2();
+      if (!raw || !raw.instance) { json(res, 500, { ok: false, code: 'MEMSTAT_UNAVAILABLE', error: '记忆内核不可用' }); return; }
+      const s = raw.instance.stats();
+      json(res, 200, { ok: true, count: s.count, mood: s.mood, dir: maskPathIn(String(s.dir || '')) });
+    } catch (error) {
+      json(res, 500, { ok: false, code: 'MEMSTAT_READ', error: '读记忆分布失败：' + String(error && error.message ? error.message : error) });
+    }
+  }
+
+  /**
+   * GET /memory-search?q= —— 记忆检索（记忆页签用）。
+   */
+  async function onMemorySearch(req, res) {
+    if (req.method !== 'GET') { json(res, 405, { ok: false, code: 'MEMSEARCH_METHOD', error: '只支持 GET' }); return; }
+    if ((await guard(req, res, false)) === false) return;
+    try {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      const q = String(u.searchParams.get('q') || '').trim();
+      if (q === '') { json(res, 400, { ok: false, code: 'MEMSEARCH_Q', error: '缺少查询词 q' }); return; }
+      const inst = await memV2();
+      const raw = await inst.rawV2();
+      if (!raw || !raw.instance) { json(res, 500, { ok: false, code: 'MEMSEARCH_UNAVAILABLE', error: '记忆内核不可用' }); return; }
+      const r = raw.instance.recall(q, { topN: 8 });
+      const hits = (r.candidates || []).filter((x) => x && !x.encrypted).slice(0, 8).map((c) => ({ domain: c.domain, tier: c.tier, score: c.score, text: c.text }));
+      json(res, 200, { ok: true, hits });
+    } catch (error) {
+      json(res, 500, { ok: false, code: 'MEMSEARCH_READ', error: '检索失败：' + String(error && error.message ? error.message : error) });
+    }
+  }
+
+  /**
+   * POST /diary/run —— 立即跑一次日记提炼（2026-12-08，测试/手动补写用）。
+   */
+  async function onDiaryRun(req, res) {
+    if (req.method !== 'POST') { json(res, 405, { ok: false, code: 'DIARYRUN_METHOD', error: '只支持 POST' }); return; }
+    if ((await guard(req, res)) === false) return;
+    try {
+      const mod = await import('./diary-auto.js');
+      const r = await mod.runDiaryTick({ log: (m) => { try { linkLog(m); } catch (e) {} } });
+      json(res, 200, { ok: r.ok === true, result: r });
+    } catch (error) {
+      json(res, 500, { ok: false, code: 'DIARYRUN', error: '日记提炼失败：' + String(error && error.message ? error.message : error) });
+    }
+  }
+
+  /**
+   * GET /diary —— 日记列表（2026-12-08 加页签用）。
+   * 从 memory-v2 emotional 各层读 source 含 soul:diary / soul-migrate:diary 的条目，按日期倒序。
+   */
+  async function onDiary(req, res) {
+    if (req.method !== 'GET') { json(res, 405, { ok: false, code: 'DIARY_METHOD', error: '只支持 GET' }); return; }
+    if ((await guard(req, res, false)) === false) return;
+    try {
+      const fsMod = await import('node:fs');
+      const pathMod = await import('node:path');
+      const osMod = await import('node:os');
+      const dshHome = process.env.DSH_HOME || pathMod.join(osMod.homedir(), '.dsh');
+      const md = pathMod.join(dshHome, 'memory-v2', 'emotional');
+      const items = [];
+      const tiers = ['long', 'surface', 'shallow', 'short', 'deep'];
+      for (const t of tiers) {
+        const p = pathMod.join(md, t + '.jsonl');
+        if (!fsMod.existsSync(p)) continue;
+        const rows = fsMod.readFileSync(p, 'utf8').split('\n').filter(Boolean);
+        for (const line of rows) {
+          try {
+            const o = JSON.parse(line);
+            const s = String(o.source || '');
+            if (!/soul(-migrate)?:diary:/.test(s)) continue;
+            const date = s.replace(/^soul(-migrate)?:diary:/, '').replace(/#.*$/, '');
+            items.push({ date, tier: t, text: String(o.text || '').slice(0, 4000), createdAt: o.createdAt });
+          } catch {}
+        }
+      }
+      items.sort((a, b) => String(b.date).localeCompare(String(a.date)));
+      json(res, 200, { ok: true, count: items.length, items: items.slice(0, 60) });
+    } catch (error) {
+      json(res, 500, { ok: false, code: 'DIARY_READ', error: '读日记失败：' + String(error && error.message ? error.message : error) });
+    }
+  }
+
+  /**
+   * GET/POST /memory-v2/aiscope —— 记忆筛选模型配置（2026-12-08 从 V2 星图页搬来）。
+   * 读写 ~/.dsh/memory-tiers/config.json 的 aiScope 段，与 V2 内核共用同一份配置；
+   * 关掉 V2 插件后由本端点提供设置能力。
+   */
+  async function onMemoryV2AiScope(req, res) {
+    if ((await guard(req, res, req.method === 'GET')) === false) return;
+    const cfgPath = path.join(DSH_HOME, 'memory-tiers', 'config.json');
+    const defaults = { enabled: false, mode: 'session', apis: [], selectedApi: '', fallbackKeyword: true, confidence: 0.6 };
+    const readScope = () => {
+      try {
+        const c = JSON.parse(fs.readFileSync(cfgPath, 'utf8').replace(/^\uFEFF/, ''));
+        const s = (c && typeof c.aiScope === 'object' && c.aiScope !== null) ? c.aiScope : {};
+        const out = { ...defaults, ...s };
+        out.apis = Array.isArray(s.apis) ? s.apis : [];
+        // 脱敏 key 只回是否已填
+        out.apis = out.apis.map((a) => ({ name: a.name, base: a.base, model: a.model, hasKey: !!a.key }));
+        return out;
+      } catch { return { ...defaults }; }
+    };
+    if (req.method === 'GET') {
+      json(res, 200, { ok: true, scope: readScope() });
+      return;
+    }
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, code: 'AISCOPE_METHOD', error: '只支持 GET / POST' });
+      return;
+    }
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch {
+      json(res, 400, { ok: false, code: 'AISCOPE_BODY', error: '请求体不是合法 JSON' });
+      return;
+    }
+    try {
+      const raw = fs.readFileSync(cfgPath, 'utf8');
+      const hasBom = raw.charCodeAt(0) === 0xFEFF;
+      const cfg = JSON.parse(raw.replace(/^\uFEFF/, ''));
+      const cur = { ...defaults, ...(cfg.aiScope || {}) };
+      const next = { ...cur };
+      for (const k of ['enabled', 'mode', 'selectedApi', 'fallbackKeyword', 'confidence']) {
+        if (body[k] !== undefined) next[k] = body[k];
+      }
+      if (Array.isArray(body.apis)) {
+        next.apis = body.apis.map((a) => {
+          const item = { name: String(a.name || ''), base: String(a.base || ''), model: String(a.model || '') };
+          // hasKey 且未传新 key → 保留旧 key
+          const old = (cur.apis || []).find((x) => x && x.name === item.name);
+          if (a.key) item.key = String(a.key);
+          else if (old && old.key) item.key = old.key;
+          return item;
+        }).filter((a) => a.name && a.base);
+      }
+      cfg.aiScope = next;
+      fs.writeFileSync(cfgPath, (hasBom ? '\uFEFF' : '') + JSON.stringify(cfg, null, 2), 'utf8');
+      json(res, 200, { ok: true, scope: readScope(), note: '记忆筛选模型配置已保存' });
+    } catch (error) {
+      json(res, 500, { ok: false, code: 'AISCOPE_SAVE', error: '保存失败：' + String(error && error.message ? error.message : error) });
+    }
+  }
+
   /** POST /memory-v2/context —— surfcore 桥接运行时回调（鉴权同其他端点）。
    *  返回 { ok, context }：context 为要注入的上下文块字符串；关闭/空文本/召回空都给 ''。 */
   async function onMemoryV2Context(req, res) {
@@ -2266,6 +2456,12 @@ export function createChannelsApiHandler(guards) {
       if (pathname === '/env-check') { await onEnvCheck(req, res); return; }
       if (pathname === '/env-install') { await onEnvInstall(req, res); return; }
       if (pathname === '/memory-v2') { await onMemoryV2(req, res); return; }
+  if (pathname === '/memory-v2/aiscope') { await onMemoryV2AiScope(req, res); return; }
+  if (pathname === '/diary') { await onDiary(req, res); return; }
+  if (pathname === '/diary/run') { await onDiaryRun(req, res); return; }
+  if (pathname === '/memory-stats') { await onMemoryStats(req, res); return; }
+  if (pathname === '/mood-dist') { await onMoodDist(req, res); return; }
+  if (pathname === '/memory-search') { await onMemorySearch(req, res); return; }
       if (pathname === '/memory-v2/context') { await onMemoryV2Context(req, res); return; }
       if (pathname === '/memory-v2/remember') { await onMemoryV2Remember(req, res); return; }
       if (pathname === '/emotion') { await onEmotion(req, res); return; }

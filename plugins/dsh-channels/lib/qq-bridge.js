@@ -44,7 +44,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { readChannels, writeChannels, maskSecret, maskPathIn, STATE_DIR } from './store.js';
-import { currentEmotion, recordEmotion, autoEmotionFromText } from './emotion-state.js';
+import { currentEmotion, recordEmotion, autoEmotionFromText, moodToStyleId } from './emotion-state.js';
+import { resolveInstructionsWithEmotion } from './voice.js';
 import { createMemoryV2Link } from './memory-v2-link.js';
 import { createDshClient, discoverDshBaseUrl, unwrap, getDispatchService } from './dispatch-service.js';
 import {
@@ -2273,6 +2274,27 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
    * 门禁通过才计入 streak：TTS 失败 +1、OneBot 拒收 +1、成功清零。
    * 本函数绝不抛错 —— 所有异常都折成「本轮降级文字」。
    */
+  /**
+   * 当前心情兜底（2026-12-08）：channel 自己的 emotion 状态可能为空，
+   * 而 memory-v2 心境层一直有记录 —— 取最新一条当当前心情，供语音情绪使用。
+   */
+  function moodFromMemoryV2() {
+    try {
+      // STATE_DIR = ~/.dsh/surfcore；memory-v2 在 ~/.dsh/memory-v2
+      const mp = path.join(path.dirname(STATE_DIR), 'memory-v2', 'mood.jsonl');
+      if (!fs.existsSync(mp)) return null;
+      const rows = fs.readFileSync(mp, 'utf8').split('\n').filter(Boolean);
+      for (let i = rows.length - 1; i >= 0; i -= 1) {
+        try {
+          const o = JSON.parse(rows[i]);
+          const m = String(o.mood || '').trim();
+          if (m) return { mood: m, intensity: Number(o.intensity) || 0.5 };
+        } catch (e) { /* 坏行跳过 */ }
+      }
+      return null;
+    } catch (e) { return null; }
+  }
+
   async function trySendVoiceReply(kind, targetId, fullText) {
     const out = { attempted: false, sent: false, keepText: true, reason: 'disabled' };
     try {

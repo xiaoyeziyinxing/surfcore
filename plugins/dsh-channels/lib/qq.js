@@ -332,6 +332,22 @@ export async function send(cfg, options) {
     }
   }
 
+  // dry：只验证网关可达 + 登录信息，不发任何消息（independence-test 用）。
+  if (options.dry === true) {
+    const probe = await onebotPost(cfg, 'get_login_info', {}, 8000);
+    if (!probe.ok) {
+      return { ok: false, channel: 'qq', code: probe.code, error: probe.error, hint: probe.hint };
+    }
+    const info = probe.body ? (probe.body.data ? probe.body.data : {}) : {};
+    return {
+      ok: true,
+      channel: 'qq',
+      code: 'DRY_RUN',
+      detail: `预检通过：网关可达、已登录 ${info.nickname ? info.nickname : '?'}（${info.user_id ? info.user_id : '?'}），未真的发送`,
+      hint: '',
+    };
+  }
+
   const action = kind === 'private' ? 'send_private_msg' : 'send_group_msg';
   const params = kind === 'private' ? { user_id: Number(id), message: text } : { group_id: Number(id), message: text };
   const sent = await onebotPost(cfg, action, params, 15000);

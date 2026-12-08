@@ -922,6 +922,9 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
     return [
       `【派发任务 ${record.taskId}】来源通道：${channelLabel(record.channel)}`,
       '请在当前工作区里独立完成下面这件事。不要反问、不要等确认，按你自己的判断做完。',
+      // superagent 工作纪律（2026-12-08 集成）：范围收敛 + 结构化求助
+      '只做这件事范围内的工作：明确要求之外的功能、设计选择、额外重构一律不碰；发现旁边的问题只在回报里提一句，不顺手改。',
+      '如果真遇到需要人拍板才能继续的设计决定，在回报开头单独写「需要你定：」加一句具体问题；不要把问题埋在过程里等对方猜。',
       '',
       text,
       '',
