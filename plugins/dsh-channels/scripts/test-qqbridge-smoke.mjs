@@ -120,7 +120,7 @@ fs.writeFileSync(SURF_CONFIG_TMP, `${JSON.stringify({
 /* ── 动态 import（env 已定型）────────────────────────────────────────────── */
 
 const modUrl = (rel) => pathToFileURL(path.join(PLUGIN_ROOT, rel)).href;
-const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, ONENESS_ANCHOR, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, normalizeQuickReply, simplifyForQQ, looksLikeEnglishThinking, detectDecisionReply, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS, DSH_HTTP_TIMEOUT_MS, QUICK_REPLY_MS, QUICK_REPLY_MIN_MS, QUICK_REPLY_MAX_MS, PENDING_REPLY_MAX, PENDING_REPLY_MAX_AGE_MS, PENDING_REPLY_MAX_SENDS, PENDING_REPLY_STALE_LOAD_MS, PENDING_REPLY_FINGERPRINT_WINDOW_MS, PENDING_REPLY_GIVEUP_NOTICE, SIMPLIFY_FALLBACK, INBOX_QUEUE_MAX, INBOX_QUEUE_TTL_MS, INBOX_QUEUE_NOTICE, DISPATCH_ACK, DISPATCH_ACK_POOLS, classifyDispatchAck, pickDispatchAck, ANCHOR_REF_LINE } = await import(modUrl('lib/qq-bridge.js'));
+const { createQqBridgeRuntime, bridgeStatusView, buildPrompt, ONENESS_ANCHOR, splitReply, shouldRespond, detectAtMe, extractEventText, deriveKey, readBridgeConfig, migrateAccessTokenIfMissing, migrateAccessTokenFromText, normalizeReplyTimeout, normalizeQuickReply, simplifyForQQ, endsWithContinuationPunct, voiceTailIsExtension, looksLikeEnglishThinking, detectDecisionReply, bridgeConfigDefaults, CONTEXT_SEPARATOR, REPLY_TIMEOUT_NOTICE, REPLY_TIMEOUT_MIN_MS, REPLY_TIMEOUT_MAX_MS, DSH_HTTP_TIMEOUT_MS, QUICK_REPLY_MS, QUICK_REPLY_MIN_MS, QUICK_REPLY_MAX_MS, PENDING_REPLY_MAX, PENDING_REPLY_MAX_AGE_MS, PENDING_REPLY_MAX_SENDS, PENDING_REPLY_STALE_LOAD_MS, PENDING_REPLY_FINGERPRINT_WINDOW_MS, PENDING_REPLY_GIVEUP_NOTICE, SIMPLIFY_FALLBACK, INBOX_QUEUE_MAX, INBOX_QUEUE_TTL_MS, INBOX_QUEUE_NOTICE, DISPATCH_ACK, DISPATCH_ACK_POOLS, classifyDispatchAck, pickDispatchAck, ANCHOR_REF_LINE } = await import(modUrl('lib/qq-bridge.js'));
 const { createChannelsApiHandler } = await import(modUrl('lib/client-api.js'));
 const { maskSecret } = await import(modUrl('lib/store.js'));
 const { decodeHistoryMessages, pickFreshMessages, readReplaySeen, replaySeenPatch, historyUrl, replayId } = await import(modUrl('lib/qq-replay.js'));
@@ -583,6 +583,52 @@ check('快速窗口：旧 seq 不冒充本轮回复（text 空）', staleResult.
 check('快速窗口：等满窗口返回 poll-timeout-empty', staleResult.waitState === 'poll-timeout-empty', `waitState=${staleResult.waitState}`);
 check('快速窗口：超窗返回当前基线 seq（=5）', staleResult.baselineSeq === 5, `baseline=${staleResult.baselineSeq}`);
 rtStale.stop();
+
+// ③a 语音漏尾复查（2026-12-09）：模型流式追加中途读到的是完整文本的前缀（停在逗号），
+// 等短窗重读拿到追加完成的完整文本，QQ 才不会把结尾「陪你耗着。」念丢。
+const voiceTailFull = '语音发了，听听看。嗯……你先说嘛，是想聊点轻松的，还是有心事？我今晚哪儿也不去，陪你耗着。';
+const voiceTailPartial = '语音发了，听听看。嗯……你先说嘛，是想聊点轻松的，还是有心事？我今晚哪儿也不去，';
+check('语音漏尾：续句标点识别（逗号结尾）', endsWithContinuationPunct(voiceTailPartial) === true, voiceTailPartial.slice(-12));
+check('语音漏尾：完整句不触发复查（句号结尾）', endsWithContinuationPunct(voiceTailFull) === false, voiceTailFull.slice(-12));
+check('语音漏尾：同 seq 延伸判定', voiceTailIsExtension(voiceTailPartial, voiceTailFull, 4347, 4347) === true, 'seq 4347');
+check('语音漏尾：新 seq 延伸判定', voiceTailIsExtension(voiceTailPartial, voiceTailFull, 4347, 4348) === true, 'seq 4347→4348');
+check('语音漏尾：非延伸文本不误判', voiceTailIsExtension(voiceTailPartial, '完全另一句话', 4347, 4348) === false, '另一句话');
+const vtLogs = [];
+let vtReads = 0;
+const vtPartialRec = { event: { type: 'assistant/message', seq: 4347, data: { message: { content: [{ type: 'text', text: voiceTailPartial }] } } } };
+const vtFullRec = { event: { type: 'assistant/message', seq: 4347, data: { message: { content: [{ type: 'text', text: voiceTailFull }] } } } };
+const rtTail = createQqBridgeRuntime({
+  log: (m) => vtLogs.push(String(m)),
+  readWaitValueImpl: async () => {
+    vtReads += 1;
+    const records = vtReads === 1 ? [vtPartialRec] : [vtFullRec];
+    return { running: false, reason: 'idle', output: { records } };
+  },
+  pollStepMs: 1,
+  tailSettleMs: 1,
+});
+const tailResult = await rtTail.pollReplyOnce('private:10001', Date.now(), 5000, 4300);
+check('语音漏尾：复查补全后文本与完整落盘一致', tailResult.text === voiceTailFull, `text=${tailResult.text}`);
+check('语音漏尾：复查确实重读了（wait 2 次）', vtReads === 2, `reads=${vtReads}`);
+check('语音漏尾：复查补全有日志（失败可见）', vtLogs.some((m) => m.includes('语音漏尾复查补全')) === true, vtLogs.join('｜'));
+rtTail.stop();
+// 复查重读失败（异常）时沿用原文本，不阻断回复。
+const rtTailFail = createQqBridgeRuntime({
+  log: () => {},
+  readWaitValueImpl: (() => {
+    let reads = 0;
+    return async () => {
+      reads += 1;
+      if (reads === 1) return { running: false, reason: 'idle', output: { records: [vtPartialRec] } };
+      throw new Error('网络抖动');
+    };
+  })(),
+  pollStepMs: 1,
+  tailSettleMs: 1,
+});
+const tailFailResult = await rtTailFail.pollReplyOnce('private:10001', Date.now(), 5000, 4300);
+check('语音漏尾：复查重读失败沿用原文本不卡死', tailFailResult.text === voiceTailPartial, `text=${tailFailResult.text}`);
+rtTailFail.stop();
 
 // ③b 正文护栏（2026-12-07 主人反馈）：英文思考当正文输出时不发 QQ，能回退就回退，不能回退就不发。
 const enguardRaw = 'User gave a task - referencing dsh-toutiao-finance plugin to learn from';

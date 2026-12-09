@@ -39,6 +39,10 @@ import { getSupervisor } from './supervisor.js';
 // soul 系统提示段（2026-12-05 阶段 A）：人格 order=260 required / 惦记 order=240。
 // soul.enabled !== true 时一个段都不挂（registerSoulSegments 内部直接返回）。
 import { registerSoulSegments } from './soul-index.js';
+// QQ 系统上下文段（2026-12-08）：时间行/派发规则挂 systemPrompt，不进消息正文。
+import { registerQqContextSegments } from './prompt-context.js';
+// 全局情绪段（2026-12-09）：此刻心情 + 锚定引用，两个通道都注入（DSH 界面也有情绪）。
+import { registerGlobalEmotionSegments } from './ui-emotion.js';
 // 日记自动提炼（2026-12-08）：每天到点从当天对话提炼一条。
 import { startDiaryScheduler } from './diary-auto.js';
 import { startAutoWatch } from './douyin-feed/tools.js';
@@ -202,6 +206,29 @@ export function apply(ctx) {
     }
   } catch (error) {
     plog(`[dsh-channels] soul 段挂载异常：${String(error ? error.message : error)}`);
+  }
+
+  // QQ 系统上下文段（2026-12-08）：主人原话之外的东西走 systemPrompt，不塞进消息体。
+  try {
+    const bridge = getQqBridge(plog);
+    const seg = registerQqContextSegments(ctx, {
+      log: plog,
+      getTurnState: () => (typeof bridge.currentTurnState === 'function' ? bridge.currentTurnState() : {}),
+      getDispatchLine: () => '聊天还是活儿自己定，不必查记忆：聊天就回；是活儿（要动手做的）只回一行 JSON：{"dispatch":true,"text":"任务原文"}，别的字都别写；拿不准当聊天。',
+    });
+    if (seg.ok === true) plog('[dsh-channels] QQ 系统上下文段已挂载：' + seg.segments.join(' / '));
+  } catch (error) {
+    plog('[dsh-channels] QQ 系统上下文段挂载失败：' + String(error ? error.message : error));
+  }
+
+  // 全局情绪段（2026-12-09）：此刻心情（order 257）+ 锚定引用（order 256），
+  // 两个通道都挂——DSH 界面会话也拿到情绪与对齐口径，不再平淡。
+  // 情绪推进仍由 QQ 桥每轮 recordEmotion 负责，两边共享 channels-emotion.json。
+  try {
+    const eg = registerGlobalEmotionSegments(ctx, { log: plog });
+    if (eg.ok === true) plog('[dsh-channels] 全局情绪段已挂载：' + eg.segments.join(' / '));
+  } catch (error) {
+    plog('[dsh-channels] 全局情绪段挂载失败：' + String(error ? error.message : error));
   }
 
   // 日记自动提炼（2026-12-08）：每小时检查，到点从当天对话提炼一条日记。
