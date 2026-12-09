@@ -40,7 +40,7 @@ function check(name, cond) {
 /* ── 1. reporter：405 → 降级自发 QQ（旧桥只有 sendReply 的兼容路径） ─────── */
 {
   const sent = [];
-  const cfg = { owner: { qq: '1427162657' }, dispatchReportSecret: 's' };
+  const cfg = { owner: { qq: '1427162657' }, dispatchReportSecret: 's', qqBridge: { reportVoiceBroadcast: false } };
   const fetchImpl = async () => ({ ok: false, status: 405, body: { cancel: async () => {} } });
   const bridgeFactory = async () => () => ({
     sendReply: async (kind, target, text) => {
@@ -68,7 +68,7 @@ function check(name, cond) {
 {
   let probeBody = null;
   let sentCount = 0;
-  const cfg = { owner: { qq: '1427162657' } };
+  const cfg = { owner: { qq: '1427162657' }, qqBridge: { reportVoiceBroadcast: false } };
   const fetchImpl = async (url, init) => {
     try { probeBody = JSON.parse(String(init.body)); } catch { probeBody = null; }
     return { ok: true, status: 200, json: async () => ({ ok: true }) };
@@ -110,7 +110,7 @@ function check(name, cond) {
 
   // 空摘要兜底（自发路径）
   const sent = [];
-  const cfg = { owner: { qq: '1427162657' } };
+  const cfg = { owner: { qq: '1427162657' }, qqBridge: { reportVoiceBroadcast: false } };
   const reporter = createDispatchReporter({
     readCfg: () => cfg,
     discover: async () => '',
@@ -126,24 +126,25 @@ function check(name, cond) {
   check('空 summary：兜底句', sent.length === 1 ? sent[0] === HUMANIZE_FALLBACK : false);
 }
 
-/* ── 4. humanizeReport 单测：技术串清干净、人话留下来 ────────────────────── */
+/* ── 4. humanizeReport 单测（2026-12-09 简短情况说明口径）：
+ *      结论保留、文件名清单/数字明细/路径被精简掉、总量 ≤120 字 ─────────────── */
 {
-  // 4a. 2026-12-08 改：文件名/路径名要留着，主人靠它找到产物（原「清掉」断言作废）。
+  // 4a. 2026-12-09 改：文件名清单不再进 QQ（工作过程细节），纯罗列句整句丢弃。
   const a = humanizeReport('文件都在，原始的配置文件、channels.json 和 config.json 都在。');
-  check('文件名保留：主人能看到产物', a.join(' ').includes('channels.json') === true);
-  check('文件名用例：保留结果', a.join(' ').includes('配置文件'));
+  check('文件名清单被精简掉', a.join(' ').includes('channels.json') === false, JSON.stringify(a));
+  check('纯罗列句不出门（给兜底或空）', a[0] === HUMANIZE_FALLBACK ? true : a.join('').trim() === '', JSON.stringify(a));
 
-  // 4b. 驼峰字段名保留（主人要看到「缺了什么字段」），语义照留。
+  // 4b. 驼峰字段名被清掉，但「缺字段、迁移没带过来」这个结论语义留下。
   const b = humanizeReport('配置文件里缺了 dispatchReportSecret 字段，迁移时没带过来…');
-  check('驼峰字段保留：主人能看到缺什么', b.join(' ').includes('dispatchReportSecret') === true);
-  check('驼峰用例：保留遗留问题', b.join(' ').includes('迁移时没带过来'));
+  check('驼峰字段名被清掉', b.join(' ').includes('dispatchReportSecret') === false, JSON.stringify(b));
+  check('遗留结论语义保留', b.join(' ').includes('没带过来') ? b.join(' ').includes('字段') : false, JSON.stringify(b));
 
-  // 4c. 命令/验证结果保留（主人要看到跑了什么、过没过）。
+  // 4c. 命令名被清掉，验证结论（全部通过）保留。
   const c = humanizeReport('跑了 node --check 和 npm test，全部通过。');
-  check('命令用例：保留做了什么', c.join(' ').includes('--check') === true);
-  check('命令用例：保留结果', c.join(' ').includes('全部通过'));
+  check('命令名被清掉', c.join(' ').includes('--check') === false ? c.join(' ').includes('npm') === false : false, JSON.stringify(c));
+  check('命令用例：保留结果', c.join(' ').includes('全部通过'), JSON.stringify(c));
 
-  // 4d. 正常中文 → 保留核心信息、1~3 句、每句 ≤40
+  // 4d. 正常中文 → 保留结论性信息、1~3 句、每句 ≤40
   const d = humanizeReport('第一步把队列补完了，第二步把测试修好了，全部通过，没有遗留问题。');
   let dLong = false;
   for (const piece of d) {
@@ -153,26 +154,25 @@ function check(name, cond) {
   check('正常中文：每条 ≤40 字', dLong === false);
   check('正常中文：保留核心信息', d.join(' ').includes('全部通过') ? d.join(' ').includes('没有遗留问题') : false);
 
-  // 4e. 纯技术串也照发（主人要具体结果）：路径与验证结论都在，不再甩兜底空话。
+  // 4e. 纯技术串：路径/文件名被清掉，结论（全绿）留下，不甩兜底空话。
   const e = humanizeReport('C:\\Users\\18109\\app\\channels.json 和 node --check 全绿');
-  check('纯技术串：发具体结果不甩兜底', e.join('').includes('全绿') === true ? e[0] !== HUMANIZE_FALLBACK : false);
-  check('纯技术串：路径/文件名保留', e.join('').includes('channels.json') === true);
+  check('纯技术串：发结论不甩兜底', e.join('').includes('全绿') === true ? e[0] !== HUMANIZE_FALLBACK : false, JSON.stringify(e));
+  check('纯技术串：路径/文件名被清掉', e.join('').includes('channels.json') === false, JSON.stringify(e));
 
-  // 4e2. 连字符工具名保留（qq-bridge 是什么，主人要看得见）。
+  // 4e2. 连字符工具名被清掉，结论（桥接全绿）留下。
   const e2 = humanizeReport('qq-bridge 桥接全绿，队列逻辑没动。');
-  check('连字符名保留', e2.join('').includes('qq-bridge') === true);
-  check('连字符用例：保留结果', e2.join(' ').includes('桥接全绿'));
+  check('连字符名被清掉', e2.join('').includes('qq-bridge') === false, JSON.stringify(e2));
+  check('连字符用例：保留结果', e2.join(' ').includes('桥接全绿'), JSON.stringify(e2));
 
-  // 4f. 截图原文（2026-12-05 主人收到的语音转写）：结果/遗留/文件名都要看得见。
+  // 4f. 截图原文（2026-12-05 主人收到的语音转写）：结论语义留下，技术串清干净。
   const f = humanizeReport('文件都在，原始的配置文件、channels.json 和 config.json 都在。现在复查发现一个严重问题：配置文件里缺了 dispatchReportSecret 字段，迁移时没带过来…');
   let fLong = false;
   for (const piece of f) {
     if (piece.length > 40) fLong = true;
   }
-  check('截图原文：文件名保留', f.join(' ').includes('channels.json') === true);
+  check('截图原文：文件名被清掉', f.join(' ').includes('channels.json') === false, JSON.stringify(f));
   check('截图原文：每条 ≤40 字', fLong === false);
-  check('截图原文：保留遗留问题', f.join(' ').includes('迁移时没带过来'));
-  check('截图原文：保留缺字段结论', f.join(' ').includes('dispatchReportSecret'));
+  check('截图原文：保留遗留问题语义', f.join(' ').includes('没带过来'), JSON.stringify(f));
 
   // 4g. 残留判定直测（出门闸门）
   check('残留判定：文件名算残留', reportResidueHit('channels.json 都在') === true);
@@ -182,8 +182,8 @@ function check(name, cond) {
   check('残留判定：兜底句不算残留', reportResidueHit(HUMANIZE_FALLBACK) === false);
   check('残留判定：正常中文不算残留', reportResidueHit('都弄好了，测试全部通过，没有遗留问题。') === false);
 
-  // 4h. 2026-12-08 主人铁律：QQ 里直接看到具体结果，不许甩「细节在 DSH 里」。
-  //     超长回报保留结果句、每条 ≤40 字、总量 ≤600 字。
+  // 4h. 2026-12-09 主人铁律：QQ 收到的是简短情况说明——
+  //     纯过程叙述句全部精简掉、总量 ≤120 字、绝不甩「细节在 DSH 里」。
   const longZh = '第一步把素材库重新整理了一遍，把过期的一批清理出去了。' +
     '第二步把新的封面模板补齐了，尺寸都按最新规范调好了。' +
     '第三步把标题库扩充了一倍，全部按热度重新排了顺序。' +
@@ -198,11 +198,16 @@ function check(name, cond) {
     hTotal += piece.length;
   }
   check('结论式：每条 ≤40 字', hLong === false, JSON.stringify(h));
-  check('结论式：总量 ≤600 字', hTotal <= 600, `总量=${hTotal}`);
+  check('结论式：总量 ≤120 字', hTotal <= 120, `总量=${hTotal}`);
   check('结论式：超长不再甩细节在 DSH', h.join('').includes('细节在 DSH 里') === false, JSON.stringify(h));
-  let hasConcrete = h.join('').includes('标题库扩充了一倍');
-  if (h.join('').includes('数字都对上了')) hasConcrete = true;
-  check('结论式：超长保留具体结果句', hasConcrete, JSON.stringify(h));
+
+  // 4h2. 结论性关键词（修好/完成/失败）必须保留；过程句被精简掉。
+  const kw = humanizeReport('把语音链路修好了，回归也跑完，剩下的都是收尾记录。');
+  check('结论关键词：修好保留', kw.join('').includes('修好') === true, JSON.stringify(kw));
+  const narrationOnly = humanizeReport('先把素材库重新整理了一遍，把过期的一批清理出去了。第二步又补齐了封面模板。');
+  check('纯过程叙述：不进 QQ', narrationOnly[0] === HUMANIZE_FALLBACK ? true : narrationOnly.join('').trim() === '', JSON.stringify(narrationOnly));
+  const failedCase = humanizeReport('改到一半卡住了，等确认后再继续。');
+  check('结论关键词：失败语义保留', failedCase.join('').includes('卡住') === true, JSON.stringify(failedCase));
 
   // 4i. 短总结原样给 QQ，不加尾巴。
   const shortZh = '都弄好了，全部测试通过，没有遗留问题。';
@@ -210,20 +215,16 @@ function check(name, cond) {
   check('结论式：短总结原样给 QQ', i.join('').includes('全部测试通过'), JSON.stringify(i));
   check('结论式：短总结不加尾巴', i.join('').includes('细节在 DSH 里') === false, JSON.stringify(i));
 
-  // 4j. 结果、数字、文件名排前面；空文本兜底不是「细节在 DSH 里」。
+  // 4j. 带文件名的长句：技术串被清掉，结论留下（路径不外流）。
   const concrete = '先把草稿写了一遍。改好的文件在 C:\\Users\\18109\\Documents\\report.md，改了 3 处，测试通过。';
   const ci = humanizeReport(concrete);
-  const front = ci.slice(0, 2).join('');
-  check('结果优先：数字与文件路径排前面', front.includes('report.md') === true ? front.includes('3 处') : false, JSON.stringify(ci));
+  check('结果句：路径被清掉', ci.join('').includes('report.md') === false, JSON.stringify(ci));
+  check('结果句：结论保留', ci.join('').includes('测试通过') === true ? ci.join('').includes('改了') : false, JSON.stringify(ci));
 
-  // 4j2. 长路径不被劈开（主人要能照着路径找到产物）。
+  // 4j2. 长路径整段被清掉（不再为路径做保留切割）。
   const longPath = '产物在 C:\\Users\\18109\\Documents\\deepseek-harness\\default-workspace\\surfcore\\plugins\\dsh-channels\\lib 下，测试通过。';
   const lp = humanizeReport(longPath);
-  let pathIntact = false;
-  for (const piece of lp) {
-    if (piece.includes('default-workspace\\surfcore\\plugins\\dsh-channels\\lib')) pathIntact = true;
-  }
-  check('长路径不被劈开', pathIntact === true, JSON.stringify(lp));
+  check('长路径被清掉', lp.join('').includes('default-workspace') === false ? lp.join('').includes('dsh-channels') === false : false, JSON.stringify(lp));
   check('兜底有内容：空文本不甩 DSH', humanizeReport('')[0].includes('细节在 DSH 里') === false ? humanizeReport('')[0].includes('没') : false, humanizeReport('')[0]);
 }
 
@@ -231,7 +232,7 @@ function check(name, cond) {
 {
   const calls = { text: 0, voicePathReply: 0 };
   const textChunks = [];
-  const cfg = { owner: { qq: '1427162657' } };
+  const cfg = { owner: { qq: '1427162657' }, qqBridge: { reportVoiceBroadcast: false } };
   const reporter = createDispatchReporter({
     readCfg: () => cfg,
     discover: async () => '',
@@ -270,7 +271,7 @@ function check(name, cond) {
   let gateProbe = 0;
   const gateLogs = [];
   const gateReporter = createDispatchReporter({
-    readCfg: () => ({ owner: { qq: '1427162657' } }),
+    readCfg: () => ({ owner: { qq: '1427162657' }, qqBridge: { reportVoiceBroadcast: false } }),
     discover: async () => 'http://127.0.0.1:1',
     fetchImpl: async () => { gateProbe += 1; return { ok: false, status: 405, body: { cancel: async () => {} } }; },
     bridgeFactory: async () => () => ({

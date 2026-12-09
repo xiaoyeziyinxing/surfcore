@@ -1038,9 +1038,10 @@ function cjkCount(s) {
   return hits === null ? 0 : hits.length;
 }
 
-/** 回报总字数上限（2026-12-08 改：主人要只在 QQ 就看到具体结果，不用去 DSH 查）。
- *  从 120 字提到 600 字，超长只精简、不截断成空话，也更不甩「细节在 DSH 里」。 */
-const REPORT_MAX_CHARS = 600;
+/** 回报总字数上限（2026-12-09 改：主人要的是简短情况说明，不是工作汇报刷屏。
+ *  120 字 = splitReply 3 条 × 40 字；只留结果性质 + 一句关键结论，
+ *  文件名/路径/数字明细/回归套数一律不留，完整细节在工作会话里可查。 */
+const REPORT_MAX_CHARS = 120;
 
 /** 检查一段文本是否还带技术残留（humanizeReport 的出门闸门；冒烟也直测它）。 */
 export function reportResidueHit(text) {
@@ -1089,22 +1090,20 @@ export function isFinalReportText(raw) {
 }
 
 /**
- * 工作回报口语化（2026-12-05）：把 DSH 任务摘要改写成能念出口的大白话短句。
- *   · 保留：做了什么、结果如何、有没有遗留问题（纯本地处理，不造事实）；
+ * 工作回报口语化（2026-12-05；2026-12-09 压成简短情况说明）：把 DSH 任务摘要改写成能念出口的大白话短句。
+ *   · 保留：结果性质（成了/没成）+ 一句话关键结论（如「修好了，语音能用了」），有遗留带一句遗留；
  *   · 抹掉：代码块/网址/盘符路径/文件名/驼峰与下划线标识符/命令与旗标/长混合编号/
- *     JSON 碎片/代码符号/emoji；
- *   · 产出：按句切分，保留含结果/数字/路径名的句子，每句压到 ≤40 字（QQ 展示友好），
- *     总量上限 600 字；超长时优先保留靠后的结论句和带数字/路径的证据句，
- *     只丢过程铺垫，绝不再甩「细节在 DSH 里」让主人自己去看；
+ *     JSON 碎片/代码符号/emoji，以及不带结论词的过程叙述句；
+ *   · 产出：按句切分，每句压到 ≤40 字（QQ 展示友好），总量上限 120 字（splitReply 3 条 × 40 字）；
  *   · 兜底：空文本或滤不出人话 → HUMANIZE_FALLBACK（说明没拿到结论，不甩锅给 DSH）。
  * 纯函数：只做字符串处理，不动配置、不碰网络、不发消息。
  */
 
-/** 一句话是否带「具体结果」（数字、路径名/文件名、终态结论词）。 */
+/** 一句话是否带「具体结果」（数字、路径名/文件名、终态结论词）。
+ *  2026-12-09 改：主人要简短情况说明——路径/文件名/数字明细不再算「结果」，
+ *  只有结论性关键词（修好/完成/失败/遗留…）才保留；工作过程细节留在工作会话。 */
 function hasConcreteResult(s) {
-  if (/\d/.test(s) === true) return true;
-  if (/\b[\w\-]+\.(?:js|mjs|json|md|txt|log|ps1|py|png|jpe?g|mp4|zip)\b/i.test(s) === true) return true;
-  return /搞定|做完|完成|收工|修完|改完|写完|跑完|发完|通过|全绿|没有遗留|没做完|遗留问题|失败|错误|成功|已发布|已上线|已发出/.test(s) === true;
+  return /搞定|做完|完成|收工|修完|修好|改完|写完|跑完|发完|通过|全绿|没有遗留|没做完|遗留|失败|错误|成功|没成|卡在|卡住|等确认|待确认|已发布|已上线|已发出|好了|弄好|问题|缺/.test(s) === true;
 }
 
 /** 把长句按 40 字切成多条（在标点处断，尽量不拆词），供 splitReply 再打包。 */
@@ -1172,9 +1171,11 @@ export function humanizeReport(raw) {
     if (/^(assistant|tool|system)\s+(to|called|with|=)/i.test(t) === true) return false;
     return true;
   }).join('\n');
-  // ② 只抹 fenced 代码块与行内反引号包裹的真代码，路径/文件名/数字/命令结果一律留着 —— 主人要看到具体产物。
-  body = body.replace(/```[\s\S]*?```/g, ' ');
-  body = body.replace(/`[^`]*`/g, ' ');
+  // ② 抹掉 fenced 代码块、行内代码、以及全部技术串（路径/文件名/驼峰字段/命令等）。
+  //    2026-12-09 改回清洗口径：QQ 只收简短情况说明，工作过程细节不外流。
+  for (const re of REPORT_STRIP_PATTERNS) {
+    body = body.replace(re, ' ');
+  }
   // ③ 收拾多余空白（中文之间不留空格，句子不丢）。
   body = body.replace(/(?<=[\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])/g, '');
   body = body.replace(/\s{2,}/g, ' ').trim();
@@ -1189,11 +1190,16 @@ export function humanizeReport(raw) {
     for (const piece2 of reportChunks(s)) kept.push(piece2);
   }
   if (kept.length === 0) return [HUMANIZE_FALLBACK];
-  // ⑤ 结果优先排序：带数字/文件名/终态结论的句子排前面，过程铺垫排后面。
-  const withResult = kept.filter((s) => hasConcreteResult(s) === true);
-  const withoutResult = kept.filter((s) => hasConcreteResult(s) === false);
-  let chosen = withResult.concat(withoutResult);
-  // ⑥ 超长时从尾部（过程铺垫侧）裁剪，保留结果句；总预算 600 字，绝不补「细节在 DSH 里」。
+  // ⑤ 结论优先（2026-12-09）：只留带结论性关键词的句子（成了/没成 + 一句话关键结论），
+  //    清洗后以「在/是/和」收尾的空洞残句（技术串挖掉后剩下的壳）不算结论；
+  //    一个结论句都没有 → 兜底（不编造结果）。纯过程叙述不再进 QQ。
+  const conclusions = kept.filter((s) => hasConcreteResult(s) === true);
+  if (conclusions.length === 0) return [HUMANIZE_FALLBACK];
+  // 结论句若夹带数字明细或产物/路径/文件这类工作过程词，整句丢——主人要纯结论，不要「结论+明细」残壳。
+  const WORK_DETAIL_RE = /\d|产物|路径|文件/;
+  const solid = conclusions.filter((s) => WORK_DETAIL_RE.test(s) === false);
+  let chosen = solid.length > 0 ? solid : conclusions;
+  // ⑥ 压到总预算 120 字：结论句放不下的从尾部丢（保前面的结论），绝不补「细节在 DSH 里」。
   let total = 0;
   const trimmed = [];
   for (const s of chosen) {
@@ -1210,7 +1216,7 @@ export function humanizeReport(raw) {
  *
  * 链路：
  *   0. 口语化——summary 先过 humanizeReport：滤掉路径/文件名/字段名/命令，只留
- *      1~3 句能念出口的大白话（滤不出人话给 HUMANIZE_FALLBACK 兜底）。
+ *      结论性的大白话短句（≤120 字；滤不出人话给 HUMANIZE_FALLBACK 兜底）。
  *   1. 可选探针——POST surfcore /dispatch-report（带口语化后的 summary）。成功（ok:true）
  *      说明 surfcore 已投递 QQ（那边本来就走文字），直接返回，**不再自己发**，避免重复打扰；
  *      405/没加载/网络错一律视为失败。
@@ -1285,6 +1291,9 @@ export function createDispatchReporter(deps) {
         if (s === '' || s.length > 80) continue;
         if (BAD.test(s)) continue;
         // 优先挑带结论信号的句子
+        // 元话过滤（2026-12-09）：说"语音已发/你听听"的句子不拿来念——
+        // 念出来就是一条「说语音已经发了」的语音（主人反馈的老毛病）。
+        if (/语音|听听|已经发出|发送成功|发出去了/.test(s)) continue;
         if (/成功|失败|搞定|好了|完成|全绿|通过|没成|卡在|遗留|没有|修好|可以了/.test(s)) { pick = s; break; }
         if (pick === '') pick = s;
       }
