@@ -1060,7 +1060,7 @@ export function reportResidueHit(text) {
  */
 
 /** 进行时旁白标志：命中任一条就算「正在干活的叙述」，不是终态收尾。 */
-const WORK_NARRATION_RE = /现在(?:就|先|建|来|去|改|写|跑|加|试|查|弄|读|看|做|盯|等|在)|正在|马上|这就|接着|接下来|继续|再冒烟|再验证|再跑|再试|再测|再查|再发|再确认|再检查|再读|再看|再去|再建|先(?:去|建|来|改|写|跑|加|试|查|弄|看|读|做|这样)|我先|我直接|直接读|直接看|回头|稍后|待会|等(?:会|我|下)|一会儿|还差|还剩|快好了|还在弄|还没|下一步|已加上|已补上|刚加上|刚建好|刚写好|刚改好|刚跑完|刚测完/;
+const WORK_NARRATION_RE = /现在(?:就|先|建|来|去|改|写|跑|加|试|查|弄|读|看|做|盯|等|在)|正在|马上|这就|接着|接下来|继续|再冒烟|再验证|再跑|再试|再测|再查|再发|再确认|再检查|再读|再看|再去|再建|先(?:去|建|来|改|写|跑|加|试|查|弄|看|读|做|这样|确认)|我先|我直接|直接读|直接看|回头|稍后|待会|等(?:会|我|下)|一会儿|还差|还剩|快好了|还在弄|还没|下一步|已加上|已补上|刚加上|刚建好|刚写好|刚改好|刚跑完|刚测完|最后(?:确认|查|看|读|核验|复查|检查)|看原文确认/;
 
 /** 终态收尾标志：至少命中一条才认作「活干完了的结果汇报」。 */
 const FINAL_REPORT_RE = /搞定|弄好|做好|做完|完成|收工|修好|修完|改好|改完|写完|跑完|发完|传完|搬完|办妥|就绪|已发布|发布完成|已上线|上线了|已发出|已发送|发出去了|发好了|传好了|全绿|(?:冒烟|验证|测试|回归)通过|全部通过|全部成功|都好了|没有遗留问题|可以放心|交接完|归档完|备份完|好了/;
@@ -1103,7 +1103,58 @@ export function isFinalReportText(raw) {
  *  2026-12-09 改：主人要简短情况说明——路径/文件名/数字明细不再算「结果」，
  *  只有结论性关键词（修好/完成/失败/遗留…）才保留；工作过程细节留在工作会话。 */
 function hasConcreteResult(s) {
-  return /搞定|做完|完成|收工|修完|修好|改完|写完|跑完|发完|通过|全绿|没有遗留|没做完|遗留|失败|错误|成功|没成|卡在|卡住|等确认|待确认|已发布|已上线|已发出|好了|弄好|问题|缺/.test(s) === true;
+  return /搞定|做完|完成|收工|修完|修好|改完|写完|跑完|发完|通过|全绿|没有遗留|没做完|遗留|失败|错误|成功|没成|卡在|卡住|等确认|待确认|已发布|已上线|已发出|好了|弄好|问题|建议|失败|缺|需要|未|卡|要你|确认/.test(s) === true;
+}
+
+/** 必须保真的结论信号（2026-12-09 主人点名）：带这些词的句子不许被过程清洗吃掉。
+ *  注意：正则里的单竖线表示任选其一，本文件仍坚持只用 if 与三元。 */
+const MUST_KEEP_RE = /问题|建议|失败|没成|缺|需要|未|卡|要你|确认/;
+
+/** 强结论信号：带这些词的句子即便含「继续/再查」等过程词也不当旁白丢（兼容性：改到一半卡住了…）。 */
+const STRONG_KEEP_RE = /问题|建议|失败|没成|缺|需要|未|卡|要你/;
+
+/** 是否只是「核查完成/完成/搞定」这类空壳（可带元话，但没有任何实质内容）。 */
+function isShellReport(s) {
+  const body = String(s === undefined ? '' : s).trim();
+  const withoutMeta = body.replace(/给出结论|给结论|给你结论|回报|报告|一下|再|就/g, '');
+  const tokens = withoutMeta.replace(/[，,。！!？?、；;：:\s]/g, '');
+  if (tokens === '') return true;
+  return /^(?:核查|检查|复查)?(?:完成|搞定|弄好|好|做完|收工|修好|改完|写完|跑完|发完|结束)+$/.test(tokens) === true;
+}
+
+/** 空壳兜底：从原始回报里挑最长的一句实质句，技术串照常抹掉，截到 120 字内。 */
+function longestSubstantiveFromRaw(raw) {
+  const body = String(raw === undefined ? '' : raw).trim();
+  const lines = body.split('\n').filter((line) => {
+    const t = line.trim();
+    if (/^\{.*\}$/.test(t) === true) return false;
+    if (/^\[.*\]$/.test(t) === true) return false;
+    if (/^(assistant|tool|system)\s+(to|called|with|=)/i.test(t) === true) return false;
+    return true;
+  }).join('\n');
+  let cleaned = lines;
+  for (const re of REPORT_STRIP_PATTERNS) {
+    cleaned = cleaned.replace(re, ' ');
+  }
+  cleaned = cleaned.replace(/(?<=[\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])/g, '');
+  cleaned = cleaned.replace(/\s{2,}/g, ' ').trim();
+  const pieces = cleaned.split(/(?<=[。！？!?；;\n])/);
+  let best = '';
+  for (const piece of pieces) {
+    let s = piece.replace(/^\s*(?:\d+[.、)]|[①②③④⑤⑥⑦⑧⑨⑩]|[一二三四五六七八九十]+[、，.])\s*/, '');
+    s = s.replace(/^[\s，,、。；：:!！?？]+/, '').replace(/[\s，,、：:;；…]+$/, '').trim();
+    if (cjkCount(s) < 2) continue;
+    if (isShellReport(s) === true) continue;
+    if (isWorkNarration(s) === true) {
+      if (STRONG_KEEP_RE.test(s) === false) continue;
+    }
+    if (hasConcreteResult(s) === false) continue;
+    if (s.length > best.length) best = s;
+  }
+  if (best === '') return [];
+  const cut = best.length <= REPORT_MAX_CHARS ? best.length : best.lastIndexOf('，', REPORT_MAX_CHARS - 1);
+  const end = cut >= 20 ? cut + 1 : REPORT_MAX_CHARS;
+  return [best.slice(0, end).replace(/[，,、：:;；]+$/, '')];
 }
 
 /** 把长句按 40 字切成多条（在标点处断，尽量不拆词），供 splitReply 再打包。 */
@@ -1196,10 +1247,31 @@ export function humanizeReport(raw) {
   const conclusions = kept.filter((s) => hasConcreteResult(s) === true);
   if (conclusions.length === 0) return [HUMANIZE_FALLBACK];
   // 结论句若夹带数字明细或产物/路径/文件这类工作过程词，整句丢——主人要纯结论，不要「结论+明细」残壳。
+  // 2026-12-09 修：带「问题/建议/失败/缺/需要/未/卡/要你/确认」的句子必须保真，
+  // 不因夹了过程词被整句丢（这正是「工作会话提出问题、QQ 只剩核查完成」的根因）。
   const WORK_DETAIL_RE = /\d|产物|路径|文件/;
-  const solid = conclusions.filter((s) => WORK_DETAIL_RE.test(s) === false);
+  const solid = conclusions.filter((s) => {
+    if (MUST_KEEP_RE.test(s) === true) return true;
+    return WORK_DETAIL_RE.test(s) === false;
+  });
   let chosen = solid.length > 0 ? solid : conclusions;
-  // ⑥ 压到总预算 120 字：结论句放不下的从尾部丢（保前面的结论），绝不补「细节在 DSH 里」。
+  // ⑥ 空壳兜底：若清洗后只剩「核查完成/完成/搞定」这类空话，回退到原始回报里最长的实质句（≤120 字）。
+  //    例：dt-mxg7z0d9 的「需要你定：要不要补齐凭据把模拟量化搭起来？」原本被整句丢，只留「核查完成」。
+  chosen = chosen.filter((s) => {
+    if (isWorkNarration(s) === false) return true;
+    return STRONG_KEEP_RE.test(s) === true;
+  });
+  if (chosen.length === 0) return [HUMANIZE_FALLBACK];
+  const allShell = chosen.every((s) => isShellReport(s) === true);
+  if (allShell === true) {
+    const substantive = longestSubstantiveFromRaw(raw);
+    if (substantive.length > 0) chosen = substantive;
+  } else {
+    // 混着空话和实质句：空话不占位置，直接丢（主人要的是情况说明，不是「核查完成」当开场）。
+    const noShell = chosen.filter((s) => isShellReport(s) === false);
+    if (noShell.length > 0) chosen = noShell;
+  }
+  // ⑦ 压到总预算 120 字：结论句放不下的从尾部丢（保前面的结论），绝不补「细节在 DSH 里」。
   let total = 0;
   const trimmed = [];
   for (const s of chosen) {

@@ -226,6 +226,29 @@ function check(name, cond) {
   const lp = humanizeReport(longPath);
   check('长路径被清掉', lp.join('').includes('default-workspace') === false ? lp.join('').includes('dsh-channels') === false : false, JSON.stringify(lp));
   check('兜底有内容：空文本不甩 DSH', humanizeReport('')[0].includes('细节在 DSH 里') === false ? humanizeReport('')[0].includes('没') : false, humanizeReport('')[0]);
+
+  // 4k. 2026-12-09 主人点名：工作会话提出的问题/异常必须带进 QQ，不再只剩「核查完成」。
+  const realReport = '核查完成。清理我开的可见终端，再回报。\n\n模拟基金跑通了、授权有效能查询（但它是按需命令不是常驻进程）；模拟量化没成，缺同花顺模拟账户密钥和接口文件、脚本也不在，无法启动。\n需要你定：要不要补齐凭据把模拟量化搭起来？';
+  const rr = humanizeReport(realReport);
+  check('问题句保真：QQ 收到没成/缺的实质句', rr.join('').includes('模拟量化没成') === true, JSON.stringify(rr));
+  check('问题句保真：QQ 收到要主人拍板的问句', rr.join('').includes('要不要补齐凭据') === true, JSON.stringify(rr));
+  check('问题句保真：不再只回空壳', rr.join('').includes('核查完成') === false, JSON.stringify(rr));
+  let rrTotal = 0;
+  let rrLong = false;
+  for (const piece of rr) { rrTotal += piece.length; if (piece.length > 40) rrLong = true; }
+  check('问题句保真：总长 ≤120 字', rrTotal <= 120, `总量=${rrTotal}`);
+  check('问题句保真：每条 ≤40 字', rrLong === false, JSON.stringify(rr));
+
+  // 4k2. 只有「完成 + 问题句」时问题句必须留下。
+  const onlyQ = humanizeReport('核查完成。\n有两个问题需要你确认：缺同花顺模拟账户密钥，要不要补齐？');
+  check('完成+问题句：问题句保留', onlyQ.join('').includes('需要你确认') === true, JSON.stringify(onlyQ));
+  check('完成+问题句：空壳被丢', onlyQ.join('').includes('核查完成') === false, JSON.stringify(onlyQ));
+
+  // 4k3. 空壳 + 一句长实质句：回退到最长的实质句，不发空壳。
+  const shellPlus = humanizeReport('核查完成。\n模拟量化的同花顺接口卡在缺账号密钥、沪深300脚本已不在，都没有正常运行；需要你定要不要补齐凭据。');
+  check('空壳+实质句：不发空壳', shellPlus.join('').includes('核查完成') === false, JSON.stringify(shellPlus));
+  check('空壳+实质句：带出实质结论', shellPlus.join('').includes('缺账号密钥') === true, JSON.stringify(shellPlus));
+  check('空壳+实质句：截到 120 字内', shellPlus.join('').length <= 120, `总量=${shellPlus.join('').length}`);
 }
 
 /* ── 5. 回报不发语音：有纯文字出口就绝不调 sendReply ────────────────────── */
