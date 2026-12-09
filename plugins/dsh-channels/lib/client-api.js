@@ -64,7 +64,7 @@ import { currentEmotion, recordEmotion, clearEmotion, emotionHistory, moodToStyl
 import { createMemoryV2Link, defaultV2ModulePath } from './memory-v2-link.js';
 // 任务派发（2026-12-03 架构独立化 Phase C）：引擎在本插件 lib/task-dispatch.js，
 // 运行时服务在 lib/dispatch-service.js（宿主进程内 poll + DSH 宿主调用 + 回报回调）。
-import { getDispatchService, normalizeBindings } from './dispatch-service.js';
+import { getDispatchService, normalizeBindings, mintSessionCookie, readSessionSecret } from './dispatch-service.js';
 // 独立 QQ 桥（2026-12-03 架构独立化 Phase D）：bridge-lite 运行时在 lib/qq-bridge.js，
 // 开关/端点/白名单存 channels.json 顶层 qqBridge 段；本文件只做读写 + 探活的薄壳。
 import { getQqBridge, bridgeStatusView, readBridgeConfig, readProactiveConfig, normalizeWhitelist, DISPATCH_MARKER_INSTRUCTION } from './qq-bridge.js';
@@ -1194,6 +1194,71 @@ export function createChannelsApiHandler(guards) {
       json(res, 200, { ok: r.ok === true, result: r });
     } catch (error) {
       json(res, 500, { ok: false, code: 'DIARYRUN', error: '日记提炼失败：' + String(error && error.message ? error.message : error) });
+    }
+  }
+
+  /**
+   * POST /tts/synthesize —— 语音合成直通（2026-12-08，绕宿主网关 /api/* 保留）。
+   * shim（voxd-bridge-shim）调它拿 wav；鉴权同其他端点。
+   */
+  async function onTtsSynthesize(req, res) {
+    if (req.method !== 'POST') { json(res, 405, { ok: false, code: 'TTS_METHOD', error: '只支持 POST' }); return; }
+    // 合成是只读操作（不改配置/不外发），走回环+同源即可，不要求主人会话闸门——shim 也要调它。
+    if (isLoopback && isLoopback(req) !== true) { json(res, 403, { ok: false, code: 'NOT_LOOPBACK', error: '只接受本机回环访问' }); return; }
+    if (sameOriginFn && sameOriginFn(req) !== true) { json(res, 403, { ok: false, code: 'CROSS_SITE', error: '跨站请求被拒绝' }); return; }
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch {
+      json(res, 400, { ok: false, code: 'TTS_BODY', error: '请求体不是合法 JSON' });
+      return;
+    }
+    const text = String(body.text === undefined ? '' : body.text).trim();
+    if (text === '') { json(res, 400, { ok: false, code: 'TTS_EMPTY', error: 'text 不能为空' }); return; }
+    try {
+      const cfg = readChannels();
+      const voiceCfg = (cfg && typeof cfg.voice === 'object' && cfg.voice !== null) ? cfg.voice : {};
+      const character = String(body.character || voiceCfg.character || '');
+      const instructions = String(body.instructions || '');
+      // 2026-12-09 修死循环：shim(8765) → 本端点 → voice.synthesize(localUrl=8765) → shim → …
+      // 本端点是 shim 的后端，绝不能再走 voice.synthesize（local 路由就是 shim）。
+      // 真引擎是 dsh-voice-say 插件（Breeze TTS 2 exe 直跑），挂在宿主 /api/voice-say/render；
+      // 用会话 cookie 转调它（同宿主内环，合法凭证链与 shim→这里完全一致）。
+      const dshBase = String(process.env.DSH_WEB_URL ? process.env.DSH_WEB_URL : '').replace(/\/+$/, '');
+      if (!dshBase) {
+        json(res, 500, { ok: false, code: 'TTS_NO_DSH', error: '拿不到宿主地址（DSH_WEB_URL 未注入）', hint: '重启 DSH 后再试' });
+        return;
+      }
+      let authCookie = '';
+      try { authCookie = mintSessionCookie(dshBase, readSessionSecret()); } catch {}
+      const renderRes = await fetch(dshBase + '/api/voice-say/render', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...(authCookie ? { cookie: authCookie } : {}) },
+        // 2026-12-09 修：QQ 语音必须原样念主会话的话，不让「读音导演」另起会话改写。
+        body: JSON.stringify({ text, character, instructions, direct: false }),
+        signal: AbortSignal.timeout(Number(voiceCfg.timeoutMs) > 0 ? Number(voiceCfg.timeoutMs) : 60000),
+      });
+      // 引擎返回 JSON {ok,file,url}（文件在引擎侧缓存），再用 cookie 取 /audio 音频字节。
+      const rj = await renderRes.json().catch(() => null);
+      if (renderRes.ok !== true || !rj || rj.ok !== true || !rj.file) {
+        const detail = rj && (rj.error || rj.detail) ? String(rj.error || rj.detail) : ('HTTP ' + renderRes.status);
+        json(res, 502, { ok: false, code: 'TTS_FAILED', error: '引擎合成失败：' + detail.slice(0, 200) });
+        return;
+      }
+      const audioUrl = dshBase + '/api/voice-say/audio?name=' + encodeURIComponent(String(rj.file).replace(/\\/g, '/').split('/').pop());
+      const audioRes = await fetch(audioUrl, { headers: authCookie ? { cookie: authCookie } : {}, signal: AbortSignal.timeout(30000) });
+      const ct2 = String(audioRes.headers.get('content-type') || '');
+      if (audioRes.ok !== true) {
+        json(res, 502, { ok: false, code: 'TTS_FAILED', error: '取音频失败：HTTP ' + audioRes.status });
+        return;
+      }
+      const buf = Buffer.from(await audioRes.arrayBuffer());
+      if (buf.length <= 44) {
+        json(res, 502, { ok: false, code: 'TTS_EMPTY_AUDIO', error: '引擎返回了空音频' });
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'audio/wav', 'content-length': buf.length });
+      res.end(buf);
+    } catch (error) {
+      json(res, 500, { ok: false, code: 'TTS_ERROR', error: '合成异常：' + String(error && error.message ? error.message : error) });
     }
   }
 
@@ -2459,6 +2524,7 @@ export function createChannelsApiHandler(guards) {
   if (pathname === '/memory-v2/aiscope') { await onMemoryV2AiScope(req, res); return; }
   if (pathname === '/diary') { await onDiary(req, res); return; }
   if (pathname === '/diary/run') { await onDiaryRun(req, res); return; }
+  if (pathname === '/tts/synthesize') { await onTtsSynthesize(req, res); return; }
   if (pathname === '/memory-stats') { await onMemoryStats(req, res); return; }
   if (pathname === '/mood-dist') { await onMoodDist(req, res); return; }
   if (pathname === '/memory-search') { await onMemorySearch(req, res); return; }
