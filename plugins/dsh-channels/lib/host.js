@@ -208,13 +208,14 @@ export function apply(ctx) {
     plog(`[dsh-channels] soul 段挂载异常：${String(error ? error.message : error)}`);
   }
 
-  // QQ 系统上下文段（2026-12-08）：主人原话之外的东西走 systemPrompt，不塞进消息体。
+  // QQ 系统上下文段（2026-12-08）：只挂时间行，主人原话之外的东西不塞进消息体。
+  // 2026-12-09：派发规则不再挂全局 systemPrompt——界面会话拿到后把记录任务当活儿、
+  // 裸显示 JSON 标记。QQ 派发口径由 qq-bridge composePrompt 塞进消息体，不需要这段。
   try {
     const bridge = getQqBridge(plog);
     const seg = registerQqContextSegments(ctx, {
       log: plog,
       getTurnState: () => (typeof bridge.currentTurnState === 'function' ? bridge.currentTurnState() : {}),
-      getDispatchLine: () => '聊天还是活儿自己定，不必查记忆：聊天就回；是活儿（要动手做的）只回一行 JSON：{"dispatch":true,"text":"任务原文"}，别的字都别写；拿不准当聊天。',
     });
     if (seg.ok === true) plog('[dsh-channels] QQ 系统上下文段已挂载：' + seg.segments.join(' / '));
   } catch (error) {

@@ -170,7 +170,7 @@ export const DISPATCH_MARKER_INSTRUCTION = '收到消息先判断这是聊天还
  * 末尾那句「取不到就当聊天回」就是降级兜底：关键层读不到时派发只会失灵、
  * 不会误派、也不会吞消息（正文本身也写着拿不准当聊天）。
  */
-export const DISPATCH_REF_LINE = '聊天还是活儿自己定，不必查记忆：聊天就回；是活儿（头条、写稿、发布、配图、查数据、改代码等要动手的）只回一行 JSON：{"dispatch":true,"text":"任务原文"}，绝不自己碰工具、写文件、发内容，交给工作会话去做，别的字都别写；拿不准当聊天。';
+export const DISPATCH_REF_LINE = '不必查记忆：聊天就回；是活儿（头条）只回一行 JSON：{"dispatch":true,"text":"任务原文"}，别自己碰工具/文件/发内容；拿不准当聊天。';
 
 /**
  * 派发口径的极简兜底句（2026-12-07，回退保护）：
@@ -214,6 +214,8 @@ export const PENDING_REPLY_GIVEUP_NOTICE = '这个任务太久了，我先忙完
 export const SIMPLIFY_FALLBACK = '活干完了，但没拿到具体结论，我这就去补查，很快回你';
 /** 回复轮询步长（session/wait 每次最多 1 秒，这里再留一点余量）。 */
 export const POLL_STEP_MS = 2500;
+/** 语音漏尾复查窗口（2026-12-09）：命中回复后再等这么久重读一次，取流式追加完成后的完整文本。 */
+export const VOICE_TAIL_SETTLE_MS = 500;
 /** 完成判定的静默窗口：prompt 刚入队时别把「还没轮到」误判成「做完了」。 */
 export const SETTLE_MS = 20 * 1000;
 /** 分条：40 字/条，最多 3 条（与 surfcore 的行为一致）。 */
@@ -1469,6 +1471,38 @@ function latestAssistantFromRecords(records, baseline) {
 }
 
 /**
+ * 语音漏尾复查（2026-12-09）：文本停在「续句标点」= 流式写入中途的强特征。
+ * 中文正文写完一个完整句子会落在句号/问号/叹号；停在逗号等标点说明后面还有内容。
+ * 只对这些标点触发复查，正常完整回复（以句号/问号/叹号或无标点结尾）不受影响。
+ */
+export function endsWithContinuationPunct(text) {
+  const body = String(text === undefined ? '' : text).trim();
+  if (body === '') return false;
+  return /[，,、；;：:…\.]$/.test(body);
+}
+
+/**
+ * 复查拿到的新文本是否就是旧文本的延伸（流式追加完成）：
+ *   ① 同 seq 且文本变长、以旧文本开头；
+ *   ② 新 seq 更大且新文本以旧文本开头（模型追加后被记成新一条）。
+ * 不满足就沿用原文本，绝不把另一轮回复误当成补全。
+ */
+export function voiceTailIsExtension(oldText, newText, oldSeq, newSeq) {
+  const oldBody = String(oldText === undefined ? '' : oldText);
+  const newBody = String(newText === undefined ? '' : newText);
+  if (newBody.length <= oldBody.length) return false;
+  if (newBody.startsWith(oldBody) === false) return false;
+  const o = Number(oldSeq);
+  const n = Number(newSeq);
+  if (Number.isFinite(o) === true) {
+    if (Number.isFinite(n) === true) {
+      if (n < o) return false;
+    }
+  }
+  return true;
+}
+
+/**
  * 正文护栏：分辨「模型把英文思考当正文输出」的碎片。
  * 只拦明显的思考独白/半截英文；短句、夹中文、带链接或代码的正常回复不碰。
  */
@@ -1548,7 +1582,7 @@ function latestNormalAssistantFromRecords(records, baseline) {
  * 创建桥运行时（进程内单例）。宿主在开关为 true 时调 start()；
  * disabled 时绝不建立连接（测试钉死这条）。
  */
-export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, readWaitValueImpl, pollStepMs, detectVoiceImpl, dispatchImpl, dshImpl: dshImplArg, ffmpegBinImpl } = {}) {
+export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, readWaitValueImpl, pollStepMs, tailSettleMs, detectVoiceImpl, dispatchImpl, dshImpl: dshImplArg, ffmpegBinImpl } = {}) {
   const note = typeof log === 'function' ? log : defaultLog;
   /** 语音优先的 fetch 注入点（2026-12-04，冒烟用；不传 = 全局 fetch，线上行为不变）。 */
   const voiceFetchImpl = typeof fetchImpl === 'function' ? fetchImpl : null;
@@ -1569,6 +1603,8 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
   /** DSH 客户端注入点（2026-12-05，冒烟用；线上不传 = 真实 discover + createDshClient）。 */
   const dshImpl = typeof dshImplArg === 'function' ? dshImplArg : null;
   const replyStepMs = Number.isFinite(pollStepMs) === true ? pollStepMs : POLL_STEP_MS;
+  /** 语音漏尾复查窗口（冒烟可注入 0 关闭；线上默认 500ms）。 */
+  const tailWaitMs = Number.isFinite(tailSettleMs) === true ? tailSettleMs : VOICE_TAIL_SETTLE_MS;
   const bot = { client: null, wsUrl: '', accessToken: '' };
   const state = {
     enabled: false,
@@ -2195,7 +2231,7 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
       }
       if (useSeqFilter === true) {
         // seq 过滤路径：只认本轮 prompt 之后产生的 assistant/message，别的轮次旧回复绝不重发。
-        const hit = latestAssistantFromRecords(recordsOf(value), baselineSeqOverride);
+        let hit = latestAssistantFromRecords(recordsOf(value), baselineSeqOverride);
         if (hit.found !== true) continue;
         if (looksLikeEnglishThinking(hit.text) === true) {
           if (enguardNotes < 3) {
@@ -2205,6 +2241,28 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
           const fallback = latestNormalAssistantFromRecords(recordsOf(value), baselineSeqOverride);
           if (fallback.found !== true) return { text: '', waitState: 'guard-empty', baselineSeq: hit.seq };
           return { text: fallback.text, waitState: 'idle', baselineSeq: fallback.seq };
+        }
+        // 语音漏尾复查（2026-12-09）：流式追加中的文本常停在续句标点（逗号/顿号/分号/冒号/省略号）。
+        // 命中这种形状时等一个短窗口重读，取同一 seq 更长、或新 seq 且为原文延伸的文本，
+        // 保证 QQ 念的是主会话最终落盘的完整文本；复查失败/异常都沿用原文本，不阻断回复。
+        if (tailWaitMs > 0) {
+          if (endsWithContinuationPunct(hit.text) === true) {
+            await new Promise((resolve) => setTimeout(resolve, tailWaitMs));
+            try {
+              const again = waitValueSource === null ? await readWaitValue(sessionId) : await waitValueSource(sessionId);
+              const fresh = latestAssistantFromRecords(recordsOf(again), baselineSeqOverride);
+              if (fresh.found === true) {
+                if (looksLikeEnglishThinking(fresh.text) === false) {
+                  if (voiceTailIsExtension(hit.text, fresh.text, hit.seq, fresh.seq) === true) {
+                    note(`[QQ桥] 语音漏尾复查补全（seq ${hit.seq}→${fresh.seq}，${hit.text.length}→${fresh.text.length} 字）`);
+                    hit = fresh;
+                  }
+                }
+              }
+            } catch (error) {
+              note(`[QQ桥] 语音漏尾复查重读失败（忽略，沿用原文本）：${shortError(error).slice(0, 120)}`);
+            }
+          }
         }
         return { text: hit.text, waitState: 'idle', baselineSeq: hit.seq };
       }
@@ -3975,6 +4033,9 @@ export default {
   VOICE_PAD_MS_DEFAULT,
   VOICE_PAD_MS_MAX,
   simplifyForQQ,
+  endsWithContinuationPunct,
+  voiceTailIsExtension,
+  VOICE_TAIL_SETTLE_MS,
   looksLikeEnglishThinking,
   detectDecisionReply,
   createMergeQueue,

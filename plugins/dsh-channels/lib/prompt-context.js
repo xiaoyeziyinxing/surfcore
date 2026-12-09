@@ -29,14 +29,17 @@ export function buildNowLineFromState(state) {
 }
 
 /**
- * 挂两个系统段：channels:now（时间）与 channels:dispatch（派发规则）。
+ * 只挂 channels:now（时间）一个系统段——时间两边都需要，保留 required。
+ * 派发规则不再挂全局 systemPrompt：2026-12-09 界面会话把记录任务当活儿、
+ * 裸显示 JSON 派发标记的回归就是全局 required dispatch 段引入的。
+ * QQ 的派发口径由 qq-bridge.js composePrompt 塞进消息体（DISPATCH_REF_LINE），
+ * 不依赖本段；撤掉对 QQ 派发无影响。
  * 拿不到 systemPrompt 就返回 false（桥接照常跑，只是这些段不注入）。
  */
 export function registerQqContextSegments(ctx, options) {
   const o = (options && typeof options === 'object') ? options : {};
   const log = typeof o.log === 'function' ? o.log : () => {};
   const getTurnState = typeof o.getTurnState === 'function' ? o.getTurnState : () => ({});
-  const getDispatchLine = typeof o.getDispatchLine === 'function' ? o.getDispatchLine : () => '';
   let sp = null;
   try { sp = typeof ctx.get === 'function' ? ctx.get('systemPrompt') : null; } catch (e) { sp = null; }
   if (!sp) sp = ctx.systemPrompt;
@@ -53,17 +56,6 @@ export function registerQqContextSegments(ctx, options) {
     }), 'channels: now line');
     out.push('channels:now');
   } catch (e) { log('[channels] now 段挂载失败：' + String(e && e.message ? e.message : e)); }
-  try {
-    ctx.effect(() => sp.context({
-      name: 'channels:dispatch',
-      order: 253,
-      required: true,
-      text: () => {
-        try { return String(getDispatchLine() || ''); } catch (e) { return ''; }
-      },
-    }), 'channels: dispatch rule');
-    out.push('channels:dispatch');
-  } catch (e) { log('[channels] dispatch 段挂载失败：' + String(e && e.message ? e.message : e)); }
   return { ok: out.length > 0, segments: out };
 }
 
