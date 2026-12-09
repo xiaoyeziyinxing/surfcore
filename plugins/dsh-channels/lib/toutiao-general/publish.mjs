@@ -21,6 +21,8 @@ function playwright() {
   return null
 }
 
+import { applyImageGate, markUsedImage, lastUsedImage } from './image-match.mjs'
+
 const sleep = (ms) => new Promise(r => setTimeout(r, ms))
 
 /** 找已登录的头条页面：优先复用 9334 CDP */
@@ -41,8 +43,8 @@ export async function connectToutiao({ cdpPort = 9334 } = {}) {
   return { browser, ctx, pages }
 }
 
-/** 发布文章：title + 正文 + 配图（本地图或图库图），图分散插在段落后 */
-export async function publishArticle({ title, content, images = [], recommendedCount = 3, cdpPort = 9334, autoSubmit = true } = {}) {
+/** 发布文章：title + 正文 + 配图（仅限过图文匹配闸的本地图），图分散插在段落后 */
+export async function publishArticle({ title, content, images = [], imageKeywords = [], recommendedCount = 3, cdpPort = 9334, autoSubmit = true } = {}) {
   if (!title || !content) return { ok: false, error: '标题和正文不能为空' }
   const { browser, ctx } = await connectToutiao({ cdpPort })
   let page = ctx.pages().find(p => p.url().includes('graphic/publish'))
@@ -78,12 +80,16 @@ export async function publishArticle({ title, content, images = [], recommendedC
     await sleep(800)
     // 关闭可能残留的抽屉
     await page.keyboard.press('Escape'); await sleep(500)
-    // 插图：本地图优先（生图产出），否则图库图
+    // 插图：只走本地图，且必须过图文匹配闸；图库随机取图已下线（图文不符根因，2026-12-09）
     let inserted = 0
-    const imgs = (Array.isArray(images) ? images : []).filter(x => x && existsSync(x))
-    if (imgs.length) inserted = await insertLocalImages(page, imgs, paras.length)
-    else if (recommendedCount > 0) inserted = await insertGalleryImages(page, Math.min(5, recommendedCount), paras.length)
-    if (!autoSubmit) return { ok: true, staged: true, title, inserted, message: '已填充内容，未发布' }
+    let gate = { ok: false, kept: [], rejected: [], reused: [], keywords: [], note: '没传本地图，本次不插图（宁缺毋滥）' }
+    const rawImgs = (Array.isArray(images) ? images : []).filter(x => x && existsSync(x))
+    if (rawImgs.length) {
+      gate = applyImageGate({ title, content, images: rawImgs, imageKeywords, lastImage: lastUsedImage() })
+      if (gate.ok) inserted = await insertLocalImages(page, gate.kept, paras.length)
+    }
+    if (inserted > 0) markUsedImage(gate.kept[0])
+    if (!autoSubmit) return { ok: true, staged: true, title, inserted, imageGate: gate, message: '已填充内容，未发布' }
     // 勾合规声明
     for (const label of ['个人观点，仅供参考', '投资观点，仅供参考']) {
       const l = page.locator(`text=${label}`).first()
@@ -96,7 +102,7 @@ export async function publishArticle({ title, content, images = [], recommendedC
     if (await cf.isVisible().catch(() => false)) { await cf.click(); await sleep(9000) }
     const url = page.url()
     const ok = url.includes('/articles') || url.includes('/manage/')
-    return { ok, title, inserted, url, message: ok ? '文章已发布' : '发布后未确认跳转，请到作品管理页核实' }
+    return { ok, title, inserted, imageGate: gate, url, message: ok ? '文章已发布' : '发布后未确认跳转，请到作品管理页核实' }
   } catch (e) {
     return { ok: false, error: String(e && e.message || e) }
   } finally {
@@ -105,34 +111,10 @@ export async function publishArticle({ title, content, images = [], recommendedC
   }
 }
 
-async function insertGalleryImages(page, count, paraCount) {
-  const fracs = count === 1 ? [0.4] : count === 2 ? [0.3, 0.7] : [0.25, 0.5, 0.75]
-  let inserted = 0
-  for (const frac of fracs) {
-    await page.keyboard.press('Escape'); await sleep(500)
-    await page.evaluate((f) => {
-      const ed = document.querySelector('.ProseMirror'); if (!ed) return
-      const ps = [...ed.querySelectorAll('p')].filter(p => (p.textContent||'').trim())
-      const idx = Math.min(ps.length-1, Math.max(0, Math.floor(ps.length*f)))
-      const r = document.createRange(); r.selectNodeContents(ps[idx]); r.collapse(false)
-      const s = window.getSelection(); s.removeAllRanges(); s.addRange(r); ed.focus()
-    }, frac)
-    await sleep(300)
-    await page.keyboard.press('Control+p'); await sleep(2300)
-    const tabs = page.locator('.byte-tabs-header-title')
-    for (let i = 0; i < await tabs.count(); i++) {
-      if (((await tabs.nth(i).textContent())||'').trim() === '免费正版图片') { await tabs.nth(i).click(); break }
-    }
-    await sleep(1300)
-    const items = page.locator('.ic-search .list .item')
-    const n = await items.count()
-    if (!n) continue
-    await items.nth(Math.floor(Math.random()*Math.min(n,20))).click(); await sleep(1400)
-    const ok = page.locator('.mp-ic-img-drawer button:has-text("确定")').first()
-    if (await ok.isVisible().catch(()=>false)) { await ok.click(); await sleep(2300); inserted++ }
-  }
-  return inserted
-}
+/* 图库随机取图路径已于 2026-12-09 下线：
+   头条「免费正版图片」库不按文章主题检索、点击条目是随机数决定，
+   发出去的图和正文毫无关联（主人反馈的根因）。现在没有匹配主题的本地图
+   就干脆不发图，宁缺毋滥。回滚：还原 publish.mjs.bak-imgmatch。 */
 
 async function insertLocalImages(page, imgs, paraCount) {
   // 本地图用 CDP 的 drop 路径：打开图片抽屉 → 构造 File/DataTransfer → drop → 确定

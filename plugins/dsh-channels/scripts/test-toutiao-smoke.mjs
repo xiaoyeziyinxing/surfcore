@@ -316,7 +316,64 @@ for (let i = 0; i < 6; i += 1) {
 check(checkPublicComment({ text: '又一句干净话', article: 'g-hour' }).code === 'quota_hour', '小时额度拦（第 7 条）')
 check(checkPublicComment({ text: '换个文章说', article: 'other' }).code === 'quota_hour', '台账按小时计数不分文章（全局额度）')
 
-/* ── 10. 收尾 ───────────────────────────────────────────────────────────── */
+/* ── 10. 图文匹配闸（2026-12-09 修配图不符）───────────────────────────── */
+process.stdout.write('\n[9] 图文匹配闸\n')
+const imgMatch = await imp(path.join(ROOT, 'lib', 'toutiao-general', 'image-match.mjs'))
+const { applyImageGate, extractKeywords, matchImages, markUsedImage, lastUsedImage, resetImageMemory } = imgMatch
+resetImageMemory()
+// 断言 1：文件名不含主题词的图被弃用
+const kw = extractKeywords({ title: '天问二号返回舱成功着陆', content: '天问二号返回器今天凌晨在内蒙古四子王旗着陆，任务取得圆满成功。' })
+check(kw.length > 0, `关键词提取非空（实际 ${kw.length} 个）`)
+check(kw.some(w => w.indexOf('天问') >= 0), '关键词包含标题主词（天问）')
+const gateBad = applyImageGate({
+  title: '天问二号返回舱成功着陆',
+  content: '天问二号返回器今天凌晨在内蒙古四子王旗着陆，任务取得圆满成功。',
+  images: ['C:\\img\\random-sunset.png'],
+})
+check(gateBad.ok === false, '图文无关的图被弃用（ok=false）')
+check(gateBad.kept.length === 0, '无关图 kept 为空，本次不发图')
+check(gateBad.rejected.length === 1, `无关图进 rejected（实际 ${gateBad.rejected.length} 张）`)
+// 断言 2：文件名含主题词的图放行（生图文件名要用中文主题词命名）
+const gateGood = applyImageGate({
+  title: '天问二号返回舱成功着陆',
+  content: '天问二号返回器今天凌晨在内蒙古四子王旗着陆，任务取得圆满成功。',
+  images: ['C:\\img\\天问二号返回舱着陆实拍.png'],
+})
+check(gateGood.ok === true, '文件名含主题词的图放行')
+check(gateGood.kept.length === 1, `匹配图 kept=1（实际 ${gateGood.kept.length}）`)
+// 断言 3：显式 imageKeywords 优先于自动提取
+const gateKw = applyImageGate({
+  title: '随便一个标题',
+  content: '正文和图片主题词不重叠。',
+  images: ['C:\\img\\hunyuan-model.png'],
+  imageKeywords: ['hunyuan'],
+})
+check(gateKw.ok === true, '显式 imageKeywords 命中放行')
+// 断言 4：连续两篇不复用同一张图
+markUsedImage('C:\\img\\天问二号返回舱着陆实拍.png')
+check(lastUsedImage().indexOf('天问') >= 0, 'markUsedImage 记住了上一篇的图')
+const gateReused = applyImageGate({
+  title: '天问二号返回舱成功着陆',
+  content: '天问二号返回器今天凌晨在内蒙古四子王旗着陆，任务取得圆满成功。',
+  images: ['C:\\img\\天问二号返回舱着陆实拍.png'],
+  lastImage: lastUsedImage(),
+})
+check(gateReused.ok === false, '连续两篇同一张图被拦（不复用）')
+check(gateReused.reused.length === 1, `复用图记入 reused（实际 ${gateReused.reused.length} 张）`)
+// 断言 5：没有合适图就不发图
+const gateNone = applyImageGate({
+  title: '天问二号返回舱成功着陆',
+  content: '天问二号返回器今天凌晨在内蒙古四子王旗着陆。',
+  images: [],
+})
+check(gateNone.ok === false, '没传图时 ok=false（不发图，宁缺毋滥）')
+check(gateNone.note.indexOf('宁缺毋滥') >= 0, 'note 说明宁缺毋滥口径')
+// 断言 6：publish.mjs 的图库随机取图路径已下线
+const pubSrc = fs.readFileSync(path.join(ROOT, 'lib', 'toutiao-general', 'publish.mjs'), 'utf8')
+check(pubSrc.indexOf('insertGalleryImages') < 0, 'publish.mjs 已移除 insertGalleryImages（图库随机取图下线）')
+check(pubSrc.indexOf('applyImageGate') >= 0, 'publish.mjs 已接入 applyImageGate 闸')
+
+/* ── 11. 收尾 ───────────────────────────────────────────────────────────── */
 __setSpawnHook(null)
 setSendHook(null)
 process.stdout.write(`\n结果：${PASS} 通过，${FAIL} 失败\n`)

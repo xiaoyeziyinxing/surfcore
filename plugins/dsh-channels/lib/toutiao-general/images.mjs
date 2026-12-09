@@ -2,7 +2,8 @@
  * toutiao-general/images.mjs —— 配图执行与调度
  * 策略（imageStrategy）决定 mode：
  *   generate → 由 agent 调 doubao_paint / minimax 生图，产出本地路径后传给 publishArticle({images})
- *   search   → 发布时从头条「免费正版图片」库按主题关键词找图（publish.mjs 内实现）
+ *   search   → 【2026-12-09 下线】头条图库随机取图与文章主题无关，改为：没有匹配
+ *              主题的本地图就不插图（宁缺毋滥），匹配闸见 image-match.mjs
  * 本模块负责：把用户/agent 给的图源归一化、登记去重、校验文件、输出给发布链路。
  */
 import { existsSync, statSync } from 'node:fs'
@@ -32,10 +33,10 @@ export function prepareImages({ field = '综合', title = '', localImages = [], 
     placement: st.placement,
     localUsable: usable,
     localRejected: imgs.filter(x => !x.ok),
-    galleryCount: usable.length ? 0 : (st.mode === 'generate' ? 0 : galleryCount),
+    galleryCount: usable.length ? 0 : (st.mode === 'generate' ? 0 : 0),
     note: st.mode === 'generate'
       ? '玄学/星座类：已用自生成图；若没给本地图，本次不插图（避免用真实图冒充玄学图）'
-      : '事实类：用头条免费正版图库找图；也可用 agent 已下载好的合法图片路径',
+      : '事实类：头条图库随机取图已下线（图文不符根因）；只放行文件名含主题词的本地图，没有就不发图',
   }
 }
 

@@ -78,15 +78,15 @@ export function registerGeneralTools(ctx) {
     }));
 
   reg(tool('toutiao_publish',
-    '一键发布头条文章（通用领域）：填标题正文→自动插图（本地已生成的图优先，否则头条免费正版图库按主题找图，分散插在段落后）→预览并发布→确认发布。内置防重复：同一会话同一张本地图只用一次。需要浏览器已登录 mp.toutiao.com。',
+    '一键发布头条文章（通用领域）。硬规则（先过这关再发）：配图必须与主题强相关——优先由调用方传 images（按主题定向生成的本地图路径，文件名要含主题词，提示词要明确描述画面内容）；发布前内置图文匹配闸，图片路径含标题/正文关键词才放行，答不上来就不发。没传 images 或没有匹配图时本次不插图（宁缺毋滥），图库随机取图已下线。流程：填标题正文→插图（分散在段落后，不堆积）→预览并发布→确认发布。需要浏览器已登录 mp.toutiao.com。',
     { type: 'object', properties: {
       title: { type: 'string', description: '文章标题（≤30字）' },
       content: { type: 'string', description: '正文纯文本，段落用换行分隔' },
-      images: { type: 'array', items: { type: 'string' }, description: '可选：本地图片路径（生图产物）' },
-      recommendedCount: { type: 'integer', description: '图库配图数量 1-5，默认 3' },
+      images: { type: 'array', items: { type: 'string' }, description: '可选：本地图片路径（生图产物，文件名要含主题词）' },
+      imageKeywords: { type: 'array', items: { type: 'string' }, description: '可选：图片主题关键词（如[天问二号,航天]）；不传就从标题+正文首段自动提取' },
       autoSubmit: { type: 'boolean', description: '默认 true 自动发布；false 只填充不发布' },
     }, required: ['title', 'content'] },
-    (a) => publishArticle({ title: a.title, content: a.content, images: a.images, recommendedCount: a.recommendedCount, autoSubmit: a.autoSubmit })));
+    (a) => publishArticle({ title: a.title, content: a.content, images: a.images, imageKeywords: a.imageKeywords, autoSubmit: a.autoSubmit })));
 
   return { ok: errors.length === 0, registered, errors };
 }
