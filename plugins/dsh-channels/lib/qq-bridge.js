@@ -995,6 +995,11 @@ export const ANCHOR_REF_LINE = '身份与做事口径查关键记忆 persona:anc
  * prompt 组装：原话在最前（DSH 会话标题取首轮 prompt 开头），上下文全部挂在
  * CONTEXT_SEPARATOR 之后。顺序：原话 → 空行 → 分隔标记 → 一体锚定 → 【现在】→ 记忆 → 人设。
  */
+let lastTurnState = {};
+
+/** 最近一轮的 turn 状态（时间行用）。 */
+export function currentTurnState() { return lastTurnState; }
+
 export function buildPrompt(text, { nowLine = '', memoryContext = '', personaLine = '', anchorLine = ONENESS_ANCHOR } = {}) {
   const body = String(text === undefined ? '' : text);
   const parts = [body.trim(), '', CONTEXT_SEPARATOR, ''];
@@ -1055,6 +1060,30 @@ export function parseDispatchMarker(raw) {
 export function splitReply(text) {
   const body = String(text === undefined ? '' : text).replace(/\s+/g, ' ').trim();
   if (body === '') return [];
+  // 2026-12-08 修断句：优先按整句切（句号/问号/叹号/分号），一句一条，不硬凑 40 字。
+  // 以前是「切到 40 字再回头找标点」，切点没标点就硬切，导致话说一半断开。
+  const sentences = body.split(/(?<=[。！？!?；;])/).map((s) => s.trim()).filter((s) => s !== '');
+  if (sentences.length >= 2) {
+    const out = [];
+    let cur = '';
+    for (const s of sentences) {
+      if (cur === '') { cur = s; continue; }
+      // 两句合起来仍不超长就并成一条（避免太碎）
+      if ((cur + s).length <= REPLY_CHUNK_CHARS) { cur = cur + s; continue; }
+      out.push(cur);
+      cur = s;
+      if (out.length >= REPLY_MAX_CHUNKS - 1) break;
+    }
+    if (cur === '') {
+    return;
+  }
+  if (out.length >= REPLY_MAX_CHUNKS) {
+    return;
+  }
+  out.push(cur);
+    const cleaned = out.map((x) => x.trim()).filter((x) => x !== '');
+    if (cleaned.length > 0) return cleaned.slice(0, REPLY_MAX_CHUNKS);
+  }
   if (body.length <= REPLY_CHUNK_CHARS) return [body];
   const chunks = [];
   let rest = body;
@@ -1956,8 +1985,8 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
   }
 
   /**
-   * composePrompt 用的时间行状态：只取 lastIncomingAt / lastReplyAt（buildNowLine 只读这两个）。
-   * 读不到（配置读失败/首次对话）给空对象——buildNowLine 自己 new Date()，时间仍准。
+   * composePrompt 用的时间行状态：只取 lastIncomingAt 与 lastReplyAt（buildNowLine 只读这两个）。
+   * 读不到（配置读失败、首次对话）给空对象——buildNowLine 自己 new Date()，时间仍准。
    * 每轮现算，绝不模块加载时缓存一次（2026-12-07 主人反馈：模型以为还是周日）。
    */
   function turnStateOf(key) {
@@ -1984,15 +2013,20 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
    * textToLine 归一：数组按行拼、undefined 给空串，绝不让非字符串漏进 session/prompt。
    */
   function composePrompt(key, text) {
+    // 2026-12-08 修：主人 QQ 只发一句，DSH 里却看到一大段提示词。
+    // 现在正文只发主人原话；时间行/派发规则改由 systemPrompt 段注入（见 prompt-context.js），
+    // 锚定行保留（它很短，且是「整个 DSH 就是我」的口径，模型需要看到）。
     const nowState = turnStateOf(key);
     const personaLine = dispatchRuleAvailable === false ? DISPATCH_FALLBACK_LINE : DISPATCH_REF_LINE;
-    // 抖音分享作者识别（2026-12-07）：消息带抖音分享特征时，追加一行引用
-    // persona:douyin-share-rule——处理前先做作者比对，别人的视频严禁说成「我的」。
     const rawText = String(text === undefined ? '' : text);
     const douyinHint = /douyin\.com|抖音|v\.douyin/i.test(rawText) === true
       ? '处理抖音分享的视频/图文前，查关键记忆 persona:douyin-share-rule（v2_key_get）做作者识别；作者不是本账号（四叶草）就严禁说成「我的视频/我发的」。'
       : '';
     const personaMerged = douyinHint === '' ? personaLine : (personaLine + ' ' + douyinHint);
+    lastTurnState = nowState;
+    // 2026-12-09 修：时间行回到消息体。systemPrompt 段（prompt-context.js）挂上了
+    // 但对 QQ 唤醒装配不生效（模型仍算错日期），实测只有消息体里的时间行有效。
+    // 主人原话独占正文的需求保留——时间行并入 personaLine，不与原话同段。
     return buildPrompt(textToLine(text), { nowLine: buildNowLine(nowState), anchorLine: ANCHOR_REF_LINE, personaLine: personaMerged });
   }
 
@@ -2287,8 +2321,12 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
       for (let i = rows.length - 1; i >= 0; i -= 1) {
         try {
           const o = JSON.parse(rows[i]);
-          const m = String(o.mood || '').trim();
-          if (m) return { mood: m, intensity: Number(o.intensity) || 0.5 };
+          const moodRaw = String(o.mood === undefined ? '' : o.mood).trim();
+  const m = moodRaw;
+          if (m) {
+      const inten = Number(o.intensity);
+      return { mood: m, intensity: Number.isFinite(inten) ? inten : 0.5 };
+    }
         } catch (e) { /* 坏行跳过 */ }
       }
       return null;
