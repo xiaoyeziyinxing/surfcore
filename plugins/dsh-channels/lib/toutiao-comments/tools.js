@@ -102,16 +102,15 @@ export function registerToutiaoTools(ctx) {
         dry: a.dry === true,
         scope: a.scope,
       });
-      return {
-        ok: r.ok === true,
-        dry: r.dry === true,
-        id: r.id ? String(r.id) : undefined,
-        state: r.state ? String(r.state) : undefined,
-        code: r.code ? String(r.code) : undefined,
-        error: r.error ? String(r.error) : undefined,
-        hint: r.hint ? String(r.hint) : undefined,
-        wouldPost: r.wouldPost ? r.wouldPost : undefined,
-      };
+      // 2026-12-10 修：宿主要求无损 JSON——undefined 字段一律不放进结果对象
+      const out2 = { ok: r.ok === true, dry: r.dry === true };
+      if (r.id !== undefined) out2.id = String(r.id);
+      if (r.state !== undefined) out2.state = String(r.state);
+      if (r.code !== undefined) out2.code = String(r.code);
+      if (r.error !== undefined) out2.error = String(r.error);
+      if (r.hint !== undefined) out2.hint = String(r.hint);
+      if (r.wouldPost !== undefined) out2.wouldPost = r.wouldPost;
+      return out2;
     },
   });
 

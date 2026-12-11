@@ -3106,6 +3106,8 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
 
   /** 一条完整轮次：过滤 → 派发判定 → prompt → 投递 → 轮询回复 → 发回 → 情绪/记忆。 */
   async function dispatchTurn({ key, kind, targetId, text, atMe, botId, skipDispatch }) {
+  /** 派发信息（2026-12-10 修：提到函数级，catch 块也要读它）。 */
+  let dispatchInfo = null;
     if (busy.has(key)) {
       // 2026-12-05 追加需求：不再丢弃、也不合并——按到达顺序进队列，本轮结束后逐条接着处理。
       // 立刻回一句让他知道收到了（同一批只回一次），绝不沉默。
@@ -3146,7 +3148,6 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
       // 2026-12-06 深夜 chatfilter 架构（主人拍板）：词表判定撤出桥接入口，**每条消息都进对话会话**，
       // 由对话会话按筛选行自判聊天还是活儿；判活儿只回一行派发标记 JSON，桥接识别后走派发链路
       // （绑定路由、回报、待补发全保留）。标记绝不发 QQ（防循环）；解析失败按聊天发（不吞消息）。
-      let dispatchInfo = null;
       rememberTurn(key, { lastIncomingAt: Date.now(), lastText: incoming.slice(0, 200) });
       const sentAt = Date.now();
       const { sessionId } = await ensureSessionForKey(key);
@@ -3260,6 +3261,18 @@ export function createQqBridgeRuntime({ log, fetchImpl, readReplyTimeoutMs, read
     } catch (error) {
       const message = shortError(error).slice(0, 200);
       setState({ lastError: message });
+      // 2026-12-10 修：绑定会话在 DSH 侧已失效（重启/清理）时，清掉绑定让下轮重建；否则每轮 resume failed 卡死。
+      if (/resume failed|session\/not-found|unknown session|no such session/i.test(message)) {
+        try {
+          const staleMap = readSessionMap();
+          if (staleMap[key]) {
+            delete staleMap[key];
+            const curCfg = readChannels();
+            writeChannels({ ...curCfg, bridgeSessions: staleMap });
+            note(`[QQ桥] ${key} 绑定会话已失效，已清除，下轮自动重建`);
+          }
+        } catch (clearError) { note(`[QQ桥] 清除失效绑定失败（忽略）：${shortError(clearError).slice(0, 100)}`); }
+      }
       note(`[QQ桥] 轮次失败（${key}）：${message}`);
       // 派过任务的回执已先行发出（见派发分支），这里只记失败，不重复。
       return { error: message, dispatched: dispatchInfo !== null };

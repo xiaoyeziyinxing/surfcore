@@ -41,6 +41,8 @@ import { getSupervisor } from './supervisor.js';
 import { registerSoulSegments } from './soul-index.js';
 // QQ 系统上下文段（2026-12-08）：时间行/派发规则挂 systemPrompt，不进消息正文。
 import { registerQqContextSegments } from './prompt-context.js';
+// DSH 会话派发（2026-12-10）：网页会话也能派活，不再只有 QQ 桥。
+import { registerSessionDispatch } from './session-dispatch.js';
 // 全局情绪段（2026-12-09）：此刻心情 + 锚定引用，两个通道都注入（DSH 界面也有情绪）。
 import { registerGlobalEmotionSegments } from './ui-emotion.js';
 // 日记自动提炼（2026-12-08）：每天到点从当天对话提炼一条。
@@ -206,6 +208,21 @@ export function apply(ctx) {
     }
   } catch (error) {
     plog(`[dsh-channels] soul 段挂载异常：${String(error ? error.message : error)}`);
+  }
+
+  // DSH 会话派发（2026-12-10）：监听宿主会话的 assistant 回复，识别派发标记后派活。
+  // 开关 channels.json 的 sessionDispatch.enabled === false 可一键关（默认开）。
+  try {
+    const sc = readChannels();
+    const sdOn = !(sc && sc.sessionDispatch && sc.sessionDispatch.enabled === false);
+    if (sdOn === true) {
+      const r = registerSessionDispatch(ctx, { log: plog, enabled: () => true });
+      if (r.ok !== true) plog('[dsh-channels] DSH 会话派发未挂载：' + String(r.reason || ''));
+    } else {
+      plog('[dsh-channels] DSH 会话派发未挂载：channels.json sessionDispatch.enabled=false');
+    }
+  } catch (error) {
+    plog('[dsh-channels] DSH 会话派发挂载异常：' + String(error ? error.message : error));
   }
 
   // QQ 系统上下文段（2026-12-08）：只挂时间行，主人原话之外的东西不塞进消息体。

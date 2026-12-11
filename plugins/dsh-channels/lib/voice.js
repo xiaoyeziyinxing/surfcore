@@ -114,22 +114,22 @@ export function defaultVoicesDir() {
 
 /** 18 种内置情绪风格（id/name/emoji/guidance/instructions 逐字对齐 DSH voice_styles 工具返回）。 */
 export const VOICE_STYLES = [
-  { id: 'tsundere', name: '傲娇', emoji: '😤', guidance: 1.45, instructions: '嘴上不饶人，明明在意却装作无所谓，句子短、尾音微微上翘，带一点不服气' },
+  { id: 'tsundere', name: '傲娇', emoji: '😤', guidance: 1.45, instructions: '句子短，语速正常，句与句之间停顿短，说得干脆' },
   { id: 'aloof', name: '高冷', emoji: '🧊', guidance: 1.4, instructions: '冷淡克制，情绪和音量都压下去，句子之间留出空白，懒得解释' },
-  { id: 'coquettish', name: '撒娇', emoji: '🥺', guidance: 1.4, instructions: '黏人，尾音上扬拖长，带点鼻音，像在讨一个反应' },
+  { id: 'coquettish', name: '撒娇', emoji: '🥺', guidance: 1.4, instructions: '语速放慢，句子之间停顿稍长，像在等对方回应' },
   { id: 'gentle', name: '温柔', emoji: '🌙', guidance: 1.2, instructions: '轻声细语，语速放慢，句尾软下来，很有耐心' },
-  { id: 'genki', name: '元气', emoji: '⚡', guidance: 1.3, instructions: '语速偏快，音色明亮，尾音上扬，带着使不完的劲' },
+  { id: 'genki', name: '元气', emoji: '⚡', guidance: 1.3, instructions: '语速稍快，句子之间几乎不停顿，一口气说完' },
   { id: 'lazy', name: '慵懒', emoji: '🛋️', guidance: 1.35, instructions: '懒散拖音，字咬得含糊，像刚睡醒还没回过神' },
-  { id: 'tired', name: '疲惫', emoji: '😮‍💨', guidance: 1.35, instructions: '沙哑、气息不足，说话断断续续，句子中间偶尔叹一口气' },
+  { id: 'tired', name: '疲惫', emoji: '😮‍💨', guidance: 1.35, instructions: '语速很慢，句子之间停顿长一点，像没什么力气' },
   { id: 'choked', name: '哽咽', emoji: '💧', guidance: 1.5, instructions: '忍着哭，气息不稳，句子中间会断一下再勉强接上' },
   { id: 'perfunctory', name: '敷衍', emoji: '😐', guidance: 1.4, instructions: '只给最短的回应，语气平，明显没多大兴趣' },
   { id: 'angry', name: '生气', emoji: '🔥', guidance: 1.5, instructions: '压着火，字咬得重，比平时快半拍但不喊出来' },
   { id: 'shy', name: '害羞', emoji: '😳', guidance: 1.45, instructions: '声音越来越小，有点断续，像不好意思把话说完' },
-  { id: 'whisper', name: '耳语', emoji: '🤫', guidance: 1.5, instructions: '气声，贴得很近地小声说，几乎不往外送气' },
+  { id: 'whisper', name: '耳语', emoji: '🤫', guidance: 1.5, instructions: '音量稍低，语速慢，句子之间停顿明显' },
   { id: 'broadcast', name: '正经播报', emoji: '🎙️', guidance: 1.15, instructions: '播音腔，吐字清晰，节奏平稳，不带个人情绪' },
-  { id: 'aggrieved', name: '委屈', emoji: '🥲', guidance: 1.45, instructions: '拖着尾音，带点鼻音，像刚被谁欺负过' },
-  { id: 'mysterious', name: '神秘低语', emoji: '🌫️', guidance: 1.5, instructions: '压低声线，说得很慢，句尾往下坠，像在讲一个秘密' },
-  { id: 'excited', name: '兴奋', emoji: '✨', guidance: 1.35, instructions: '音调偏高，语速快，亮得忍不住笑出来' },
+  { id: 'aggrieved', name: '委屈', emoji: '🥲', guidance: 1.45, instructions: '语速放慢，句子之间停顿明显，一句一句慢慢说' },
+  { id: 'mysterious', name: '神秘低语', emoji: '🌫️', guidance: 1.5, instructions: '语速很慢，每句结尾稍微收住，句间停顿清楚' },
+  { id: 'excited', name: '兴奋', emoji: '✨', guidance: 1.35, instructions: '语速快，句子之间几乎不停顿，连着说完' },
   { id: 'coaxing', name: '哄人', emoji: '🫧', guidance: 1.25, instructions: '放软放慢，一句一句哄，话里带着笑意' },
   { id: 'deadpan', name: '面瘫', emoji: '🫥', guidance: 1.35, instructions: '完全平的语气，几乎没有起伏，像在念一张清单' },
 ];
@@ -244,6 +244,10 @@ export function resolveInstructions(voiceCfg) {
  */
 export function resolveInstructionsWithEmotion(voiceCfg, emotion, overrideStyleId) {
   if (!voiceCfg) return '';
+  // 2026-12-10 音色锁：Breeze 的 --instruction 是「重新演绎」，带了就会盖掉参考音色。
+  // 实测同句同音色：无指令 4.00s，带任意指令 3.36~4.96s 且音色明显变。
+  // timbreLock 默认 true → 一律不传指令，音色绝对稳；要情绪演绎就在设置里关掉它。
+  if (voiceCfg.timbreLock !== false) return '';
   const custom = String(voiceCfg.styleInstructions === undefined ? '' : voiceCfg.styleInstructions).trim();
   if (custom) return custom;
   const fixed = findStyle(voiceCfg.styleId);

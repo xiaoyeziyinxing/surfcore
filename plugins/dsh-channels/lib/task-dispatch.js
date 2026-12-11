@@ -572,9 +572,11 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
   // ── 会话 ──────────────────────────────────────────────────────────────────
   /** 会话还在不在。只有明确的 not-found 才算失效；网络/鉴权错误照常抛出。 */
   async function sessionAlive(sessionId) {
+    // 2026-12-11 修：session/state 对死会话也可能回成功，必须再查 session/list 确认它真在。
     const response = await api.callUnary('session/state', { sessionId });
     unwrap(response, 'session/state');
-    return true;
+    const items = await listSessionItems();
+    return findItemById(items, sessionId) !== null;
   }
 
   // ── 会话复用（2026-12-04）──────────────────────────────────────────────────
@@ -652,7 +654,7 @@ export function createTaskDispatcher({ api, log, unwrap, stateDir, readCfg, writ
           alive = await sessionAlive(binding.sessionId);
         } catch (error) {
           const message = shortError(error);
-          if (!/not.?found|session\/not-found|unknown session|no such session/i.test(message)) throw error;
+          if (!/not.?found|session\/not-found|unknown session|no such session|unknown agent preset|agent preset/i.test(message)) throw error;
           alive = false;
         }
         if (alive) {

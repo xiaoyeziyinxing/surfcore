@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 
 import { readChannels, assertOwnerScope } from '../store.js'
 import { checkPublicComment, recordPublicComment, setGuardHome, guardStats } from '../toutiao-comments/outbound-guard.mjs'
-import { homeDir as ttHomeDir } from './paths.mjs'
+import { homeDir as ttHomeDir, readRuntime } from './paths.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 
@@ -71,6 +71,15 @@ function runScript(script, args, homeDirPath, timeoutMs) {
     const keys = Object.keys(process.env)
     for (let i = 0; i < keys.length; i += 1) env[keys[i]] = process.env[keys[i]]
     env.TOUTIAO_HOME = homeDirPath
+    // 2026-12-10：宿主进程没设 TOUTIAO_CDP_PORT 时，子进程 pickPort 会因 profile 不符跳过 9334，
+    // 起一个没登录态的无头浏览器。这里把 runtime.json 记住的端口显式传下去（9334 复用登录态）。
+    if (!String(env.TOUTIAO_CDP_PORT ? env.TOUTIAO_CDP_PORT : '').trim()) {
+      try {
+        const rt = readRuntime()
+        const remembered = Number(rt.cdpPort)
+        if (Number.isFinite(remembered)) { if (remembered > 0) env.TOUTIAO_CDP_PORT = String(remembered) }
+      } catch { /* 读不到就算了 */ }
+    }
     let child = null
     try {
       child = spawn(process.execPath, [script, ...args], { cwd: HERE, env, windowsHide: true })
